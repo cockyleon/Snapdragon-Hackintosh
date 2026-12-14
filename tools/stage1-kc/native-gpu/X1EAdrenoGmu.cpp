@@ -1389,9 +1389,11 @@ static void gpuDcvsThread(void *, wait_result_t)
         uint32_t want = dec.wantOpp;
         const uint32_t sampleBusyPct = dtNs ? static_cast<uint32_t>((busyNs * 100ULL) / dtNs) : 0u;
         // Under preempt=3, all non-WindowServer UI apps share Ring 1 with compute workloads.
-        // Only trigger full compute boost on real compute bursts (>=4 submits/10ms) or heavy GPU busy (>=55%),
-        // preventing light animated desktop apps from pinning 1250 MHz and starving CPU multi-core power budget.
-        const bool realComputeBurst = (computeDelta >= 4ULL) || (computeDelta > 0ULL && sampleBusyPct >= 55u);
+        // Only trigger full compute boost on real compute bursts (>=4 submits/10ms with >=25% GPU busy)
+        // or heavy GPU busy (>=55%), preventing light animated desktop/Electron apps from pinning 1250 MHz
+        // and inflating idle power/fan speed.
+        const bool realComputeBurst = (computeDelta >= 4ULL && sampleBusyPct >= 25u) ||
+                                      (computeDelta > 0ULL && sampleBusyPct >= 55u);
         if (realComputeBurst) {
             lastComputeNs = nowNs;
             hasLastCompute = true;

@@ -5289,23 +5289,33 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long 
         return kIOReturnBadArgument;
     if (!fGpu.ready() && fScanoutLock) {
         IOLockLock(fScanoutLock);
-        fCursorX = static_cast<int16_t>(values[1]);
-        fCursorY = static_cast<int16_t>(values[2]);
-        fCursorVisible = !!values[3];
+        const int16_t newX = static_cast<int16_t>(values[1]);
+        const int16_t newY = static_cast<int16_t>(values[2]);
+        const bool newVis = !!values[3];
+        const bool moved = (newX != fCursorX) || (newY != fCursorY) || (newVis != fCursorVisible);
+        fCursorX = newX;
+        fCursorY = newY;
+        fCursorVisible = newVis;
         fCursorMoves++;
         fCursorParamCount++;
         fCursorLastSrc = 1;
         blitSwCursorLocked();
         IOLockUnlock(fScanoutLock);
-        x1eNoteUserInteraction();
+        if (moved)
+            x1eNoteUserInteraction();
         return kIOReturnSuccess;
     }
-    fCursorX = static_cast<int16_t>(values[1]);
-    fCursorY = static_cast<int16_t>(values[2]);
-    bool changed = fCursorVisible != !!values[3];
-    fCursorVisible = !!values[3];
+    const int16_t newX = static_cast<int16_t>(values[1]);
+    const int16_t newY = static_cast<int16_t>(values[2]);
+    const bool newVis = !!values[3];
+    const bool changed = (fCursorVisible != newVis);
+    const bool moved = changed || (newX != fCursorX) || (newY != fCursorY);
+    fCursorX = newX;
+    fCursorY = newY;
+    fCursorVisible = newVis;
     fCursorMoves++;
-    x1eNoteUserInteraction();
+    if (moved)
+        x1eNoteUserInteraction();
     return moveCursor(changed);
 }
 
@@ -5816,20 +5826,24 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
     if (surface == fCursorSurface && seed == fCursorSeed) {
         if (!fGpu.ready() && fScanoutLock) {
             IOLockLock(fScanoutLock);
+            const bool moved = (!fCursorVisible) || (x != fCursorOffsetX) || (y != fCursorOffsetY);
             noteCursorSwapPosLocked(x, y);
             fCursorVisible = true;
             fCursorMoves++;
             blitSwCursorLocked();
             IOLockUnlock(fScanoutLock);
-            x1eNoteUserInteraction();
+            if (moved)
+                x1eNoteUserInteraction();
             return;
         }
+        const bool hidden = !fCursorVisible;
+        const bool moved = hidden || (x != fCursorOffsetX) || (y != fCursorOffsetY);
         fCursorOffsetX = x;
         fCursorOffsetY = y;
-        bool hidden = !fCursorVisible;
         fCursorVisible = true;
         fCursorMoves++;
-        x1eNoteUserInteraction();
+        if (moved)
+            x1eNoteUserInteraction();
         moveCursor(hidden);
         return;
     }
