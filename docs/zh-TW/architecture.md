@@ -37,8 +37,8 @@
 | 目錄 | 驅動程式 | 功能 |
 | --- | --- | --- |
 | `native-nvme/` | X1ENVMeBlock | NVMe 區塊裝置、GPT 寫入白名單、核心日誌環、APFS 線上擴充 |
-| `native-display/` | X1EGopDisplay | DPU 掃描輸出、90 Hz、HiDPI、PCC 色彩、10 bit、背光、環境光、電池、CPU 調頻、記憶體調頻、Type-C DP |
-| `native-gpu/` | X1EAdreno* | Adreno X1-85：GMU、CP 環、分頁表、搶占、DCVS、slumber、UBWC 掃描輸出 |
+| `native-display/` | X1EGopDisplay | DPU 掃描輸出、90 Hz、HiDPI、PCC 色彩、10 bit、背光、環境光、電池、CPU 調頻（含 `gov=3` 階梯與 `gov=4` `schedutil`）、記憶體調頻、Type-C DP |
+| `native-gpu/` | X1EAdreno* | Adreno X1-85：GMU、CP 環、分頁表、搶占、DCVS、GMU Slumber、UBWC 掃描輸出 |
 | `native-input/` | X1EI2CHID | GENI I²C + HID：鍵盤、精確式觸控板、Goodix 觸控螢幕（基於 Snapintosh SnapI2CHID，MIT） |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
 | `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（獨立建置的 GPL Ath12k 元件）、Apple80211 介面、AWDL（AirDrop） |

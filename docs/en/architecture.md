@@ -37,8 +37,8 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | Directory | Driver | Covers |
 | --- | --- | --- |
 | `native-nvme/` | X1ENVMeBlock | NVMe block device, GPT write whitelist, kernel log ring, online APFS grow |
-| `native-display/` | X1EGopDisplay | DPU scanout, 90 Hz, HiDPI, PCC color, 10-bit, backlight, ambient light, battery, CPU and memory DVFS, Type-C DP |
-| `native-gpu/` | X1EAdreno* | Adreno X1-85: GMU, CP ring, page tables, preemption, DCVS, slumber, UBWC scanout |
+| `native-display/` | X1EGopDisplay | DPU scanout, 90 Hz, HiDPI, PCC color, 10-bit, backlight, ambient light, battery, CPU DVFS (`gov=3` stepped & `gov=4` `schedutil`) and memory DVFS, Type-C DP |
+| `native-gpu/` | X1EAdreno* | Adreno X1-85: GMU, CP ring, page tables, preemption, DCVS, GMU Slumber, UBWC scanout |
 | `native-input/` | X1EI2CHID | GENI I²C + HID: keyboard, precision trackpad, Goodix touchscreen (based on Snapintosh SnapI2CHID, MIT) |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
 | `native-wifi/` | X1EWifi | WCN7850 Wi-Fi (GPL Ath12k built as a separate component), Apple80211 interface, AWDL (AirDrop) |
