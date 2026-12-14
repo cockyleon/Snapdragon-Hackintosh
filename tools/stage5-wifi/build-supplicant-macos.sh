@@ -18,6 +18,16 @@ OBJ="$SRC/out/wpa-macos"
 OUT="$ROOT/build/stage5-wifi/bundle"
 mkdir -p "$OBJ" "$OUT"
 
+ENTERPRISE_PATCH="$ROOT/patches/drivers/Ath12kWifi-8021x-enterprise.patch"
+if [ -f "$ENTERPRISE_PATCH" ]; then
+  if patch -d "$SRC" -p1 --forward --batch --dry-run -i "$ENTERPRISE_PATCH" >/dev/null 2>&1; then
+    patch -d "$SRC" -p1 --forward --batch -i "$ENTERPRISE_PATCH" >/dev/null
+  elif ! patch -d "$SRC" -p1 --reverse --batch --dry-run -i "$ENTERPRISE_PATCH" >/dev/null 2>&1; then
+    echo "error: failed to apply $ENTERPRISE_PATCH to $SRC" >&2
+    exit 1
+  fi
+fi
+
 python3 "$SRC/tools/prepare-supplicant.py" >/dev/null
 TARGET=(-target arm64-apple-macos15.0 -isysroot "$SDK")
 CFLAGS="${TARGET[*]} -O2 -g -Wall -MMD -Werror=implicit-function-declaration -I$SRC/include -I$SRC/userspace -I$SRC/out/wpa-src/wpa_supplicant"

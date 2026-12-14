@@ -68,13 +68,14 @@ enum {
     kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10,
     kScanResult = 11, kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19,
     kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29,
-    kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51, kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90,
+    kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kApIeList = 48, kCountryCode = 51, kRadioInfo = 54,
+    kScanReqMultiple = 86, kClearPmkCache = 89, kScanCacheClear = 90,
     kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254, kAbortScan = 382,
     kAfterJoin450 = 450, kAfterLeave560 = 560,   // names unknown (4.33b kernel log)
 };
 enum { kScanTypeCached = 3 };   // the scan request's type: the held results, read at once
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
-       kEvDriverAvailable = 55 };
+       kEvRsnHandshakeDone = 20, kEvDriverAvailable = 55 };
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
 // The association-done event: ten 52-byte AP records, then the result at 0x214 and its validity at 0x218.
@@ -119,6 +120,37 @@ static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request
 static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
 
+struct cipher_key_req {
+    uint32_t version;
+    uint32_t key_len;
+    uint32_t key_cipher_type;
+    uint16_t key_flags;
+    uint16_t key_index;
+    uint8_t key[64];
+    uint32_t key_rsc_len;
+    uint8_t key_rsc[8];
+    uint8_t key_ea[6];
+    uint8_t pad[2];
+};
+static_assert(sizeof(cipher_key_req) == 100 &&
+              __builtin_offsetof(cipher_key_req, key) == 16 &&
+              __builtin_offsetof(cipher_key_req, key_rsc_len) == 80 &&
+              __builtin_offsetof(cipher_key_req, key_ea) == 92,
+              "cipher key layout");
+struct rsn_ie_req {
+    uint32_t version;
+    uint16_t len;
+    uint8_t ie[257];
+    uint8_t pad;
+};
+static_assert(sizeof(rsn_ie_req) == 264 && __builtin_offsetof(rsn_ie_req, ie) == 6, "rsn ie layout");
+struct ap_ie_req {
+    uint32_t version;
+    uint32_t len;
+    uint8_t ie_data[1024];
+};
+static_assert(sizeof(ap_ie_req) == 1032 && __builtin_offsetof(ap_ie_req, ie_data) == 8, "ap ie layout");
+
 uint32_t gMode = 2;              // x1e-wifi-aj
 unsigned gPowerCycles;
 bool gPower = true;              // the radio as the framework set it
@@ -126,14 +158,40 @@ bool gLinkSuppressed;            // hide the station while an explicit leave dra
 bool gUserActed;                 // the menu joined a network (x1e-wifi-aj=1: or left one): the board join steps aside
 bool gBoardJoin;                 // the current (or pending) association is the board's join.txt one
 bool gKeyed;                     // the last join used a key
+bool gEnterpriseJoin;            // the current (or pending) join is 802.1X Enterprise (external EAPOL via eapolclient)
+bool gEnterpriseAssocSent;       // 802.11 assoc completion + en0 link UP already posted for the active 802.1X join
+uint32_t gAuthLower = 1;         // lower auth selector of the active/pending join (1 = OPEN)
 uint32_t gAuthUpper;             // upper auth selector of the active/pending join
 bool gUsedPassphrase;            // true when the active/pending join used cipher 10 (passphrase)
 int gAssocResult = kAssocPending;
+uint8_t gRsnIeOverride[257];
+uint16_t gRsnIeOverrideLen;
 
 constexpr uint32_t kCardCapsBytes = 23;
-constexpr uint32_t kAuthUpperWpa2Psk = 0x10;
-constexpr uint32_t kAuthUpperWpa3Sae = 0x1000;
-constexpr uint32_t kAuthUpperWpa3FtSae = 0x2000;
+constexpr uint32_t kCipherNone = 0u;
+constexpr uint32_t kCipherPmk = 6u;
+constexpr uint32_t kCipherPmksa = 7u;
+constexpr uint32_t kCipherMsk = 9u;
+constexpr uint32_t kCipherPwd = 10u;
+constexpr uint32_t kAuthUpperWpa = 0x0002u;
+constexpr uint32_t kAuthUpperWpaPsk = 0x0004u;
+constexpr uint32_t kAuthUpperWpa2 = 0x0008u;
+constexpr uint32_t kAuthUpperWpa2Psk = 0x0010u;
+constexpr uint32_t kAuthUpperLeap = 0x0020u;
+constexpr uint32_t kAuthUpper8021x = 0x0040u;
+constexpr uint32_t kAuthUpperFt8021x = 0x0200u;
+constexpr uint32_t kAuthUpperSha2568021x = 0x0800u;
+constexpr uint32_t kAuthUpperWpa3Sae = 0x1000u;
+constexpr uint32_t kAuthUpperWpa3FtSae = 0x2000u;
+constexpr uint32_t kAuthUpperWpa3Enterprise = 0x4000u;
+constexpr uint32_t kAuthUpperWpa3FtEnterprise = 0x8000u;
+constexpr uint32_t kAuthUpperWpa3Enterprise192 = 0x10000u;
+constexpr uint32_t kAuthUpperEnterpriseMask =
+    kAuthUpperWpa | kAuthUpperWpa2 | kAuthUpperLeap | kAuthUpper8021x |
+    kAuthUpperFt8021x | kAuthUpperSha2568021x |
+    kAuthUpperWpa3Enterprise | kAuthUpperWpa3FtEnterprise | kAuthUpperWpa3Enterprise192;
+constexpr uint32_t kAuthUpperWpa3EnterpriseMask =
+    kAuthUpperWpa3Enterprise | kAuthUpperWpa3FtEnterprise | kAuthUpperWpa3Enterprise192;
 
 constexpr uint32_t kChanWidth20  = 0x0002u;
 constexpr uint32_t kChanWidth40  = 0x0004u;
@@ -295,8 +353,12 @@ void leave()
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
     gLinkSuppressed = true;
     gBoardJoin = false;
+    gEnterpriseJoin = false;
+    gEnterpriseAssocSent = false;
+    gAuthLower = 1;
     gAuthUpper = 0;
     gUsedPassphrase = false;
+    gRsnIeOverrideLen = 0;
     gAssocResult = kAssocFailed;
     nw_wifi_disconnect();
     x1e_wifi_wake();
@@ -397,36 +459,86 @@ void parse_bss_phy_and_width(const uint8_t *ie, uint16_t ie_len, uint32_t mhz, u
     width_flag = bw;
 }
 
-void parse_bss_rsn_akms(const uint8_t *ie, uint16_t ie_len, bool &has_psk, bool &has_sae)
+struct bss_security_info {
+    bool has_psk;
+    bool has_sae;
+    bool has_8021x;
+    bool has_8021x_sha256;
+    bool has_suite_b;
+    bool has_suite_b_192;
+    bool has_wpa1_8021x;
+    bool mfp_required;
+};
+
+void parse_bss_security(const uint8_t *ie, uint16_t ie_len, bss_security_info &sec)
 {
-    has_psk = false;
-    has_sae = false;
+    memset(&sec, 0, sizeof sec);
     if (!ie)
         return;
     for (unsigned o = 0; o + 2 <= ie_len && o + 2 + ie[o + 1] <= ie_len; o += 2 + ie[o + 1]) {
-        if (ie[o] != 48)
-            continue;
+        const uint8_t id = ie[o];
         const uint8_t len = ie[o + 1];
         const uint8_t *d = ie + o + 2;
-        if (len < 8)
-            continue;
-        const uint32_t pw_count = static_cast<uint32_t>(d[6]) | (static_cast<uint32_t>(d[7]) << 8);
-        if (pw_count > (len - 8u) / 4u)
-            continue;
-        uint32_t pos = 8u + pw_count * 4u;
-        if (pos + 2u > len)
-            continue;
-        const uint32_t akm_count = static_cast<uint32_t>(d[pos]) | (static_cast<uint32_t>(d[pos + 1]) << 8);
-        pos += 2u;
-        if (akm_count > (len - pos) / 4u)
-            continue;
-        for (uint32_t i = 0; i < akm_count; ++i, pos += 4u) {
-            if (d[pos] == 0x00 && d[pos + 1] == 0x0f && d[pos + 2] == 0xac) {
-                const uint8_t suite = d[pos + 3];
-                if (suite == 2 || suite == 6)
-                    has_psk = true;
-                else if (suite == 8 || suite == 9)
-                    has_sae = true;
+        if (id == 48 && len >= 8) {
+            const uint32_t pw_count = static_cast<uint32_t>(d[6]) | (static_cast<uint32_t>(d[7]) << 8);
+            if (pw_count > (len - 8u) / 4u)
+                continue;
+            uint32_t pos = 8u + pw_count * 4u;
+            if (pos + 2u > len)
+                continue;
+            const uint32_t akm_count = static_cast<uint32_t>(d[pos]) | (static_cast<uint32_t>(d[pos + 1]) << 8);
+            pos += 2u;
+            if (akm_count > (len - pos) / 4u)
+                continue;
+            for (uint32_t i = 0; i < akm_count; ++i, pos += 4u) {
+                if (d[pos] == 0x00 && d[pos + 1] == 0x0f && d[pos + 2] == 0xac) {
+                    const uint8_t suite = d[pos + 3];
+                    if (suite == 2 || suite == 4 || suite == 6)
+                        sec.has_psk = true;
+                    else if (suite == 8 || suite == 9)
+                        sec.has_sae = true;
+                    else if (suite == 1 || suite == 3)
+                        sec.has_8021x = true;
+                    else if (suite == 5) {
+                        sec.has_8021x = true;
+                        sec.has_8021x_sha256 = true;
+                    } else if (suite == 11) {
+                        sec.has_8021x = true;
+                        sec.has_suite_b = true;
+                    } else if (suite == 12 || suite == 13) {
+                        sec.has_8021x = true;
+                        sec.has_suite_b_192 = true;
+                    }
+                }
+            }
+            if (pos + 2u <= len) {
+                const uint16_t caps = static_cast<uint16_t>(d[pos]) | (static_cast<uint16_t>(d[pos + 1]) << 8);
+                if (caps & 0x0040u)
+                    sec.mfp_required = true;
+            }
+        } else if (id == 221 && len >= 14 &&
+                   d[0] == 0x00 && d[1] == 0x50 && d[2] == 0xf2 && d[3] == 0x01 &&
+                   d[4] == 0x01 && d[5] == 0x00) {
+            // WPA1 vendor IE: OUI(3)+type(1)+ver(2)+group(4)+ucast_count(2)+ucast[4*n]+akm_count(2)+akm[4*m]
+            const uint32_t uc_count = static_cast<uint32_t>(d[10]) | (static_cast<uint32_t>(d[11]) << 8);
+            if (uc_count > (len - 12u) / 4u)
+                continue;
+            uint32_t pos = 12u + uc_count * 4u;
+            if (pos + 2u > len)
+                continue;
+            const uint32_t akm_count = static_cast<uint32_t>(d[pos]) | (static_cast<uint32_t>(d[pos + 1]) << 8);
+            pos += 2u;
+            if (akm_count > (len - pos) / 4u)
+                continue;
+            for (uint32_t i = 0; i < akm_count; ++i, pos += 4u) {
+                if (d[pos] == 0x00 && d[pos + 1] == 0x50 && d[pos + 2] == 0xf2) {
+                    if (d[pos + 3] == 1) {
+                        sec.has_8021x = true;
+                        sec.has_wpa1_8021x = true;
+                    } else if (d[pos + 3] == 2) {
+                        sec.has_psk = true;
+                    }
+                }
             }
         }
     }
@@ -437,6 +549,56 @@ bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out)
     for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
         if (!nw_wifi_bss_get(i, &out) && !memcmp(out.bssid, bssid, 6))
             return true;
+    }
+    return false;
+}
+
+bool find_bss_for_join(const uint8_t *ssid, uint32_t ssid_len, const uint8_t bssid[6], bool has_bssid, nw_bss_info &out)
+{
+    if (has_bssid && find_bss_by_bssid(bssid, out))
+        return true;
+    int best = -200;
+    bool found = false;
+    nw_bss_info cand;
+    for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
+        if (nw_wifi_bss_get(i, &cand))
+            continue;
+        if (cand.ssid_len != ssid_len || memcmp(cand.ssid, ssid, ssid_len) != 0)
+            continue;
+        if (cand.signal_dbm > best) {
+            best = cand.signal_dbm;
+            out = cand;
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool find_rsn_or_wpa_ie(const uint8_t *ie, uint16_t ie_len, const uint8_t *&found, uint16_t &found_len)
+{
+    found = nullptr;
+    found_len = 0;
+    if (!ie)
+        return false;
+    const uint8_t *wpa = nullptr;
+    uint16_t wpa_len = 0;
+    for (unsigned o = 0; o + 2 <= ie_len && o + 2 + ie[o + 1] <= ie_len; o += 2 + ie[o + 1]) {
+        const uint16_t total = static_cast<uint16_t>(2u + ie[o + 1]);
+        if (ie[o] == 48) {
+            found = ie + o;
+            found_len = total;
+            return true;
+        }
+        if (!wpa && ie[o] == 221 && ie[o + 1] >= 4 &&
+            ie[o + 2] == 0x00 && ie[o + 3] == 0x50 && ie[o + 4] == 0xf2 && ie[o + 5] == 0x01) {
+            wpa = ie + o;
+            wpa_len = total;
+        }
+    }
+    if (wpa) {
+        found = wpa;
+        found_len = wpa_len;
+        return true;
     }
     return false;
 }
@@ -694,7 +856,8 @@ int map_state(unsigned s)
     switch (s) {
     case NW_STA_SCANNING: return 1;
     case NW_STA_AUTH: return 2;
-    case NW_STA_ASSOC: case NW_STA_KEYS: return 3;
+    case NW_STA_ASSOC: return 3;
+    case NW_STA_KEYS: return gEnterpriseAssocSent ? 4 : 3;
     case NW_STA_UP: return 4;
     default: return 0;
     }
@@ -835,11 +998,27 @@ int associate(apple80211req &rq)
         auth_lower, auth_upper, a.key_length, a.key_cipher, a.key_flags);
     if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64)
         return EINVAL;
-    // Open networks, WPA/WPA3 passphrases (cipher 10, 8..64 bytes) and a 32-byte PMK (cipher 6).
-    if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) || (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 64)))
-        return EINVAL;
     const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
     const bool hasKey = a.key_length != 0;
+    nw_bss_info targetBss{};
+    bss_security_info targetSec{};
+    const bool foundBss = find_bss_for_join(a.ssid, a.ssid_length, a.bssid, hasBssid, targetBss);
+    if (foundBss)
+        parse_bss_security(targetBss.ie, targetBss.ie_len, targetSec);
+    const bool authEnterprise = (auth_upper & kAuthUpperEnterpriseMask) != 0;
+    const bool bssOnly8021x = foundBss && targetSec.has_8021x && !targetSec.has_psk && !targetSec.has_sae;
+    const bool isEnterprise = bssOnly8021x || (!hasKey && (authEnterprise || (foundBss && targetSec.has_8021x)));
+    if (isEnterprise) {
+        // 802.1X Enterprise joins arrive with key_length == 0 (full EAP via eapolclient) or a cached PMK/PMKSA/MSK.
+        if (hasKey && !((a.key_cipher == kCipherPmk || a.key_cipher == kCipherPmksa || a.key_cipher == kCipherMsk) &&
+                        a.key_length >= 16 && a.key_length <= 64))
+            return EINVAL;
+    } else {
+        // Open networks, WPA/WPA3 passphrases (cipher 10, 8..64 bytes) and a 32-byte PMK (cipher 6).
+        if (hasKey && !((a.key_cipher == kCipherPmk && a.key_length == 32) ||
+                        (a.key_cipher == kCipherPwd && a.key_length >= 8 && a.key_length <= 64)))
+            return EINVAL;
+    }
     if (!gPower)
         return ENETDOWN;
     gUserActed = true;   // from here the menu owns the radio
@@ -857,30 +1036,54 @@ int associate(apple80211req &rq)
     char pass[65];
     memset(pass, 0, sizeof pass);
     unsigned keyLength = a.key_length;
-    if (hasKey && a.key_cipher == 6) {   // the daemon derived the PMK: the supplicant takes it as 64 hex digits
+    if (!isEnterprise && hasKey && a.key_cipher == kCipherPmk) {   // the daemon derived the PMK: the supplicant takes it as 64 hex digits
         static const char hex[] = "0123456789abcdef";
         for (int i = 0; i < 32; i++) {
             pass[2 * i] = hex[a.key[i] >> 4];
             pass[2 * i + 1] = hex[a.key[i] & 15];
         }
         keyLength = 64;
-    } else if (hasKey) {
+    } else if (!isEnterprise && hasKey) {
         memcpy(pass, a.key, a.key_length);
+    }
+    uint32_t connectFlags = 0;
+    if (isEnterprise) {
+        connectFlags |= NW_CONNECT_ENTERPRISE;
+        if ((auth_upper & kAuthUpperWpa3Enterprise192) ||
+            (foundBss && targetSec.has_suite_b_192 && !targetSec.has_8021x_sha256 &&
+             !targetSec.has_wpa1_8021x && !targetSec.has_suite_b)) {
+            connectFlags |= NW_CONNECT_SUITE_B_192 | NW_CONNECT_PMF_REQUIRED;
+        } else if (((auth_upper & kAuthUpperWpa3EnterpriseMask) &&
+                    !(auth_upper & (kAuthUpperWpa | kAuthUpperWpa2 | kAuthUpper8021x))) ||
+                   (foundBss && targetSec.mfp_required)) {
+            connectFlags |= NW_CONNECT_PMF_REQUIRED;
+        }
     }
     gAssocResult = kAssocPending;
     gAssocModern = rq.req_len == sizeof(assoc_request27);
     gLinkSuppressed = false;
     gBoardJoin = false;
+    gEnterpriseJoin = isEnterprise;
+    gEnterpriseAssocSent = false;
+    gRsnIeOverrideLen = 0;
     __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
-    log("a80211: join from the menu: layout %u, ssid length %u, bssid given %d, key length %u cipher %u\n", rq.req_len,
-        a.ssid_length, hasBssid, a.key_length, a.key_cipher);
-    gKeyed = hasKey;
-    gAuthUpper = hasKey ? auth_upper : 0;
-    gUsedPassphrase = hasKey && a.key_cipher == 10;
-    const int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
+    log("a80211: join from the menu: layout %u, ssid length %u, bssid given %d, key length %u cipher %u, enterprise %d flags %#x\n",
+        rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, isEnterprise, connectFlags);
+    gKeyed = hasKey || isEnterprise;
+    gAuthLower = auth_lower ? auth_lower : 1u;
+    gAuthUpper = (hasKey || isEnterprise) ? auth_upper : 0u;
+    gUsedPassphrase = !isEnterprise && hasKey && a.key_cipher == kCipherPwd;
+    const int r = nw_wifi_connect_ex(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr,
+                                     (!isEnterprise && hasKey) ? pass : nullptr,
+                                     (!isEnterprise && hasKey) ? keyLength : 0, connectFlags);
     if (!r) {
+        if (isEnterprise && hasKey)
+            (void)nw_wifi_set_pmk(a.key, a.key_length, hasBssid ? a.bssid : nullptr);
         x1e_wifi_wake();
     } else {
+        gEnterpriseJoin = false;
+        gEnterpriseAssocSent = false;
+        gAuthLower = 1;
         gAuthUpper = 0;
         gUsedPassphrase = false;
         gAssocResult = kAssocFailed;
@@ -921,9 +1124,13 @@ int apple80211(bool set, apple80211req &rq)
                 gPowerCycles++;
                 const bool board = gBoardJoin;
                 gBoardJoin = false;
+                gEnterpriseJoin = false;
+                gEnterpriseAssocSent = false;
                 gLinkSuppressed = true;
+                gAuthLower = 1;
                 gAuthUpper = 0;
                 gUsedPassphrase = false;
+                gRsnIeOverrideLen = 0;
                 gAssocResult = kAssocFailed;
                 __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
                 nw_wifi_disconnect();
@@ -945,7 +1152,63 @@ int apple80211(bool set, apple80211req &rq)
             log("a80211: leave request %d\n", type);
             leave();
             return 0;
-        case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: case kAbortScan:
+        case kAuthType: {
+            uint32_t in[4] = {};
+            if (rq.req_len >= 12 && !copy_in(rq, in, rq.req_len >= 16 ? 16 : 12)) {
+                if (in[1])
+                    gAuthLower = in[1];
+                if (in[2])
+                    gAuthUpper = in[2];
+            }
+            return 0;
+        }
+        case kCipherKey: {
+            // macOS eapolclient delivers the 802.1X MSK/PMK here via wireless_set_wpa_msk().
+            if (rq.req_len < 80)
+                return EINVAL;
+            cipher_key_req key{};
+            struct ClearKey { cipher_key_req &k; ~ClearKey() { memset(&k, 0, sizeof k); } } clearKey{key};
+            const uint32_t copyLen = rq.req_len < sizeof key ? rq.req_len : static_cast<uint32_t>(sizeof key);
+            if (copy_in(rq, &key, copyLen))
+                return EFAULT;
+            log("a80211: cipher key set: cipher %u len %u flags %#x index %u\n",
+                key.key_cipher_type, key.key_len, key.key_flags, key.key_index);
+            if (key.key_cipher_type == kCipherNone || key.key_len == 0) {
+                (void)nw_wifi_set_pmk(nullptr, 0, nullptr);
+                x1e_wifi_wake();
+                return 0;
+            }
+            if (key.key_cipher_type == kCipherPmk || key.key_cipher_type == kCipherPmksa ||
+                key.key_cipher_type == kCipherMsk) {
+                if (key.key_len < 16 || key.key_len > sizeof key.key)
+                    return EINVAL;
+                const bool hasEa = copyLen >= 98 &&
+                    (key.key_ea[0] | key.key_ea[1] | key.key_ea[2] | key.key_ea[3] | key.key_ea[4] | key.key_ea[5]) != 0;
+                const int r = nw_wifi_set_pmk(key.key, key.key_len, hasEa ? key.key_ea : nullptr);
+                if (!r)
+                    x1e_wifi_wake();
+                return r ? ENETDOWN : 0;
+            }
+            return 0;
+        }
+        case kRsnIe: {
+            if (rq.req_len < 6)
+                return EINVAL;
+            rsn_ie_req ie{};
+            const uint32_t copyLen = rq.req_len < sizeof ie ? rq.req_len : static_cast<uint32_t>(sizeof ie);
+            if (copy_in(rq, &ie, copyLen))
+                return EFAULT;
+            const uint16_t maxLen = copyLen > 6 ? static_cast<uint16_t>(copyLen - 6) : 0;
+            gRsnIeOverrideLen = ie.len <= maxLen && ie.len <= sizeof gRsnIeOverride ? ie.len : 0;
+            if (gRsnIeOverrideLen)
+                memcpy(gRsnIeOverride, ie.ie, gRsnIeOverrideLen);
+            return 0;
+        }
+        case kClearPmkCache:
+            (void)nw_wifi_set_pmk(nullptr, 0, nullptr);
+            x1e_wifi_wake();
+            return 0;
+        case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAbortScan:
             return 0;
         case kAfterJoin450: case kAfterLeave560: {
             // 4.33b: airportd sends 450 (56 bytes, ioctl) ~4 s after every association and gives up the join when it is
@@ -976,18 +1239,37 @@ int apple80211(bool set, apple80211req &rq)
     case kOpMode: return answer_value(rq, 1);   // station
     case kAuthType: {
         uint32_t authUpper = 0;
-        if (gKeyed && st.state >= NW_STA_ASSOC) {
-            if (gAuthUpper == kAuthUpperWpa3Sae || gAuthUpper == kAuthUpperWpa3FtSae) {
+        if ((gKeyed || gEnterpriseJoin) && st.state >= NW_STA_ASSOC) {
+            if (gEnterpriseJoin) {
+                if (gAuthUpper != 0) {
+                    authUpper = gAuthUpper;
+                } else {
+                    nw_bss_info b;
+                    bss_security_info sec{};
+                    if (find_bss_by_bssid(st.bssid, b))
+                        parse_bss_security(b.ie, b.ie_len, sec);
+                    if (sec.has_suite_b_192)
+                        authUpper = kAuthUpperWpa3Enterprise192;
+                    else if (sec.has_suite_b || (sec.has_8021x_sha256 && sec.mfp_required))
+                        authUpper = kAuthUpperWpa3Enterprise;
+                    else if (sec.has_8021x && !sec.has_wpa1_8021x)
+                        authUpper = kAuthUpperWpa2;
+                    else if (sec.has_wpa1_8021x)
+                        authUpper = kAuthUpperWpa;
+                    else
+                        authUpper = kAuthUpperWpa2;
+                }
+            } else if (gAuthUpper == kAuthUpperWpa3Sae || gAuthUpper == kAuthUpperWpa3FtSae) {
                 authUpper = gAuthUpper;
             } else {
                 nw_bss_info b;
-                bool has_psk = false, has_sae = false;
+                bss_security_info sec{};
                 if (find_bss_by_bssid(st.bssid, b))
-                    parse_bss_rsn_akms(b.ie, b.ie_len, has_psk, has_sae);
-                authUpper = (has_sae && (!has_psk || gUsedPassphrase)) ? kAuthUpperWpa3Sae : kAuthUpperWpa2Psk;
+                    parse_bss_security(b.ie, b.ie_len, sec);
+                authUpper = (sec.has_sae && (!sec.has_psk || gUsedPassphrase)) ? kAuthUpperWpa3Sae : kAuthUpperWpa2Psk;
             }
         }
-        w[0] = 1; w[1] = 1; w[2] = authUpper; w[3] = 0;
+        w[0] = 1; w[1] = gAuthLower ? gAuthLower : 1; w[2] = authUpper; w[3] = 0;
         return copy_out(rq, w, 16);
     }
     case kPowerSave: return answer_value(rq, 0);
@@ -1012,7 +1294,7 @@ int apple80211(bool set, apple80211req &rq)
         w[0] = 1;
         w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80 | 0x100;
         uint32_t active = 0;
-        if (st.state == NW_STA_UP) {
+        if (st.state == NW_STA_UP || (gEnterpriseAssocSent && st.state == NW_STA_KEYS)) {
             nw_bss_info b;
             uint32_t bw = 0x2;
             if (find_bss_by_bssid(st.bssid, b))
@@ -1038,7 +1320,7 @@ int apple80211(bool set, apple80211req &rq)
         return copy_out(rq, w, 16);
     }
     case kRssi: case kNoise: {   // {version, radios, unit (dBm), per chain[4], aggregate, extension per chain[4], aggregate}
-        if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
+        if (type == kRssi && st.state != NW_STA_UP && !(gEnterpriseAssocSent && st.state == NW_STA_KEYS)) return ENOENT;
         const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
         w[0] = 1; w[1] = 1; w[2] = 0;
         for (int i = 3; i < 13; i++) w[i] = v;
@@ -1049,6 +1331,38 @@ int apple80211(bool set, apple80211req &rq)
     case kDriverVersion: case kHardwareVersion:
         strlcpy(reinterpret_cast<char *>(out.raw), type == kDriverVersion ? "X1EWifi (Ath12kWifi)" : "Qualcomm WCN7850", 256);
         return copy_out(rq, out.raw, 256);
+    case kRsnIe: {
+        if (st.state < NW_STA_ASSOC)
+            return ENOENT;
+        rsn_ie_req *ie = reinterpret_cast<rsn_ie_req *>(out.raw);
+        ie->version = 1;
+        if (gRsnIeOverrideLen) {
+            ie->len = gRsnIeOverrideLen;
+            memcpy(ie->ie, gRsnIeOverride, gRsnIeOverrideLen);
+            return copy_out(rq, ie, sizeof *ie);
+        }
+        nw_bss_info b;
+        const uint8_t *rsn = nullptr;
+        uint16_t rsn_len = 0;
+        if (!find_bss_by_bssid(st.bssid, b) || !find_rsn_or_wpa_ie(b.ie, b.ie_len, rsn, rsn_len) ||
+            rsn_len > sizeof ie->ie)
+            return ENOENT;
+        ie->len = rsn_len;
+        memcpy(ie->ie, rsn, rsn_len);
+        return copy_out(rq, ie, sizeof *ie);
+    }
+    case kApIeList: {
+        if (st.state < NW_STA_ASSOC)
+            return ENOENT;
+        nw_bss_info b;
+        if (!find_bss_by_bssid(st.bssid, b) || !b.ie_len)
+            return ENOENT;
+        ap_ie_req *ap = reinterpret_cast<ap_ie_req *>(out.raw);
+        ap->version = 1;
+        ap->len = b.ie_len <= sizeof ap->ie_data ? b.ie_len : static_cast<uint32_t>(sizeof ap->ie_data);
+        memcpy(ap->ie_data, b.ie, ap->len);
+        return copy_out(rq, ap, sizeof *ap);
+    }
     case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3); }
     case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
     case kSupportedChannels: case kHwSupportedChannels: {
@@ -1209,6 +1523,26 @@ extern "C" void x1e_a80211_scan_done(void)
     post_event(kEvScanDone, nullptr, 0);
 }
 
+extern "C" void x1e_a80211_assoc_done(int result)
+{
+    if (!gPower || gLinkSuppressed || !gEnterpriseJoin || result != NW_RES_OK || gEnterpriseAssocSent)
+        return;
+    nw_wifi_status snapshot;
+    nw_wifi_status_get(&snapshot);
+    if (snapshot.state < NW_STA_ASSOC)
+        return;
+    gEnterpriseAssocSent = true;
+    gAssocResult = kAssocOk;
+    const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+    log("a80211: 802.1X association complete; bringing en0 up for eapolclient\n");
+    post_link(true);
+    if (pending)
+        post_association_result();
+    post_event(kEvSsidChanged, nullptr, 0);
+    post_event(kEvBssidChanged, nullptr, 0);
+    link_signal(snapshot.signal_dbm);
+}
+
 extern "C" void x1e_a80211_connect_done(int result)
 {
     if (!gPower || gLinkSuppressed) {
@@ -1220,6 +1554,18 @@ extern "C" void x1e_a80211_connect_done(int result)
     if (result == NW_RES_OK && snapshot.state != NW_STA_UP) {
         log("a80211: authorization without an active link ignored\n");
         return;
+    }
+    if (result == NW_RES_OK && gEnterpriseJoin && gEnterpriseAssocSent) {
+        // 802.1X Enterprise: assoc + link UP were already posted when 802.11 association succeeded.
+        // Notify airportd/configd that the RSN 4-way handshake has finished without bouncing en0.
+        log("a80211: 802.1X 4-way handshake complete\n");
+        post_event(kEvRsnHandshakeDone, nullptr, 0);
+        link_signal(snapshot.signal_dbm);
+        return;
+    }
+    if (result != NW_RES_OK) {
+        gEnterpriseJoin = false;
+        gEnterpriseAssocSent = false;
     }
     gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
@@ -1237,8 +1583,12 @@ extern "C" void x1e_a80211_link_lost(int reason)
 {
     gAssocResult = kAssocFailed;
     gBoardJoin = false;
+    gEnterpriseJoin = false;
+    gEnterpriseAssocSent = false;
+    gAuthLower = 1;
     gAuthUpper = 0;
     gUsedPassphrase = false;
+    gRsnIeOverrideLen = 0;
     post_link_down(true, reason);
 }
 

@@ -27,6 +27,7 @@ CLANG = os.environ.get("CLANG", "clang-23")
 AWDL_UNIT = "src/nw_awdl_bridge.c"
 AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
+ENTERPRISE_PATCH = ROOT / "patches/drivers/Ath12kWifi-8021x-enterprise.patch"
 
 resource = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).strip()
 FLAGS = [
@@ -165,6 +166,38 @@ def patch_dp_peer_id_zero():
     p.write_text(s)
 
 
+def patch_8021x_enterprise():
+    # W12: enable 802.1X Enterprise (WPA/WPA2/WPA3-Enterprise) AKMs, split EAPOL 0x888e RX/TX,
+    # external PMK handoff (nw_wifi_set_pmk / NW_CONTROL_PMK_UPDATE), and M1 buffering.
+    if not ENTERPRISE_PATCH.is_file():
+        return ""
+    patch_bytes = ENTERPRISE_PATCH.read_bytes()
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+    forward = subprocess.run(
+        ["patch", "-p1", "--forward", "--batch", "--dry-run", "-i", str(ENTERPRISE_PATCH)],
+        cwd=SRC, capture_output=True, text=True,
+    )
+    if forward.returncode == 0:
+        apply_res = subprocess.run(
+            ["patch", "-p1", "--forward", "--batch", "-i", str(ENTERPRISE_PATCH)],
+            cwd=SRC, capture_output=True, text=True,
+        )
+        if apply_res.returncode != 0:
+            raise RuntimeError(f"failed to apply {ENTERPRISE_PATCH.name}:\n{apply_res.stdout}\n{apply_res.stderr}")
+        print(f"applied {ENTERPRISE_PATCH.name} to {SRC}")
+        return digest
+    reverse = subprocess.run(
+        ["patch", "-p1", "--reverse", "--batch", "--dry-run", "-i", str(ENTERPRISE_PATCH)],
+        cwd=SRC, capture_output=True, text=True,
+    )
+    if reverse.returncode == 0:
+        return digest
+    raise RuntimeError(
+        f"{ENTERPRISE_PATCH.name} neither applies cleanly nor appears already applied to {SRC}:\n"
+        f"{forward.stdout}\n{forward.stderr}"
+    )
+
+
 def bridge_signature(source, extra):
     digest = hashlib.sha256()
     digest.update(json.dumps([CLANG, *extra, *FLAGS]).encode())
@@ -198,11 +231,17 @@ def refresh_bridge():
 
 
 def build(incremental):
+    enterprise_digest = patch_8021x_enterprise()
+    enterprise_stamp = OBJ / "8021x-enterprise.sha256"
+    enterprise_current = (
+        not enterprise_digest
+        or (enterprise_stamp.is_file() and enterprise_stamp.read_text().strip() == enterprise_digest)
+    )
     lines = [line.strip() for line in (SRC / "tools/sources.txt").read_text().splitlines()]
     jobs = [job(line) for line in lines if line and not line.startswith("#")]
     manifest = OBJ / "objects.json"
     objects = [str(dest) for _, dest, _ in jobs]
-    if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
+    if incremental and enterprise_current and manifest.is_file() and json.loads(manifest.read_text()) == objects:
         if all(dest.is_file() or source == SRC / AWDL_UNIT for source, dest, _ in jobs):
             return refresh_bridge()
     patch_bhie_hooks()
@@ -225,6 +264,8 @@ def build(incremental):
             (staging / dest.name).replace(dest)
         (staging / "undefined.txt").replace(OBJ / "undefined.txt")
         (staging / "objects.json").replace(manifest)
+        if enterprise_digest:
+            enterprise_stamp.write_text(enterprise_digest + "\n")
     print(f"{len(missing)} symbols left for board / XNU -> {OBJ / 'undefined.txt'}")
     return 0
 
