@@ -2574,6 +2574,8 @@ void x1eAudioGlinkPoll()
     IOLockUnlock(gX1EBattLock);
 }
 static bool gX1EPmicUp = false;
+static bool gX1EBattNotifReqSent = false;
+static bool gX1EBattNeedRefresh = false;
 static uint32_t gX1EBattPollTicks = 0u;
 static x1e_batt::BattSnapshot gX1EBattSnap = {};
 static x1e_batt::TypecPanSnap *gX1ETypecPan = nullptr;
@@ -2606,6 +2608,11 @@ static void x1eGlinkKick(void *)
 static void x1ePmicStateCb(void *, QcomGlinkChannel *, int up)
 {
     gX1EPmicUp = (up != 0);
+    if (!gX1EPmicUp) {
+        gX1EBattNotifReqSent = false;
+    } else {
+        gX1EBattNeedRefresh = true;
+    }
     IOLog("X1EBattery: PMIC_RTR_ADSP_APPS channel %s\n", gX1EPmicUp ? "UP" : "DOWN");
 }
 
@@ -2698,53 +2705,17 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
     const uint8_t *payload = data + sizeof(hdr);
     uint32_t plen = len - (uint32_t)sizeof(hdr);
 
-    if (hdr.opcode == x1e_batt::kOpBatInfo && plen >= sizeof(x1e_batt::BattInfoPayload)) {
+    if (hdr.opcode == x1e_batt::kOpNotif) {
+        gX1EBattSnap.notifRxCount++;
+        gX1EBattNeedRefresh = true;
+    } else if (hdr.opcode == x1e_batt::kOpBatInfo && plen >= sizeof(x1e_batt::BattInfoPayload)) {
         x1e_batt::BattInfoPayload info;
         memcpy(&info, payload, sizeof(info));
-        gX1EBattSnap.infoValid = true;
-        gX1EBattSnap.infoRxCount++;
-        gX1EBattSnap.powerUnit = info.power_unit;
-        gX1EBattSnap.designCap = info.design_capacity;
-        gX1EBattSnap.fullCap = info.last_full_capacity;
-        gX1EBattSnap.designMv = info.design_voltage;
-        gX1EBattSnap.cycleCount = info.cycle_count;
+        x1e_batt::applyBattInfo(gX1EBattSnap, info);
     } else if (hdr.opcode == x1e_batt::kOpBatStatus && plen >= sizeof(x1e_batt::BattStatusPayload)) {
         x1e_batt::BattStatusPayload st;
         memcpy(&st, payload, sizeof(st));
-        gX1EBattSnap.statusValid = true;
-        gX1EBattSnap.statusRxCount++;
-        gX1EBattSnap.batState = st.battery_state;
-        gX1EBattSnap.curCap = st.capacity;
-        gX1EBattSnap.rate = st.rate;
-        gX1EBattSnap.voltageMv = st.battery_voltage;
-        gX1EBattSnap.powerState = st.power_state;
-        gX1EBattSnap.chgSource = st.charging_source;
-        gX1EBattSnap.tempDeciK = st.temperature;
-
-        bool disch = (st.battery_state & 1u) != 0;
-        bool chg   = (st.battery_state & 2u) != 0;
-        bool ext   = (st.charging_source != 0u) || ((st.power_state & 1u) != 0);
-        uint32_t denom = gX1EBattSnap.fullCap > 0u ? gX1EBattSnap.fullCap : gX1EBattSnap.designCap;
-        int pct = 50;
-        if (denom > 0u) {
-            pct = (int)(((uint64_t)st.capacity * 100ULL + (denom / 2u)) / denom);
-            if (pct > 100) pct = 100;
-            if (pct < 0) pct = 0;
-        }
-        int ma = 0;
-        if (st.rate != 0xFFFFFFFFu && st.rate < 0x80000000u) {
-            if (gX1EBattSnap.powerUnit == 0u && st.battery_voltage >= 3000u) {
-                ma = (int)(((uint64_t)st.rate * 1000ULL) / st.battery_voltage);
-            } else {
-                ma = (int)st.rate;
-            }
-            if (disch && ma > 0) ma = -ma;
-        }
-        gX1EBattSnap.percent = pct;
-        gX1EBattSnap.external = ext;
-        gX1EBattSnap.charging = chg;
-        gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
-        gX1EBattSnap.amperageMa = ma;
+        x1e_batt::applyBattStatus(gX1EBattSnap, st);
 
         if (!gX1ESmartBattery && gX1EDisplay) {
             gX1ESmartBattery = OSTypeAlloc(AppleSmartBattery);
@@ -2769,11 +2740,13 @@ static void x1eBattPublishIoreg()
     if (!gX1EDisplay) return;
     char buf[384];
     snprintf(buf, sizeof(buf),
-        "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u)",
-        gX1EPmicUp ? 1 : 0, gX1EBattSnap.percent, gX1EBattSnap.external ? 1 : 0, gX1EBattSnap.charging ? 1 : 0,
-        gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
+        "up=%d pct=%d%%(raw=%d%%,vfb=%d) ext=%d chg=%d full=%d mV=%u(ocv=%d) mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u,n=%u)",
+        gX1EPmicUp ? 1 : 0, gX1EBattSnap.percent, gX1EBattSnap.rawPercent, gX1EBattSnap.voltageFallback ? 1 : 0,
+        gX1EBattSnap.external ? 1 : 0, gX1EBattSnap.charging ? 1 : 0, gX1EBattSnap.full ? 1 : 0,
+        gX1EBattSnap.voltageMv, gX1EBattSnap.ocvCellMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
         gX1EBattSnap.designCap, gX1EBattSnap.powerUnit, gX1EBattSnap.cycleCount, gX1EBattSnap.chgSource,
-        gX1EBattSnap.batState, gX1EBattSnap.powerState, gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount);
+        gX1EBattSnap.batState, gX1EBattSnap.powerState, gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount,
+        gX1EBattSnap.statusRxCount, gX1EBattSnap.notifRxCount);
     gX1EDisplay->setProperty("X1EBattery", buf);
 
     char gbuf[384];
@@ -2836,12 +2809,27 @@ static void x1eBattPollStepLocked()
 
     if (gX1EPmicUp && gX1EPmicChan) {
         gX1EBattPollTicks++;
-        if (!gX1EBattSnap.infoValid) {
+        if (!gX1EBattNotifReqSent) {
+            x1e_batt::BattEnableReq ereq = {
+                { x1e_batt::kOwnerBattmgr, x1e_batt::kTypeNotify, x1e_batt::kOpReqNotif },
+                0u, 0u, 0u, 0u
+            };
+            if (qcom_glink_send(&gX1EGlink, gX1EPmicChan, &ereq, sizeof(ereq)) == QcomGlinkOk) {
+                gX1EBattNotifReqSent = true;
+            }
+        }
+        const bool needInfo = !gX1EBattSnap.infoValid || gX1EBattNeedRefresh || (gX1EBattPollTicks % 300u) == 0u;
+        const bool needStatus = !gX1EBattSnap.statusValid || gX1EBattNeedRefresh || (gX1EBattPollTicks % 25u) == 0u;
+        if (needInfo) {
             x1e_batt::BattUpdateReq req = { { x1e_batt::kOwnerBattmgr, x1e_batt::kTypeReqResp, x1e_batt::kOpBatInfo }, 0u };
             (void)qcom_glink_send(&gX1EGlink, gX1EPmicChan, &req, sizeof(req));
-        } else if (!gX1EBattSnap.statusValid || (gX1EBattPollTicks % 25u) == 0u) {
+        }
+        if (needStatus && gX1EBattSnap.infoValid) {
             x1e_batt::BattUpdateReq req = { { x1e_batt::kOwnerBattmgr, x1e_batt::kTypeReqResp, x1e_batt::kOpBatStatus }, 0u };
             (void)qcom_glink_send(&gX1EGlink, gX1EPmicChan, &req, sizeof(req));
+        }
+        if (needInfo && needStatus && gX1EBattSnap.infoValid) {
+            gX1EBattNeedRefresh = false;
         }
         for (int i = 0; i < 8; ++i) {
             if (qcom_glink_poll(&gX1EGlink) <= 0) break;

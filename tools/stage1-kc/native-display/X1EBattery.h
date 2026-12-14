@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifndef X1E_BATT_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -15,6 +16,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include "X1EAdspSurvey.h"
 #include "QcomGlink.h"
+#endif
 
 namespace x1e_batt {
 
@@ -155,6 +157,15 @@ struct __attribute__((packed)) BattUpdateReq {
     uint32_t battery_id;
 };
 
+struct __attribute__((packed)) BattEnableReq {
+    PmicGlinkHdr hdr;
+    uint32_t battery_id;
+    uint32_t power_state;
+    uint32_t low_capacity;
+    uint32_t high_capacity;
+};
+static_assert(sizeof(BattEnableReq) == 28u, "PMIC GLINK battmgr enable req must be 28 bytes");
+
 struct __attribute__((packed)) BattInfoPayload {
     uint32_t power_unit;          // 0=mWh, 1=mAh
     uint32_t design_capacity;
@@ -191,18 +202,228 @@ struct BattSnapshot {
     uint32_t powerState;
     uint32_t chgSource;
     uint32_t tempDeciK;
+    int rawPercent;
     int percent;
+    int ocvCellMv;
+    bool voltageFallback;
     bool external;
     bool charging;
     bool full;
+    bool atWarn;
+    bool atCritical;
     int amperageMa;
+    int timeRemainingMin;
     uint32_t rxCount;
     uint32_t infoRxCount;
     uint32_t statusRxCount;
+    uint32_t notifRxCount;
 };
+
+static inline uint32_t estimateCellCount(uint32_t designMv, uint32_t voltageMv) {
+    uint32_t refMv = (designMv >= 5000u && designMv <= 24000u)
+        ? designMv
+        : ((voltageMv >= 5000u && voltageMv <= 24000u) ? voltageMv : 7740u);
+    uint32_t cells = (refMv + 1900u) / 3850u;
+    if (cells < 1u) cells = 1u;
+    if (cells > 6u) cells = 6u;
+    return cells;
+}
+
+static inline int estimateCellOcvMv(uint32_t voltageMv, uint32_t cells, int ma, bool external) {
+    if (voltageMv < 3000u || cells == 0u) return 0;
+    int vCell = static_cast<int>(voltageMv / cells);
+    // Typical 2S2P laptop pack internal resistance is ~90 mOhm (~45 mOhm/cell).
+    // Compensate terminal voltage for IR rise during charging or sag during discharging.
+    int effMa = ma;
+    if (effMa == 0 && !external) {
+        effMa = -800; // conservative light discharge load when rate is unavailable
+    }
+    int irMv = (effMa * 45) / 1000;
+    if (irMv > 250) irMv = 250;
+    if (irMv < -250) irMv = -250;
+    return vCell - irMv;
+}
+
+static inline int ocvCellToPercent(int ocvCellMv) {
+    // High-voltage Li-Po (3.85-3.87 V nominal, 4.35-4.40 V full, 3.30 V cutoff) OCV curve.
+    static constexpr struct { int mv; int pct; } kPts[] = {
+        { 3300,   0 },
+        { 3450,   5 },
+        { 3580,  10 },
+        { 3670,  20 },
+        { 3740,  30 },
+        { 3800,  45 },
+        { 3860,  55 },
+        { 3950,  70 },
+        { 4070,  85 },
+        { 4210,  95 },
+        { 4330, 100 },
+    };
+    static constexpr size_t kN = sizeof(kPts) / sizeof(kPts[0]);
+    if (ocvCellMv <= kPts[0].mv) return kPts[0].pct;
+    if (ocvCellMv >= kPts[kN - 1].mv) return kPts[kN - 1].pct;
+    for (size_t i = 1; i < kN; ++i) {
+        if (ocvCellMv <= kPts[i].mv) {
+            int mv0 = kPts[i - 1].mv, mv1 = kPts[i].mv;
+            int p0 = kPts[i - 1].pct, p1 = kPts[i].pct;
+            int num = (ocvCellMv - mv0) * (p1 - p0);
+            int den = mv1 - mv0;
+            return p0 + (num + den / 2) / den;
+        }
+    }
+    return 100;
+}
+
+static inline void applyBattInfo(BattSnapshot &s, const BattInfoPayload &info) {
+    s.infoValid = true;
+    s.infoRxCount++;
+    s.powerUnit = info.power_unit;
+    s.designCap = info.design_capacity;
+    s.fullCap = info.last_full_capacity;
+    s.designMv = info.design_voltage;
+    s.cycleCount = info.cycle_count;
+}
+
+static inline void applyBattStatus(BattSnapshot &s, const BattStatusPayload &st) {
+    s.statusValid = true;
+    s.statusRxCount++;
+    s.batState = st.battery_state;
+    s.curCap = st.capacity;
+    s.rate = st.rate;
+    s.voltageMv = st.battery_voltage;
+    s.powerState = st.power_state;
+    s.chgSource = st.charging_source;
+    s.tempDeciK = st.temperature;
+
+    bool dischFlag = ((st.battery_state & 1u) != 0) || ((st.power_state & 2u) != 0);
+    bool chgFlag   = ((st.battery_state & 2u) != 0) || ((st.power_state & 4u) != 0);
+    bool ext       = (st.charging_source != 0u) || ((st.power_state & 1u) != 0);
+
+    // Rate in BATTMGR_BAT_STATUS may be signed (negative on discharge) or unsigned magnitude.
+    // 0xFFFFFFFF indicates unknown rate.
+    int ma = 0;
+    if (st.rate != 0xFFFFFFFFu && st.rate != 0x80000000u) {
+        int32_t srate = static_cast<int32_t>(st.rate);
+        bool neg = (srate < 0);
+        uint32_t mag = neg ? static_cast<uint32_t>(-srate) : static_cast<uint32_t>(srate);
+        if (mag <= 200000u) {
+            if (s.powerUnit == 0u && st.battery_voltage >= 3000u) {
+                ma = static_cast<int>((static_cast<uint64_t>(mag) * 1000ULL) / st.battery_voltage);
+            } else {
+                ma = static_cast<int>(mag);
+            }
+            if (neg || dischFlag) ma = -ma;
+            if (!ext && ma > 0) ma = -ma;
+        }
+    }
+
+    uint32_t denom = (s.fullCap > 0u) ? s.fullCap : s.designCap;
+    int rawPct = 50;
+    if (denom > 0u) {
+        rawPct = static_cast<int>((static_cast<uint64_t>(st.capacity) * 100ULL + (denom / 2u)) / denom);
+        if (rawPct > 100) rawPct = 100;
+        if (rawPct < 0) rawPct = 0;
+    }
+
+    uint32_t cells = estimateCellCount(s.designMv, st.battery_voltage);
+    int instOcv = estimateCellOcvMv(st.battery_voltage, cells, ma, ext);
+    if (instOcv > 0) {
+        int delta = instOcv - s.ocvCellMv;
+        if (s.ocvCellMv <= 0 || delta > 250 || delta < -250) {
+            s.ocvCellMv = instOcv;
+        } else {
+            s.ocvCellMv = (s.ocvCellMv * 3 + instOcv + 2) / 4;
+        }
+    }
+
+    bool chg = chgFlag;
+    bool disch = dischFlag;
+    if (ext) {
+        if (ma >= 200) {
+            chg = true;
+            disch = false;
+        } else if (ma <= -200) {
+            chg = false;
+            disch = true;
+        }
+    } else {
+        chg = false;
+        disch = true;
+    }
+
+    // Detect fuel-gauge desynchronization where firmware reports near-full capacity
+    // while measured open-circuit cell voltage is far below full.
+    int estPct = (s.ocvCellMv > 0) ? ocvCellToPercent(s.ocvCellMv) : rawPct;
+    if (s.ocvCellMv > 0) {
+        bool severeDesync =
+            (rawPct >= 90 && s.ocvCellMv < 3950) ||
+            (rawPct >= 80 && s.ocvCellMv < 3800) ||
+            (rawPct >= 50 && s.ocvCellMv < 3550) ||
+            (rawPct >= 95 && chg && ma >= 500 && s.ocvCellMv < 4150);
+        if (severeDesync) {
+            s.voltageFallback = true;
+        } else if (s.voltageFallback) {
+            int diff = rawPct - estPct;
+            if (diff < 0) diff = -diff;
+            if (diff <= 10) {
+                s.voltageFallback = false;
+            }
+        }
+    }
+
+    int pct = s.voltageFallback ? estPct : rawPct;
+    if (chg && ma >= 300 && pct >= 100) {
+        pct = 99;
+    }
+    if (pct < 1 && st.battery_voltage >= 3000u && (s.ocvCellMv > 3320 || ext)) {
+        pct = 1;
+    }
+
+    // If desynced and plugged in with low voltage (e.g. trickle charge before current reports),
+    // avoid falsely showing FullyCharged.
+    if (ext && !disch && s.voltageFallback && pct < 98 && !chg) {
+        chg = true;
+    }
+    bool full = ext && !chg && !disch && (pct >= 98) && (s.ocvCellMv == 0 || s.ocvCellMv >= 4180);
+
+    uint32_t mv = (s.designMv >= 5000u) ? s.designMv : (st.battery_voltage >= 5000u ? st.battery_voltage : 7740u);
+    uint32_t fullEnergy = (s.fullCap > 0u) ? s.fullCap : s.designCap;
+    uint32_t rawFullMah = (s.powerUnit == 0u)
+        ? static_cast<uint32_t>((static_cast<uint64_t>(fullEnergy) * 1000ULL) / mv)
+        : fullEnergy;
+    uint32_t rawCurMah = s.voltageFallback
+        ? static_cast<uint32_t>((static_cast<uint64_t>(rawFullMah) * static_cast<uint64_t>(pct) + 50ULL) / 100ULL)
+        : ((s.powerUnit == 0u)
+            ? static_cast<uint32_t>((static_cast<uint64_t>(st.capacity) * 1000ULL) / mv)
+            : st.capacity);
+
+    int timeMin = -1;
+    if (chg && ma >= 100 && rawFullMah > rawCurMah) {
+        uint32_t rem = rawFullMah - rawCurMah;
+        timeMin = static_cast<int>((static_cast<uint64_t>(rem) * 60ULL) / static_cast<uint64_t>(ma));
+        if (timeMin > 1440) timeMin = 1440;
+    } else if (disch && ma <= -100 && rawCurMah > 0u) {
+        uint32_t drain = static_cast<uint32_t>(-ma);
+        timeMin = static_cast<int>((static_cast<uint64_t>(rawCurMah) * 60ULL) / static_cast<uint64_t>(drain));
+        if (timeMin > 1440) timeMin = 1440;
+    } else if (full) {
+        timeMin = 0;
+    }
+
+    s.rawPercent = rawPct;
+    s.percent = pct;
+    s.external = ext;
+    s.charging = chg;
+    s.full = full;
+    s.atWarn = !ext && (pct <= 10);
+    s.atCritical = !ext && (pct <= 5 || (st.battery_state & 4u) != 0);
+    s.amperageMa = ma;
+    s.timeRemainingMin = timeMin;
+}
 
 } // namespace x1e_batt
 
+#ifndef X1E_BATT_HOST_TEST
 class AppleSmartBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(AppleSmartBattery)
 public:
@@ -218,25 +439,50 @@ public:
         if (sym) setPSProperty(sym, val ? kOSBooleanTrue : kOSBooleanFalse);
         OSSafeReleaseNULL(sym);
     }
+    void setStr(const char *key, const char *val) {
+        const OSSymbol *sym = OSSymbol::withCString(key);
+        OSString *str = OSString::withCString(val);
+        if (sym && str) setPSProperty(sym, str);
+        OSSafeReleaseNULL(str);
+        OSSafeReleaseNULL(sym);
+    }
     void publishSnapshot(const x1e_batt::BattSnapshot &s) {
         setBatteryInstalled(true);
         setExternalConnected(s.external);
         setExternalChargeCapable(s.external);
         setIsCharging(s.charging);
-        setAtWarnLevel(false);
-        setAtCriticalLevel(false);
+        setAtWarnLevel(s.atWarn);
+        setAtCriticalLevel(s.atCritical);
         setCurrentCapacity(s.percent);
         setMaxCapacity(100);
-        setVoltage(s.voltageMv > 0 ? (int)s.voltageMv : 8000);
+        setVoltage(s.voltageMv > 0 ? (int)s.voltageMv : 7740);
         setAmperage(s.amperageMa);
         if (s.cycleCount > 0) setCycleCount((int)s.cycleCount);
         setFlag("FullyCharged", s.full);
         setFlag("AppleRawExternalConnected", s.external);
         setNum("InstantAmperage", s.amperageMa);
-        uint32_t mv = (s.designMv >= 5000u) ? s.designMv : (s.voltageMv >= 5000u ? s.voltageMv : 7720u);
-        uint32_t rawCurMah = (s.powerUnit == 0u) ? (uint32_t)(((uint64_t)s.curCap * 1000ULL) / mv) : s.curCap;
+        setNum("PermanentFailureStatus", 0);
+        setStr("BatterySerialNumber", "X1E80100-BATT0");
+        setStr("Serial", "X1E80100-BATT0");
+        if (s.timeRemainingMin >= 0) {
+            setNum("TimeRemaining", s.timeRemainingMin);
+            if (s.charging) {
+                setNum("AvgTimeToFull", s.timeRemainingMin);
+                setNum("AvgTimeToEmpty", 65535);
+            } else if (!s.external) {
+                setNum("AvgTimeToEmpty", s.timeRemainingMin);
+                setNum("AvgTimeToFull", 65535);
+            } else {
+                setNum("AvgTimeToFull", 0);
+                setNum("AvgTimeToEmpty", 65535);
+            }
+        }
+        uint32_t mv = (s.designMv >= 5000u) ? s.designMv : (s.voltageMv >= 5000u ? s.voltageMv : 7740u);
         uint32_t rawFullMah = (s.powerUnit == 0u) ? (uint32_t)(((uint64_t)s.fullCap * 1000ULL) / mv) : s.fullCap;
         uint32_t rawDesMah = (s.powerUnit == 0u) ? (uint32_t)(((uint64_t)s.designCap * 1000ULL) / mv) : s.designCap;
+        uint32_t rawCurMah = s.voltageFallback
+            ? (uint32_t)(((uint64_t)rawFullMah * (uint64_t)s.percent + 50ULL) / 100ULL)
+            : ((s.powerUnit == 0u) ? (uint32_t)(((uint64_t)s.curCap * 1000ULL) / mv) : s.curCap);
         if (rawFullMah > 0) {
             setNum("AppleRawCurrentCapacity", rawCurMah);
             setNum("AppleRawMaxCapacity", rawFullMah);
@@ -253,3 +499,4 @@ public:
 };
 
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
+#endif
