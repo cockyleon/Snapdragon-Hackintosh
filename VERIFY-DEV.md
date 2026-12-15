@@ -497,4 +497,64 @@ sudo sysctl -w debug.x1e_clamshell=0
 ioreg -r -c IOPMrootDomain -d 1 | grep AppleClamshellState   # 预期无输出，合盖立刻恢复息屏
 ```
 
+---
+
+## 七、2026-12-16 第三轮实机验收进展与新增问题记录（回 Linux 修复清单）
+
+> 实机环境：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB），macOS 27.3（25.5.0 / 26C60），90 Hz，5 GHz Wi-Fi（信道 153 / 80 MHz），第三轮新 KC（含 `58eaff8` ~ `aa75a99`）。
+
+### 1. 第三轮六项复测结果总览（全部 6 项已实机完成）
+
+| 序号 | 特性 | 实机结论 | 实机测得证据与定位 |
+| :---: | :--- | :---: | :--- |
+| ① | 蓝牙 BLE Advertising（`58eaff8`） | **❌ 仍卡 `stack:OFF`（已锁定新根因）** | `0xFC79` 切 `0x85` 已生效（`Chip BCM_4355`），但 `Server.LE.Advertise` 仍未启动（`_initMultipleAdvertisingLocalCB` 报 `STATUS 701`，`Stack is not ready`）。反汇编 `/usr/sbin/bluetoothd` 实锤：`bluetoothd` 在发 `0xFC79` 前因读不到芯片平台型号，且 `LEHardwareModel` 未匹配 Apple Silicon 机型（工厂支持 `kern.bootargs` 的 `bt_pcie_srs=1/2` 或 `MGIsDeviceOneOfType`），提前把全局标志 `enableBTSpecAdvertisingSets` 设为 `0`；只有为 `1` 时 `LE_InitMultipleAdvertising`（`0x10022833c`）才会跳过 Broadcom `0xfd48`/`0xfd47` VSC 改走 WCN7850 原生 BT 5.0 Extended Advertising Sets（`0x2036~0x2039`） |
+| ② | 5 GHz AWDL、`coex2g` 与 `wifip2pd`（`4f9a05c`） | **✅ 通过** | `en0` 在 5 GHz CH 153 下默认 `dp_mode=0` / `mtu=1452`；开机后无需 `kill -9 wifip2pd`，`enabled AWDL after 0 retries`（`services=7`，零 `there is no Wi-Fi`）；常态 `coex2g=0`，HCI 日志实锤 `COEX_2G` 仅在 2.4 GHz ROC ~20 ms 驻留期短时置 `1` 后立即回 `0` |
+| ③ | 内置摄像头 OV02C10 Stage 2（`d5a86c3`） | **✅ Stage 9/1/2 全部通过 / ❌ Stage 3/4 硬卡死** | `d5a86c3` 的 `EGPIO_ENABLE` 路由修复 **100% 生效**：Stage 9（`railsFound=0x1f(l3m,l7b,l1m,l2c,l1c)`）、Stage 1（`rails=0x1f/0x1f pll0=0xe0000005 gdsc=0xf822f800`）与 Stage 2（**`stage2 OK cciVer=0x10070000 OV02C10 chipId=0x560243`**）一次通过！随后跑 `cam_ctrl=3`（刚出 OK 附近）触发整机快速硬卡死，需回 Linux 拉 `fetch-xnu-log.sh` 并排查 `setupSmmuLocked()` 与 Stage 3 CAMSS 时钟/GDSC |
+| ④ | 自动亮度 FastRPC（`0365484`） | **❌ 仍未生效（`calls=42 ok=10` 未变）** | 实测 `debug.x1e_fastrpc_status` 仍精确停在 `st=5 run=1 open=1 reg=1 smmu=1 cb=70 tx=47 rx=46 calls=42 ok=10 miss=1 wr=0 ram=0 err=0 last="/vendor/etc/sensors/sns_reg_config" miss0="oemconfig.so"`，`debug.x1e_sns_status` 仍为 `seen=[registry:0,ambient_light:0,color:0,...,suid:1]`，`src=idle reports=0`。说明 ADSP 依然在首次 `fread` 后立刻关闭放弃，需回 Linux 在 `apps_std_fread` 补精确线协议字节打印并与 `qcadsp8380.mbn` 反汇编逐字节核对 |
+| ⑤ | GPU 抢占零闪烁默认 & Slumber 计时（`6b61047`） | **✅ 默认与计时通过** | 默认 `debug.x1e_gpu_preempt=1` 生效，`x1e_gpu_xring_stats` 已带 `hit=`；`x1e_gpu_slumber_stats` 计时溢出彻底修复（实测 `entries=9 wakes=9 warm=9 cold=0 fail=0 last_sleep_ms=12 total_sleep_ms=20616`，不再出现 `960764350863`） |
+| ⑥ | 合盖 `1→0` 恢复 `x1e-lidd`（`aa75a99`） | **✅ 实际合盖黑屏/开盖亮屏通过（附细节）** | 已在本机重编并重启新版 `x1e-lidd`（优先读 `debug.x1e_clamshell`）。实测 `debug.x1e_clamshell` 从 `1→0` 后，`IOPMrootDomain` 的 `"AppleClamshellState" = No` 虽未被内核 `removeProperty` 清掉，但新版 `x1e-lidd` 正确读取 `debug.x1e_clamshell=0` 立即接管，**合盖黑屏与开盖亮屏完全正常**。注：当前 `x1e-sleep=0` 仅走标准苹果息屏 + GPU Slumber，不进实验性整机 S2Idle 睡眠（用户反馈期待后续支持合盖整机睡眠） |
+
+### 2. 新增记录的 3 个问题（2026-12-16 实机排查与回 Linux 修复方向）
+
+1. **【高优先级 · 回 Linux 重点修复】每次重启登录后都要重新登录 iCloud**
+   - **实机日志铁证**：
+     - 每次重启登录后 `akd` 立刻报 `ADIGetIDMSRouting failed! Error: -45061`（`adid` 报 `A20: 2` / `A7: 2` `ENOENT`、`A4: -45052`、`A5: -45056`），触发重新 Anisette 配置（并发调用中一度报 `ADIProvisioningEnd failed. Error: -43004`，随后新 MID 才起效）；
+     - 紧接着 `cloudd` 所有请求返回 **HTTP 401**（`CKInternalErrorDomain Code=2011`），`secd` 报 `CK account credentials are invalid`，`accountsd` 触发 `renewCredential`，`akd` 收到 `AKFollowUpManager command: 1200` 弹窗要求重新登录 iCloud；
+     - `/private/var/db/fpsd/adi` 目录存在（`_fpsd:_fpsd`），`/private/var/db/keybags/persona.kb` 在每次重启开机阶段（甚至在 NTP 校时前、时间戳仍停在 `2026-12-02 16:27` 时）即被重建。
+   - **已定位根因**：
+     1. **核心根因**：`tools/stage1-kc/native-aes/X1EEAN.cpp` 为 `AppleVirtualPlatformXART` / `AppleVPKeyStore` 模拟 `AppleNVMeEAN` 时使用**纯内存数组 `Entry gEntries[16]`**，没有任何落盘持久化；每次重启 `gEntries` 归零导致 `AppleVPKeyStore` 丢失上次密封的 EAN/XART 密钥材料并重建 `persona.kb`，引发 ADI/CloudKit 凭据跨重启失效；
+     2. **并行诱因**：① 开机早期墙钟停在旧时间（`2026-12-02 16:27`），连上网 NTP 后才跳变至当前时间，导致开机早期写入的 keybag/凭据带旧时间戳；② `en0` 当前 `"IOBuiltin" = Yes` 但 `"IOPrimaryInterface" = No`。
+   - **回 Linux 修复方案**：
+     - 为 `X1EEAN` 增加**跨重启持久化**（最多 16 个 ≤64 KiB blob）：启动早期由 UniXNU / DarwinBoot 从 ESP（如 `EFI/UniXNU/ean.bin`）或固定保留区加载 EAN 镜像交给 `X1EEAN` 恢复 `gEntries`，运行期 `x1e_ean_write` / `x1e_ean_swap` 变更时通过 sysctl + 守护进程或块存储写回同步持久化；
+     - 同步核查启动早期 PMIC RTC 墙钟读取（消除 `12-02 → 当前时间` 跳变）与 `en0` 的 `IOPrimaryInterface = Yes`。
+
+2. **【架构边界 + 同源问题 · 回 Linux 跟踪】电话 / FaceTime / 短信（iMessage）每次都要登录，且短信登录不上**
+   - **实机日志铁证**：
+     - `identityservicesd` 开机找不到已注册的 `container-message-protection-key`（`-25300`）；
+     - 注册阶段 `Building Absinthe: NO`，全程报 `IDS BAA signing error: IDSBAASignerErrorDomain Code=4`（底层 `com.apple.MobileActivation.ErrorDomain Code=-1` / `NSCocoaErrorDomain 4097` 无法连 `com.apple.mobileactivationd`）；后续持续 `registrationError: 1`，最终 `com.apple.madrid`（iMessage）与 `com.apple.private.alloy.facetime.multi`（FaceTime/通话接力）均落入 `serviceAccountRegistrationStatus: Failed` 并被移除账号。
+   - **根因拆分**：
+     1. **「每次重启重复弹登录」**：与问题 1 同源（`X1EEAN` 纯内存清空 + iCloud 凭据掉线），待 `X1EEAN` 持久化后改善本地状态保存；
+     2. **「短信登录不上 / 电话接力与 FaceTime 无法注册」**：macOS 27 ARM64 强依赖苹果硬件 SEP 签发的 BAA 证明（`mobileactivationd` 在 `k27-deny-exec` 中，且高通 X1E 无苹果原厂硬件 SEP 私钥，苹果服务端对 ARM64 BAA 校验直接拒绝并返回 `FTErrorDomain 6001 / ServerRegistrationUnsupported`）。此项属无硬件 SEP 的平台硬边界，单靠 `gen-identity.py` 无法绕过，需先跟踪 `X1EEAN` 持久化后再复核 `mobileactivationd` / `IDS` 行为边界。
+
+3. **【已闭环 · 非驱动/渲染 Bug】登录界面头像 icon 有一半是黑的**
+   - **实机核查**：导出用户目录 `JPEGPhoto`（`3914×3914`）做逐带像素扫描，确认原图顶部约 26.5% 本身为纯黑 `(0,0,0)`；用户已确认「系统设置 → 用户与群组」内看到的原图同样为黑色。
+   - **结论**：非 `loginwindow` / Metal / `NativeAdrenoMetalV2` 渲染问题，无需内核修改；在系统设置中重新更换头像即可。
+
+4. **【高优先级 · 回 Linux / Metal 排查】相册（`Photos.app`）打开即崩溃**
+   - **实机崩溃日志铁证**（`Photos-2026-12-16-013046.ips` & OSLog）：
+     - 异常类型：`NSException 'CAMetalLayerInvalid'`，原因：**`'unsupported extended range format'`**
+     - 完整调用栈：`Photos` → `PhotosUICore -[PXCuratedLibraryViewProvider initWithConfiguration:extendedTraitCollection:]` → `Tungsten -[PXGView initWithFrame:allowedPresentationTypes:displayConfiguration:]` → `-[PXGView setBackgroundColor:]` → `-[PXGView _updateMetalView]` → `MetalKit -[MTKView setColorPixelFormat:atIndex:]` → `QuartzCore -[CAMetalLayer setPixelFormat:]` → `objc_exception_throw`。
+   - **定位与回 Linux 修复方向**：
+     - `Photos` 的 `Tungsten` 引擎在初始化 `MTKView` 时选用了 Extended Range（广色域/高动态范围）像素格式（如 `MTLPixelFormatBGRA10_XR` / `BGR10_XR` / `RGBA16Float`），但 `QuartzCore -[CAMetalLayer setPixelFormat:]` 检查当前 `MTLDevice`（`NativeAdrenoMetalV2`）能力时拒绝了该扩展格式并直接抛异常崩溃。
+     - 回 Linux 排查两条路径：① 核查 `NativeAdrenoMetalV2`（`tools/stage4-native-metal/`）对 `MTLPixelFormatBGRA10_XR` / `BGR10_XR` / `RGBA16Float` 与 `supportsFamily:` / `CAMetalLayer` 扩展格式能力的声明与管线支持；② 核查 `X1EGopDisplay` / `XnuDisplay` 是否向 AppKit/SkyLight 暴露了超出 Metal 支持范围的 EDR/10-bit 色彩空间属性（可反汇编 `-[CAMetalLayer setPixelFormat:]` 确认触发 `'unsupported extended range format'` 的精确条件）。
+
+### 3. 回 Linux 第四轮优先修改清单（按优先级）
+1. **【高优先级 · iCloud 重登】`X1EEAN` 跨重启持久化 + 早期 RTC 墙钟 + `en0` `IOPrimaryInterface`**：根治每次重启清空 `AppleVPKeyStore` 密钥材料导致 `persona.kb` 重建、ADI `-45061` 与 CloudKit 401 重登。
+2. **【高优先级 · 相册打开崩溃】修复 `Photos.app` `CAMetalLayerInvalid: 'unsupported extended range format'`**：核查 `NativeAdrenoMetalV2`（`tools/stage4-native-metal/`）对 `BGRA10_XR` / `BGR10_XR` / `RGBA16Float` 等扩展范围 `CAMetalLayer` 像素格式的支持或显示 EDR 能力匹配。
+3. **【高优先级 · AirDrop BLE TX】蓝牙 BLE Advertising（`X1EBluetooth.cpp` / `X1EBtH4.c` / `unixnu.toml`）**：检查 `bluetoothd` 的 `LEHardwareModel` 工厂（如测试 `bt_pcie_srs=1/2` 或 IORegistry `AppleOLYHAL`/`HWIdentifiers`），让 `enableBTSpecAdvertisingSets=1` 直接走 WCN7850 原生 BT 5.0 Extended Advertising Sets（`0x2036~0x2039`），或在 `X1EBtH4.c` 完整转译 Broadcom `0xfd48`/`0xfd47` 多实例广播 VSC。
+4. **【高优先级 · 摄像头 Stage 3/4 死机】排查 `X1ECameraEngine.h` Stage 3 硬卡死**：先在 Linux 跑 `sudo ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh` 看卡死前内核最后输出；重点检查 `setupSmmuLocked()`（Apps SMMU 高编号 bank 是否与 TZ/HYP 或现有设备冲突、全局 `smmuTlbiAll()` 是否干扰在用通道）以及 `CSIPHY4` / `CSID_LITE0` / `VFE_LITE0` 的 CAMCC 时钟与 `IFE_LITE_GDSC` 门控。
+5. **【高优先级 · 自动亮度 FastRPC】排查 `0365484` 仍停 `calls=42 ok=10`**：在 `apps_std_fread` 增加 `IOLog` 精确打印 DSP 传入的 `sc`/`in_lens`/`out_lens`/`want`/`got` 与返回缓冲区字节，对照 `qcadsp8380.mbn` 反汇编逐字节修复 `apps_std_fread` 或 `sns_reg_config` 解析路径。
+6. **【中优先级 · 合盖整机睡眠】评估实验性 S2Idle（`x1e-sleep=1`）**：当前合盖黑屏/亮屏 + GPU Slumber 已稳定，后续单独排查并验证合盖进入整机睡眠与稳定唤醒。
+
+
 
