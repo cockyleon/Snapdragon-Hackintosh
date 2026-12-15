@@ -23,6 +23,7 @@
 | `3985f14` | 自动亮度与原彩显示（TCS3701 / FastRPC / QMI_SNS） | `tools/stage1-kc/native-display/X1EFastRpcCore.{h,c}`<br>`tools/stage1-kc/native-display/X1EFastRpcStd.h`<br>`tools/stage1-kc/native-display/X1ESensors.h`<br>`tools/stage1-kc/native-display/X1EAmbientLight.h`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp`<br>`tools/stage1-kc/native-display/test_fastrpc_sensors.cpp`<br>`tools/extract-sensors-fw.sh`<br>`tools/macos/check-als.sh` | 修正 `apps_std_fgets` 4 字节偏移错位并补齐 `rewind/ferror/clearerr/fsync/rmdir/ftrunc`；双 1 MiB 槽位按 `ctx` 路由回包并修正 FastRPC 反向监听器握手顺序（`init2 → 并发 next2 → open+register` 持久句柄）；分离 ALS/Color QRTR 端口、`register_updates=true`、按 `STREAM_TYPE` 保留 `ON_CHANGE` 并纯整数融合 lux+CCT/xy；ADSP 上线自动拉起 FastRPC+QMI_SNS 且无锁异步投递 HID；新增提取与诊断工具 | ⚠️ **传输链路实机通过，配置格式待修**（2026-12-15）<br>FastRPC/SMMU CB=70（`st=5 calls=112 ok=10 err=0`）与 QMI_SNS（`req=192 respOk=192`）已通；因提取的 `sns_reg_config` 是 Windows JSON 缓存非文本指令型，导致 `registry:0/als=0`，待回 Linux 修正 | `git revert 3985f14` |
 | `8314728` | 内置摄像头（CAMSS + OV02C10 + CMIOExtension） | `tools/stage1-kc/native-camera/*`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp` | 净室实现 Lenovo Yoga Slim 7x 内置 MIPI CSI-2 摄像头完整驱动栈：内核侧 `X1ECamera` IOService（RPMh VRM PM8010/PMIC 供电、GCC/CAMCC Lucid OLE PLL0 + `TITAN_TOP_GDSC`、TLMM 引脚复用、CCI1 I2C 轮询驱动 OV02C10 1928×1092@30fps 2-lane RAW10、CSIPHY4 + CSID_LITE0 + VFE_LITE0 RDI0 + Apps SMMU 8-SID 上下文页表、4 槽共享环形缓冲、惰性启动不干扰引导）；用户态侧 ARM64 SoftISP（`-O3` 实测单核 **7.79 ms/帧 / 128.3 FPS**，含 OBC、GRBG 去马赛克、Grey-World AWB、AE/AGC、CCM、sRGB Gamma、NV12/BGRA）与 macOS `X1ECamera.systemextension`（universal `arm64+arm64e`）及 `x1e-cam-tool` | ⚠️ **Stage 9/1 实机通过，Stage 2 超时 `-203` 待修**（2026-12-15）<br>5 路 RPMh 供电（`0x1f/0x1f`）、CAMCC PLL0（`0xe0000005`）、`TITAN_TOP_GDSC`（`0xf822f800`）与 CCI1 复位均通过；Stage 2 I2C 读写报 `-203` 超时（拨动隐私开关两侧均复现），待回 Linux 核查 GPIO 235/236 `aon_cci` TLMM `func` 与超时寄存器 | `git revert 8314728` |
 | `0b98456` | 合盖标准苹果息屏与开盖亮屏（Clamshell / `x1e-lidd`） | `tools/stage1-kc/native-display/X1EClamshellPolicy.h`<br>`tools/stage1-kc/native-display/X1EPlatformShared.h`<br>`tools/stage1-kc/native-display/X1EBacklight.h`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp`<br>`tools/stage1-kc/native-display/test_clamshell_policy.cpp`<br>`tools/stage1-kc/native-display/x1e-lidd.c`<br>`tools/stage1-kc/native-display/org.x1e.lidd.plist`<br>`tools/stage1-kc/native-input/SnapI2CHID.cpp`<br>`tools/stage1-kc/native-input/SnapI2CHID/bus.cpp` | 将 `IOPMrootDomain` 合盖上报与实验性 S2Idle（`x1e-sleep`）解耦，新增 `x1e-clamshell` 启动参数与 `debug.x1e_clamshell` sysctl（默认 `1`），在不开启 S2Idle 时由 `powerd` + `WindowServer` 原生驱动标准苹果合盖息屏与外接屏合盖模式，开盖时触发 `kIOPMClamshellOpened\|kIOPMSetValue` + `requestUserActive()` 亮屏；新增 `gX1EDisplayPowerOff` 门控与 `X1EBacklight` 双重检查消除息屏背光竞态；息屏期间 `x1eCpuGovTick` 屏蔽提频并放宽至 100 ms；`SnapI2CHIDBus::deliver` 在 `shared->lidClosed` 时释放按键并屏蔽内置键鼠/触屏防误触唤醒；配套用户态守护进程 `x1e-lidd` 在旧 KC 上立即实现标准苹果合盖息屏/开盖亮屏，检测到原生 `AppleClamshellState` 后自动让权 | ❌ **内核合盖未触发（已定位根因）**（2026-12-15）<br>`AppleClamshellState` 已注册，但完全合盖全程 `debug.x1e_lid_open` 始终为 `1`。根因：主板 GPIO 71 与 GPIO 92 物理短接，UEFI 默认将 GPIO 71 设为 `output-high` 屏蔽了 GPIO 92；待回 Linux 补 GPIO 71 `output-disable + pull-up` 初始化（详见 `VERIFY-DEV.md`） | `git revert 0b98456` |
+| *本批提交* | 三系统 EFI 补丁、kext 稳态默认值内置与构建修复 | `config/unixnu.toml`<br>`tools/build-unixnu-efi.sh`<br>`patches/efi/darwinboot-z-top-window.patch`<br>`patches/efi/unixnu-multiboot-and-ui.patch`<br>`tools/stage1-kc/build-kc-x1e.sh`<br>`tools/stage1-kc/native-camera/X1ECameraEngine.h`<br>`tools/stage1-kc/native-display/{X1EGopDisplay,X1ECpuMetal,X1EEthernet}.cpp`<br>`tools/stage1-kc/native-gpu/{X1EAdrenoCp,X1EAdrenoGmu,X1EAdrenoService}.cpp`<br>`tools/stage1-kc/native-bt/X1EBluetooth.cpp`<br>`tools/stage1-kc/native-input/SnapI2CHID{,/keyboard,/publish}.cpp`<br>`tools/stage1-kc/native-usb/X1EUsbXhci.cpp`<br>`tools/stage1-kc/native-wifi/{X1EApple80211,X1EWifiAwdl}.cpp` | 1) 新增三系统 UniXNU 跨卷 chainload + `oc-like` 卡片主题补丁与 DarwinBoot 高址窗口分配补丁；<br>2) 规避 DarwinBoot `CommandLine[1024]`（1023 字节）硬上限：将日常稳态 `x1e-*` 开关内置为原生 kext 默认值（全部保留 boot-arg 覆盖能力），`unixnu.toml` 精简为单条 `macOS 27`（307 字节）+ Omarchy Linux + Windows 11；<br>3) 修复 `X1ECameraEngine.h` 在 XNU Clang 下的 `-Wdeprecated-anon-enum-enum-conversion` 报错、`X1EGopDisplay.cpp` `&BGA` 平面翻页/拷贝兼容，及 `build-kc-x1e.sh` `--display-gamut sRGB` | ✅ **已实机上机验证**（2026-12-15）<br>基于该批改动构建的 KC 已顺利引导进入 macOS 27.3 并完成 `VERIFY-DEV.md` 全部验收基线测试 | 独立回退对应提交 |
 
 ---
 
@@ -200,6 +201,26 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
      sysctl debug.x1e_clamshell debug.x1e_lid_open debug.x1e_brightness
      ```
    - 预期结果：`IOPMrootDomain` 出现 `"AppleClamshellState" = No`，合盖时切为 `Yes` 并由 `powerd`/`WindowServer` 原生关闭内置 OLED（外接 USB-C 显示器+供电时自动进入标准苹果合盖模式），内置键盘/触控板/触屏被 `SnapI2CHID` 屏蔽不再误唤醒，掀盖立即亮屏。
+
+---
+
+## 二点八、三系统 EFI 补丁、DarwinBoot 1023 字节上限与 kext 默认值内置（2026-12-15）
+
+### 1. DarwinBoot `args` 硬上限与 kext 稳态默认值内置
+- `DarwinBoot.c` 中启动参数缓冲区 `CommandLine[1024]` 上限为 **1023 字节**，超长会直接返回 `EFI_BAD_BUFFER_SIZE` 拒绝启动（甚至无法进入 XNU 跑码）。
+- 将已长期验证稳定的日常 `x1e-*` 开关写入各原生 kext 默认值（仍**全部保留 `PE_parse_boot_argn` 覆盖能力**，排错时可随时传 `=0` 或指定值）：
+  - **显示与平台**（`X1EGopDisplay.cpp`、`X1ECpuMetal.cpp`）：`x1e-native-metal=1`、`x1e-fb-bgra=1`、`x1e-dpu-irq=2`、`x1e-dpu-flip=2`、`x1e-dpu-90hz=2`、`x1e-scale=1`、`x1e-ext=2`、`x1e-dp-auto=3`、`x1e-typec-pan=3`、`x1e-backlight=1`、`x1e-dpu-pcc=1`、`x1e-batt=1`、`x1e-qrtr-probe=1`、`x1e-cpufreq=3`、`x1e-memlat=1`
+  - **GPU**（`X1EAdrenoCp.cpp`、`X1EAdrenoGmu.cpp`、`X1EAdrenoService.cpp`）：`x1e-gpu-irq=1`、`x1e-gpu-dcvs=1`、`x1e-gpu-preempt=3`、`x1e-gpu-cboost=11`、`x1e-gpu-va-gib=7`、`x1e-gpu-actlr=0x303`
+  - **网络与蓝牙**（`X1EApple80211.cpp`、`X1EWifiAwdl.cpp`、`X1EEthernet.cpp`、`X1EBluetooth.cpp`）：`x1e-wifi-aj=0`、`x1e-awdl=1`、`x1e-awdl-dp=4`、`x1e-bt=4`
+  - **输入与 USB**（`SnapI2CHID.cpp`、`SnapI2CHID/keyboard.cpp`、`SnapI2CHID/publish.cpp`、`X1EUsbXhci.cpp`）：`x1e-hid-irq=2`、`x1e-backlight=1`、`x1e-touch-native=2`、`x1e-ets=1`
+- 精简后 `config/unixnu.toml` 的单个 `macOS 27` 启动项 `args` 长度从 1006 字节降至 **307 字节**（距 1023 字节留足余量），并与 Omarchy Linux、Windows 11 组成三系统引导菜单。
+
+### 2. EFI 补丁与构建修复
+- **`patches/efi/unixnu-multiboot-and-ui.patch`**（经 `tools/build-unixnu-efi.sh` 应用）：支持跨卷扫描 `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` 链式加载位于其他 ESP 的 Linux / Windows 引导器，并提供区分系统的 `oc-like` 卡片主题。
+- **`patches/efi/darwinboot-z-top-window.patch`**：优先从连续物理内存段顶部为 DarwinBoot 分配窗口，使 XNU 可采用 `gPhysBase` 以下的高址空闲 DRAM。
+- **`tools/stage1-kc/build-kc-x1e.sh`**：统一 `IONET_DIR` 命名并为 `build_x1e_adt.py` 传入 `--display-gamut "${X1E_DISPLAY_GAMUT:-sRGB}"`。
+- **`tools/stage1-kc/native-camera/X1ECameraEngine.h`**：为 `kIODirectionInOut | kIOMemory*` 补齐 `static_cast<IOOptionBits>(...)`，消除 XNU Clang `-Werror,-Wdeprecated-anon-enum-enum-conversion` 报错。
+- **`tools/stage1-kc/native-display/X1EGopDisplay.cpp`**：放宽 `&BGA`（lossless linear BGRA）平面翻页与 `copySurface` 的 `bytesPerElement` 检查并补充首帧诊断日志。
 
 ---
 

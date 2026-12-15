@@ -104,12 +104,12 @@ NET_INC="$WORK/inc-net"
 mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$NET_INC/IOKit"
 # X1EEthernet needs Apple's open-source IONetworkingFamily-188 headers (APSL-2.0); the SDK's copy lacks the reserved
 # vtable slots it links against (_RESERVEDIONetworkController5 ...). Fetched once into build/.
-NET_SRC="${IONETWORKING_DIR:-$ROOT/build/IONetworkingFamily-188}"
-if [ ! -f "$NET_SRC/IOEthernetController.h" ]; then
-  git clone -q --depth 1 --branch IONetworkingFamily-188 https://github.com/apple-oss-distributions/IONetworkingFamily.git "$NET_SRC"
+IONET_DIR="${IONETWORKING_DIR:-$ROOT/build/IONetworkingFamily-188}"
+if [ ! -f "$IONET_DIR/IOEthernetController.h" ]; then
+  git clone -q --depth 1 --branch IONetworkingFamily-188 https://github.com/apple-oss-distributions/IONetworkingFamily.git "$IONET_DIR"
 fi
 if [ ! -e "$NET_INC/IOKit/network" ]; then
-  ln -s "$NET_SRC" "$NET_INC/IOKit/network"
+  ln -s "$IONET_DIR" "$NET_INC/IOKit/network"
 fi
 if [ ! -f "$USB_OUT/OriginalUsbXhciABI.h" ]; then
   python3 "$ROOT/refs/lenzhang_UniXNU-xiaomipad8pro/tooling/k27/xhci-abi.py" header \
@@ -849,7 +849,7 @@ if [ "${WIFI_ADDON:-1}" = "1" ]; then
   python3 -I "$ROOT/tools/stage5-wifi/make-wifi-addon.py" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
   ADT_ADDON=(--addon)
 fi
-python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
+python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --display-gamut "${X1E_DISPLAY_GAMUT:-sRGB}" --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
 python3 -B "$ROOT/tools/stage1-kc/desktop_payload.py" "$KC_OUT" --source "$OUT_EFI/kc-x1e-26C60-menubar.trustcache"
 llvm-nm -n --defined-only "$KC_KERNEL" > "$WORK/kc-x1e${KCONF_SUFFIX}.nm"
 echo "==> KC and ADT build complete!"

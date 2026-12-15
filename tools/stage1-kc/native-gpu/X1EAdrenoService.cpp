@@ -565,7 +565,7 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
         return false;
     }
     if (!gSliceBytes) {
-        uint32_t gib = 4;
+        uint32_t gib = 7;
         PE_parse_boot_argn("x1e-gpu-va-gib", &gib, sizeof(gib));
         if (gib < 1) gib = 1;
         if (gib > 7) gib = 7;

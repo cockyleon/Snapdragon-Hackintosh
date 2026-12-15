@@ -138,7 +138,7 @@ static uint64_t uptimeUs(uint64_t abs)
     return ns / 1000u;
 }
 
-static int32_t gHidIrqMode = 0; /* 0 = poll (default), 1 = read-only TLMM survey + poll, 2 = TLMM GPIO IRQ */
+static int32_t gHidIrqMode = 2; /* 0 = poll, 1 = read-only TLMM survey + poll, 2 = TLMM GPIO IRQ (default) */
 static bool gHidIrqSysctlRegistered = false;
 static int gX1EClickpadMode = 1;
 static thread_call_t gHidIrqSysctlCall = nullptr;

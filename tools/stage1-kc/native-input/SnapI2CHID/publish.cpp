@@ -90,7 +90,7 @@ void SnapI2CHIDBus::publish()
      * collections + contact count) so Apple's HID event driver makes digitizer events, and mark it as the built-in display's
      * touch screen for WindowServer / BackBoardHIDTouchEventProcessor (DisplayIntegrated, DeviceUsagePairs 0x0D/0x04, displayUUID).
      * Default 0 keeps SnapI2CHIDTouchscreen (one contact, absolute pointer). */
-    uint32_t touchNative = 0;
+    uint32_t touchNative = 2;
     (void)PE_parse_boot_argn("x1e-touch-native", &touchNative, sizeof(touchNative));
     bool touchRaw = false;
     if (isTouchscreen && touchNative) {

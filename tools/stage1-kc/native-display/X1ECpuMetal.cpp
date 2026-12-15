@@ -78,7 +78,7 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 	setName("sgx");
 	uint32_t phandle = 0x58475055u; // 'XGPU'
 	setProperty("AAPL,phandle", &phandle, sizeof(phandle));
-	uint32_t useNativeMetal = 0;
+	uint32_t useNativeMetal = 1;
 	PE_parse_boot_argn("x1e-native-metal", &useNativeMetal, sizeof(useNativeMetal));
 	if (useNativeMetal) {
 		setProperty("MetalPluginName", "NativeAdrenoMetalV2");

@@ -720,7 +720,7 @@ static bool probeSensorLocked()
 static bool allocPtPage(IOBufferMemoryDescriptor *&desc, uint64_t *&va, uint64_t &pa)
 {
     desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096u, 0x0000000FFFFFF000ULL);
+        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous), 4096u, 0x0000000FFFFFF000ULL);
     if (!desc) return false;
     if (desc->prepare(kIODirectionInOut) != kIOReturnSuccess) { desc->release(); desc = nullptr; return false; }
     va = reinterpret_cast<uint64_t *>(desc->getBytesNoCopy());
@@ -1234,7 +1234,7 @@ static bool ensureBuffersAllocatedLocked()
 {
     if (!gCam.ctlDesc) {
         gCam.ctlDesc = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, 4096u, 4096u);
+            kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared), 4096u, 4096u);
         if (!gCam.ctlDesc) return false;
         if (gCam.ctlDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
             gCam.ctlDesc->release();
@@ -1258,7 +1258,7 @@ static bool ensureBuffersAllocatedLocked()
     }
     if (!gCam.ringDesc) {
         gCam.ringDesc = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
+            kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared),
             X1E_CAMERA_RING_TOTAL_BYTES, 4096u);
         if (!gCam.ringDesc) return false;
         if (gCam.ringDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {

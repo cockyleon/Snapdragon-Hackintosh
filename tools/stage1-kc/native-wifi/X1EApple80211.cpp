@@ -119,7 +119,7 @@ static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request
 static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
 
-uint32_t gMode = 2;              // x1e-wifi-aj
+uint32_t gMode = 0;              // x1e-wifi-aj
 unsigned gPowerCycles;
 bool gPower = true;              // the radio as the framework set it
 bool gLinkSuppressed;            // hide the station while an explicit leave drains

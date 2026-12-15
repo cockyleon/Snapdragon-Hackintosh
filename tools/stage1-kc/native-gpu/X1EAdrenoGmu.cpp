@@ -1746,7 +1746,7 @@ void x1eGmuPostSystemWake()
 
 void x1eGmuStartDcvs()
 {
-    uint32_t wantDcvs = 0u;
+    uint32_t wantDcvs = 1u;
     PE_parse_boot_argn("x1e-gpu-dcvs", &wantDcvs, sizeof(wantDcvs));
     uint32_t slumberArg = 0u;
     PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg));
@@ -1758,11 +1758,10 @@ void x1eGmuStartDcvs()
                          __ATOMIC_RELEASE);
     }
     const uint32_t maxAllowed = computeMaxAllowedOpp();
-    uint32_t cBoost = 0u;
-    if (PE_parse_boot_argn("x1e-gpu-cboost", &cBoost, sizeof(cBoost))) {
-        if (cBoost > maxAllowed) cBoost = maxAllowed;
-        __atomic_store_n(&gX1EGpuComputeBoost, static_cast<int32_t>(cBoost), __ATOMIC_RELEASE);
-    }
+    uint32_t cBoost = 11u;
+    PE_parse_boot_argn("x1e-gpu-cboost", &cBoost, sizeof(cBoost));
+    if (cBoost > maxAllowed) cBoost = maxAllowed;
+    __atomic_store_n(&gX1EGpuComputeBoost, static_cast<int32_t>(cBoost), __ATOMIC_RELEASE);
     uint32_t ddrFloorArg = 1u;
     PE_parse_boot_argn("x1e-ddr-bw-floor", &ddrFloorArg, sizeof(ddrFloorArg));
     __atomic_store_n(&gX1EDdrBwFloor, ddrFloorArg ? 1 : 0, __ATOMIC_RELEASE);

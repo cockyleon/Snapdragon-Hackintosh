@@ -700,7 +700,7 @@ bool X1EEthernet::start(IOService *provider)
     if (!fIsAwdl) {
         gEth = this;
         publishResource("X1EEthernet");
-        uint32_t awdlArg = 0;
+        uint32_t awdlArg = 1;
         if (!PE_parse_boot_argn("x1e-awdl", &awdlArg, sizeof(awdlArg)))
             PE_parse_boot_argn("awdl", &awdlArg, sizeof(awdlArg));
         if (awdlArg == 1u && !gAwdlEth) {

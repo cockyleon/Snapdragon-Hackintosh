@@ -799,7 +799,7 @@ extern "C" void x1e_wifi_awdl_radio_power(int on)
 
 extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
 {
-    uint32_t enabled = 0;
+    uint32_t enabled = 1;
     if (!PE_parse_boot_argn("x1e-awdl", &enabled, sizeof(enabled)))
         PE_parse_boot_argn("awdl", &enabled, sizeof(enabled));
     if (enabled != 1u)
@@ -871,7 +871,7 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
     if (gAwdlEthOps.mac(ethMac))
         memcpy(gAwdlState->mac, ethMac, 6);
 
-    uint32_t dpMode = 1u;
+    uint32_t dpMode = 4u;
     if (PE_parse_boot_argn("x1e-awdl-dp", &dpMode, sizeof(dpMode))) {
         if (dpMode > 4u)
             dpMode = 4u;

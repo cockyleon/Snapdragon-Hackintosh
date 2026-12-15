@@ -101,7 +101,7 @@ struct AddonEntry {
 };
 
 struct BtState {
-    uint32_t mode = 0;
+    uint32_t mode = 4;
     uint32_t targetBaud = 3200000u;
     uint32_t runScan = 1u;
     uint32_t wantIrq = 1u;

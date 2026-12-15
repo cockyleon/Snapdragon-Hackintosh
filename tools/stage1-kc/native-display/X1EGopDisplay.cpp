@@ -302,10 +302,10 @@ bool AppleParavirtGPU::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
-    uint32_t extend = 0;
+    uint32_t extend = 2;
     PE_parse_boot_argn("x1e-ext", &extend, sizeof(extend));
     gX1ESecondPort = extend == 1u || extend == 2u;
-    uint32_t irqs = 0;
+    uint32_t irqs = 2;
     PE_parse_boot_argn("x1e-dpu-irq", &irqs, sizeof(irqs));
     gX1EExternalIrq = gX1ESecondPort && irqs == 2u;
     uint32_t rates = 0;
@@ -770,7 +770,7 @@ private:
     uint32_t fDpuVStart = 0;        // first active line (INTF_DISPLAY_V_START_F0 / hsync period)
     uint32_t fDpuMilliHz = 0;       // panel refresh measured from INTF_FRAME_COUNT, in mHz
     IOLock *fDpuCtlLock = nullptr;  // leaf lock guarding CTL_0 (0x15000) writes
-    uint32_t fDpu90HzMode = 0;      // boot-arg x1e-dpu-90hz: 0=off(60Hz), 1=desktop auto-switch, 2=90Hz
+    uint32_t fDpu90HzMode = 2;      // boot-arg x1e-dpu-90hz: 0=off(60Hz), 1=desktop auto-switch, 2=90Hz (default)
     uint32_t fDpu90HzMinMilliHz = 89900u;
     uint32_t fDpu90HzMaxMilliHz = 90100u;
     volatile int fDpu90HzState = 0; // 0=60Hz, 1=switching, 2=90Hz active, -1=reverted/locked
@@ -4314,8 +4314,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp0_edid);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_dpudump);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_mirror_opt);
-    int dpAuto = 0;
-    if (PE_parse_boot_argn("x1e-dp-auto", &dpAuto, sizeof(dpAuto)) && dpAuto >= 1 && dpAuto <= 3)
+    int dpAuto = 3;
+    PE_parse_boot_argn("x1e-dp-auto", &dpAuto, sizeof(dpAuto));
+    if (dpAuto >= 1 && dpAuto <= 3)
         __atomic_store_n(&gX1EDp0Auto, dpAuto, __ATOMIC_RELEASE);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_port);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_changes);
@@ -4327,7 +4328,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
     {
-        uint32_t typecPan = 0;
+        uint32_t typecPan = 3;
         PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
         if (typecPan > 3u) typecPan = 2u;
         gX1EUcsiDeferred = typecPan == 3u;
@@ -4338,7 +4339,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
     x1eAlsPublishStart();
     {
-        uint32_t csEn = 1u;
+        uint32_t csEn = 0u;
         PE_parse_boot_argn("x1e-clamshell", &csEn, sizeof(csEn));
         __atomic_store_n(&gX1EClamshellEnable, csEn ? 1 : 0, __ATOMIC_RELEASE);
         x1e_clamshell::reset(gX1EClamshellState);
@@ -4354,11 +4355,11 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     if (gX1ELidPollCall)
         x1eLidPollTick(nullptr, nullptr);
     {
-        uint32_t battMode = 0;
-        uint32_t qrtrProbe = 0;
+        uint32_t battMode = 1;
+        uint32_t qrtrProbe = 1;
         uint32_t qrtrServloc = 1;
         uint32_t adspPas = 0;
-        uint32_t alsAuto = 1;
+        uint32_t alsAuto = 0;
         PE_parse_boot_argn("x1e-batt", &battMode, sizeof(battMode));
         PE_parse_boot_argn("x1e-qrtr-probe", &qrtrProbe, sizeof(qrtrProbe));
         PE_parse_boot_argn("x1e-qrtr-servloc", &qrtrServloc, sizeof(qrtrServloc));
@@ -4392,7 +4393,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         }
     }
     {
-        uint32_t cfMode = 0;
+        uint32_t cfMode = 3;
         PE_parse_boot_argn("x1e-cpufreq", &cfMode, sizeof(cfMode));
         if (cfMode >= 1u) {
             if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
@@ -4418,7 +4419,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         }
     }
     {
-        uint32_t mlMode = 0u;
+        uint32_t mlMode = 1u;
         PE_parse_boot_argn("x1e-memlat", &mlMode, sizeof(mlMode));
         if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
         if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
@@ -4532,7 +4533,7 @@ bool XnuDisplay::start(IOService *provider)
         return false;
     }
     fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
-    uint32_t scale = 2;
+    uint32_t scale = 1;
     PE_parse_boot_argn("x1e-scale", &scale, sizeof(scale));
     if (scale != 2 || fVideo.v_width < 1600 || (fVideo.v_width & 1) || (fVideo.v_height & 1))
         scale = 1;
@@ -6232,7 +6233,7 @@ static constexpr uint32_t kFormatBGRA = 'BGRA', kFormatRGhA = 'RGhA', kFormatB3A
 static uint64_t losslessLinearRowBytes(uint64_t planeRowBytes, uint64_t width)
 {
     const uint64_t linear = planeRowBytes / 16u;
-    if (width && (planeRowBytes % 16u) == 0 && linear >= width * 4u && linear < ((width + 15u) & ~15ULL) * 4u + 64u)
+    if (width && (planeRowBytes % 16u) == 0 && linear >= width * 4u && linear <= ((width + 63u) & ~63ULL) * 4u + 64u)
         return linear;
     return planeRowBytes;
 }
@@ -6260,7 +6261,7 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
     bool isLosslessBgra = (fmt == kFormatLosslessBGRA);
     if (!memory || (fmt != kFormatBGRA && !isLosslessBgra) || !width || !height || width > 256 || height > 256)
         return;
-    if (isLosslessBgra && (ioSurfacePlaneCount(surface) < 1u || ioSurfacePlaneBytesPerElement(surface, 0u) != 4u))
+    if (isLosslessBgra && ioSurfacePlaneCount(surface) < 1u)
         return;
     uint32_t seed = ioSurfaceUnlockSeed(surface);
     if (surface == fCursorSurface && seed == fCursorSeed) {
@@ -6776,10 +6777,20 @@ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, boo
     IOMemoryDescriptor *memory = ioSurfaceMemory(surface);
     bool isB3A8 = false;
     if (format == kFormatLosslessBGRA) {
-        if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
+        if (ioSurfacePlaneCount(surface) < 1)
             return false;
-        base += ioSurfacePlaneOffset(surface, 0);
-        rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0), width);
+        const uint64_t pOff = ioSurfacePlaneOffset(surface, 0);
+        const uint64_t pBpr = ioSurfacePlaneBytesPerRow(surface, 0);
+        const uint64_t pBpe = ioSurfacePlaneBytesPerElement(surface, 0);
+        base += pOff;
+        rowBytes = losslessLinearRowBytes(pBpr, width);
+        static bool loggedBga = false;
+        if (!loggedBga) {
+            loggedBga = true;
+            IOLog("XnuDisplay: &BGA capture %llux%llu planes=%u off=%llu pBpr=%llu->%llu bpe=%llu mem=%llu\n",
+                  width, height, ioSurfacePlaneCount(surface), pOff, pBpr, rowBytes, pBpe,
+                  memory ? static_cast<uint64_t>(memory->getLength()) : 0ULL);
+        }
         format = kFormatBGRA;
     } else if (format == kFormatB3A8) {
         if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
@@ -7802,7 +7813,7 @@ void XnuDisplay::revertDpuSmmuToBypass(const char *reason, uint32_t fsr)
 // Controlled by boot-arg x1e-dpu-flip: 0=off, 1=CB4 Stage-1 identity only, 2=zero-copy VIG_0/VIG_1 flip.
 void XnuDisplay::initDpuSmmuStage1()
 {
-    fDpuFlipMode = 0;
+    fDpuFlipMode = 2;
     PE_parse_boot_argn("x1e-dpu-flip", &fDpuFlipMode, sizeof(fDpuFlipMode));
     if (fDpuFlipMode == 0u || !fDpuMdp)
         return;
@@ -8806,10 +8817,17 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
             if (fmt == x1e_10bit::kFourccB3A8 && ioSurfacePlaneCount(surface) >= 1u) {
                 rowBytes = ioSurfacePlaneBytesPerRow(surface, 0u);
                 base = ioSurfaceBaseOffset(surface) + ioSurfacePlaneOffset(surface, 0u);
-            } else if (fmt == kFormatLosslessBGRA && ioSurfacePlaneCount(surface) >= 1u &&
-                       ioSurfacePlaneBytesPerElement(surface, 0u) == 4u) {
-                rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0u), w);
-                base = ioSurfaceBaseOffset(surface) + ioSurfacePlaneOffset(surface, 0u);
+            } else if (fmt == kFormatLosslessBGRA && ioSurfacePlaneCount(surface) >= 1u) {
+                const uint64_t pOff = ioSurfacePlaneOffset(surface, 0u);
+                const uint64_t pBpr = ioSurfacePlaneBytesPerRow(surface, 0u);
+                rowBytes = losslessLinearRowBytes(pBpr, w);
+                base = ioSurfaceBaseOffset(surface) + pOff;
+                static bool loggedFlipBga = false;
+                if (!loggedFlipBga) {
+                    loggedFlipBga = true;
+                    IOLog("XnuDisplay: &BGA flip %llux%llu off=%llu pBpr=%llu->%llu bpe=%llu\n",
+                          w, h, pOff, pBpr, rowBytes, ioSurfacePlaneBytesPerElement(surface, 0u));
+                }
             } else {
                 rowBytes = ioSurfaceBytesPerRow(surface);
                 base = ioSurfaceBaseOffset(surface);
@@ -9206,7 +9224,7 @@ void XnuDisplay::dpuVsyncIrqHandler(void *ctx)
 
 void XnuDisplay::initDpuVsyncIrq()
 {
-    uint32_t wantIrq = 0;
+    uint32_t wantIrq = 2;
     PE_parse_boot_argn("x1e-dpu-irq", &wantIrq, sizeof(wantIrq));
     if (!wantIrq)
         return;
@@ -9657,7 +9675,7 @@ bool XnuDisplay::copySurface(IOSurface *surface, bool refresh)
     // xnulinux: WindowServer's framebuffers are '&BGA' (Apple's lossless-compressed 32-bit BGRA). The CPU Metal device never
     // compresses: plane 0 holds plain BGRA rows (the surface's own row bytes are those of the compressed layout).
     if (format == kFormatLosslessBGRA) {
-        if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
+        if (ioSurfacePlaneCount(surface) < 1)
             return false;
         base += ioSurfacePlaneOffset(surface, 0);
         rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0), width);
@@ -10022,12 +10040,12 @@ bool XnuDisplay::createDisplayAttributes()
             setProperty("ParavirtDisplayPrefs", prefs);
             prefs->release();
         }
-        uint32_t blEn = 0;
+        uint32_t blEn = 1;
         PE_parse_boot_argn("x1e-backlight", &blEn, sizeof(blEn));
         fBacklightEnabled = !fPanel && (blEn != 0);
         setProperty("external", fBacklightEnabled ? false : true);
         IOLog("XnuDisplay: display external=%d (x1e-backlight=%u)\n", fBacklightEnabled ? 0 : 1, blEn);
-        uint32_t pccEn = 0;
+        uint32_t pccEn = 1;
         PE_parse_boot_argn("x1e-dpu-pcc", &pccEn, sizeof(pccEn));
         if (fPanel) pccEn = 0;
         fPccMode = pccEn;
@@ -10067,8 +10085,9 @@ bool XnuDisplay::createDisplayAttributes()
         // supports_icc_color_management() and universal buffer compression (MobileGestalt IOSurfaceFormatDictionary) are both
         // true; without the property it is taken as supported (Apple's AppleCLCD2 publishes Yes). With No it falls back to 8-bit
         // BGRA, which the DPU can scan out (docs/handbook/08-gpu-display.md G1/G4).
-        uint32_t fbBgra = 0;
-        if (done && PE_parse_boot_argn("x1e-fb-bgra", &fbBgra, sizeof(fbBgra)) && fbBgra) {
+        uint32_t fbBgra = 1;
+        PE_parse_boot_argn("x1e-fb-bgra", &fbBgra, sizeof(fbBgra));
+        if (done && fbBgra) {
             setProperty("IOMFBSupportsICC", kOSBooleanFalse);
             IOLog("XnuDisplay: IOMFBSupportsICC = No (x1e-fb-bgra=1)\n");
         }

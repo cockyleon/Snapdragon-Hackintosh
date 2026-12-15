@@ -805,7 +805,7 @@ static bool setupGpuSmmuCb0(volatile uint32_t *smmu, bool allocPreempt)
     wr32(smmu, cb0 + 0x00u, 0x00001167u);  // Enable CB0
 
     // Set CB0 ACTLR = 0x301 by default (optional x1e-gpu-actlr boot-arg for A/B experiments) and sync TLB
-    uint32_t actlrVal = 0x301u;
+    uint32_t actlrVal = 0x303u;
     PE_parse_boot_argn("x1e-gpu-actlr", &actlrVal, sizeof(actlrVal));
     wr32(smmu, cb0 + 0x04u, actlrVal);
     wr32(smmu, cb0 + 0x618u, 0u);
@@ -1016,7 +1016,7 @@ static bool loadZapAndExitSecureMode(volatile uint32_t *gpu, volatile uint32_t *
 
 static void attachGpuIrq(volatile uint32_t *gpuVa)
 {
-    uint32_t wantIrq = 0u;
+    uint32_t wantIrq = 1u;
     PE_parse_boot_argn("x1e-gpu-irq", &wantIrq, sizeof(wantIrq));
     if (!wantIrq) {
         IOLog("[x1e-gpu] GPU fence IRQ disabled (x1e-gpu-irq=0, using poll)\n");
@@ -1924,7 +1924,7 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
                         volatile uint32_t *gpuVa,
                         volatile uint32_t *gmuCoreVa)
 {
-    uint32_t preemptArg = 0u;
+    uint32_t preemptArg = 3u;
     PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
     if (preemptArg > 3u)
         preemptArg = 3u;

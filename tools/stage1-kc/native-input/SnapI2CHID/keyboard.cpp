@@ -79,8 +79,9 @@ void SnapI2CHIDKeyboard::emit(void *ctx, uint32_t page, uint32_t usage, uint32_t
         if (brDelta != 0) {
             static int sNativeBl = -1;
             if (sNativeBl < 0) {
-                uint32_t v = 0;
-                sNativeBl = (PE_parse_boot_argn("x1e-backlight", &v, sizeof(v)) && v) ? 1 : 0;
+                uint32_t v = 1;
+                PE_parse_boot_argn("x1e-backlight", &v, sizeof(v));
+                sNativeBl = v ? 1 : 0;
             }
             static IOService *sDisp = nullptr;
             if (!sNativeBl && !sDisp) {

@@ -1,0 +1,29 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -572,11 +572,22 @@
+     End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
+                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+     RunBytes = End - Descriptor->PhysicalStart;
+     if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
+-    Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
+-    if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
+-    Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+-    if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
++    // Prefer the top of the run so free high DRAM below gPhysBase can be adopted by XNU (patch 0035).
++    {
++      UINT64 KernelOffset = Kernel->Base & (BLOCK_SIZE - 1);
++      if (End >= WindowSize + KernelOffset) {
++        Candidate = ((End - WindowSize - KernelOffset) & ~(UINT64)(BLOCK_SIZE - 1)) + KernelOffset;
++        if ((Candidate >= Descriptor->PhysicalStart) && (End >= Candidate) && (End - Candidate >= WindowSize)) {
++          Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
++          if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
++        }
++      }
++      Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + KernelOffset;
++      if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
++      Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
++      if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
++    }
+   }
+   if (EFI_ERROR (Status) && (WindowSize > DARWIN_WINDOW_FLOOR)) {
+     FitBytes = 0;

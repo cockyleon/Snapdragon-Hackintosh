@@ -1430,7 +1430,7 @@ bool X1EUsbManager::start(IOService *provider)
         return false;
 
     uint32_t enableHost = 1;
-    uint32_t touchMode = 0;
+    uint32_t touchMode = 1;
     PE_parse_boot_argn("x1e-ets", &touchMode, sizeof(touchMode));
     if (auto *shared = x1ePlatformSharedInit()) {
         __atomic_store_n(&shared->displayTouchMode, touchMode <= 2u ? int(touchMode) : 0, __ATOMIC_RELEASE);

@@ -1,0 +1,301 @@
+--- a/UniXNUPkg/Library/UniXNULib/Volume.c
++++ b/UniXNUPkg/Library/UniXNULib/Volume.c
+@@ -421,6 +421,36 @@
+     return ResolveFvFile (Path + 4);
+   }
+ 
++  if (Volume != NULL && UniXNUFileExists (Volume, Path)) {
++    return FileDevicePath (Volume, Path);
++  }
++
++  //
++  // Cross-volume lookup: allow chainloading EFI images (e.g. Windows / Linux)
++  // that live on another ESP when they are not on UniXNU's own volume.
++  //
++  {
++    EFI_STATUS  Status;
++    EFI_HANDLE  *Handles;
++    UINTN       Count;
++    UINTN       Index;
++
++    Handles = NULL;
++    Count   = 0;
++    Status  = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
++    if (!EFI_ERROR (Status) && (Handles != NULL)) {
++      for (Index = 0; Index < Count; Index++) {
++        if ((Handles[Index] != Volume) && UniXNUFileExists (Handles[Index], Path)) {
++          EFI_DEVICE_PATH_PROTOCOL  *Resolved = FileDevicePath (Handles[Index], Path);
++          FreePool (Handles);
++          return Resolved;
++        }
++      }
++
++      FreePool (Handles);
++    }
++  }
++
+   if (Volume == NULL) {
+     return NULL;
+   }
+--- a/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -108,15 +108,17 @@
+ 
+   UniXNUUiInit (&Config, &Ui);
+ 
+-  UnicodeSPrint (
+-    Ui.Info,
+-    sizeof (Ui.Info),
+-    L"drivers %u loaded / %u failed    kits %u    acpi %u",
+-    (UINT32)Stats.DriversLoaded,
+-    (UINT32)Stats.DriversFailed,
+-    (UINT32)Config.KitsLoaded,
+-    (UINT32)Stats.AcpiInstalled
+-    );
++  if (Stats.DriversFailed > 0) {
++    UnicodeSPrint (
++      Ui.Info,
++      sizeof (Ui.Info),
++      L"drivers %u loaded / %u failed    kits %u    acpi %u",
++      (UINT32)Stats.DriversLoaded,
++      (UINT32)Stats.DriversFailed,
++      (UINT32)Config.KitsLoaded,
++      (UINT32)Stats.AcpiInstalled
++      );
++  }
+ 
+   Countdown = TRUE;
+   for ( ; ;) {
+--- a/UniXNUPkg/Library/UniXNULib/UiOcLike.c
++++ b/UniXNUPkg/Library/UniXNULib/UiOcLike.c
+@@ -13,11 +13,17 @@
+ 
+ #define PIXEL(r, g, b)  { (b), (g), (r), 0 }
+ 
+-STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBackground      = PIXEL (0x0A, 0x0A, 0x0A);
+-STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mSurface         = PIXEL (0x14, 0x14, 0x14);
+-STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mSurfaceSelected = PIXEL (0x1E, 0x1B, 0x29);
+-STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mAccent          = PIXEL (0xA7, 0x8B, 0xFA);
+-STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mAmber           = PIXEL (0xE0, 0xA0, 0x60);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBackground      = PIXEL (0x08, 0x08, 0x0B);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mSurface         = PIXEL (0x12, 0x13, 0x18);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mCardBorder      = PIXEL (0x26, 0x28, 0x36);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mSurfaceSelected = PIXEL (0x1C, 0x19, 0x2C);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mSurfaceLinux    = PIXEL (0x11, 0x24, 0x1E);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mSurfaceWindows  = PIXEL (0x11, 0x20, 0x2E);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mSurfaceAction   = PIXEL (0x24, 0x1B, 0x12);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mAccent          = PIXEL (0xB7, 0x9C, 0xFA);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mLinuxAccent     = PIXEL (0x34, 0xD3, 0x99);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mWindowsAccent   = PIXEL (0x38, 0xBD, 0xF8);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mAmber           = PIXEL (0xF0, 0xA8, 0x58);
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mText            = PIXEL (0xEC, 0xEE, 0xF2);
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mTextSoft        = PIXEL (0x9C, 0xA3, 0xAF);
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mDim             = PIXEL (0x5C, 0x63, 0x70);
+@@ -1005,17 +1011,94 @@
+ }
+ 
+ STATIC
++BOOLEAN
++EntryIdHasPrefix (
++  IN CONST UNIXNU_ENTRY  *Entry,
++  IN CONST CHAR8         *Prefix
++  )
++{
++  UINTN  Len;
++
++  if ((Entry == NULL) || (Entry->Id == NULL) || (Prefix == NULL)) {
++    return FALSE;
++  }
++
++  Len = AsciiStrLen (Prefix);
++  return (AsciiStrnCmp (Entry->Id, Prefix, Len) == 0);
++}
++
++STATIC
+ CONST CHAR16 *
+ TypeTag (
+   IN CONST UNIXNU_ENTRY  *Entry
+   )
+ {
++  if ((Entry->Type == UniXNUEntryXnu) || EntryIdHasPrefix (Entry, "mac")) {
++    return L"MACOS";
++  }
++
++  if ((Entry->Type == UniXNUEntryLinux) || EntryIdHasPrefix (Entry, "linux") || EntryIdHasPrefix (Entry, "omarchy")) {
++    return L"LINUX";
++  }
++
++  if (EntryIdHasPrefix (Entry, "win")) {
++    return L"WIN11";
++  }
++
+   switch (Entry->Type) {
+     case UniXNUEntryEfi:    return L"EFI";
+     case UniXNUEntryXnu:    return L"XNU";
+-    case UniXNUEntryAction: return L"ACTION";
++    case UniXNUEntryAction:
++      switch (Entry->Action) {
++        case UniXNUActionReset:    return L"REBOOT";
++        case UniXNUActionShutdown: return L"POWER";
++        case UniXNUActionExit:     return L"UEFI";
++        default:                   return L"ACTION";
++      }
+     default:                return L"";
+   }
++}
++
++STATIC
++EFI_GRAPHICS_OUTPUT_BLT_PIXEL
++EntryAccent (
++  IN CONST UNIXNU_ENTRY  *Entry
++  )
++{
++  if ((Entry->Type == UniXNUEntryLinux) || EntryIdHasPrefix (Entry, "linux") || EntryIdHasPrefix (Entry, "omarchy")) {
++    return mLinuxAccent;
++  }
++
++  if (EntryIdHasPrefix (Entry, "win")) {
++    return mWindowsAccent;
++  }
++
++  if (Entry->Type == UniXNUEntryAction) {
++    return mAmber;
++  }
++
++  return mAccent;
++}
++
++STATIC
++EFI_GRAPHICS_OUTPUT_BLT_PIXEL
++EntrySelectedBg (
++  IN CONST UNIXNU_ENTRY  *Entry
++  )
++{
++  if ((Entry->Type == UniXNUEntryLinux) || EntryIdHasPrefix (Entry, "linux") || EntryIdHasPrefix (Entry, "omarchy")) {
++    return mSurfaceLinux;
++  }
++
++  if (EntryIdHasPrefix (Entry, "win")) {
++    return mSurfaceWindows;
++  }
++
++  if (Entry->Type == UniXNUEntryAction) {
++    return mSurfaceAction;
++  }
++
++  return mSurfaceSelected;
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1191,6 +1274,14 @@
+   Ui->ContentTop = CardY;
+ 
+   FillRect (Ui, Ui->MenuLeft, CardY, CardW, CardH, mSurface);
++  // Subtle crisp card border + slim top accent bar on OLED.
++  {
++    UINTN  B = MAX ((UINTN)1, Ui->Scale / 2);
++    FillRect (Ui, Ui->MenuLeft, CardY, CardW, B * 2, mAccent);
++    FillRect (Ui, Ui->MenuLeft, CardY + CardH - B, CardW, B, mCardBorder);
++    FillRect (Ui, Ui->MenuLeft, CardY + B * 2, B, (CardH > B * 3) ? (CardH - B * 3) : 0, mCardBorder);
++    FillRect (Ui, Ui->MenuLeft + CardW - B, CardY + B * 2, B, (CardH > B * 3) ? (CardH - B * 3) : 0, mCardBorder);
++  }
+ 
+   //
+   // Metadata bar at the bottom of the card (clean space separation, no dividers).
+@@ -1322,48 +1413,56 @@
+   Y    = Ui->MenuTop + Index * Ui->RowHeight;
+   RowH = Ui->RowHeight - Ui->Scale;
+   PadY = (RowH > Ch) ? ((RowH + Ch) / 2) : RowH; // Shared baseline offset from Y.
+-  Bg   = Selected ? mSurfaceSelected : mSurface;
+-  Tag  = TypeTag (Entry);
+-  TagW = MeasureText (Tag, Ui->Scale);
+-
+-  //
+-  // Fill row surface across the full card width.
+-  //
+-  FillRect (Ui, Ui->MenuLeft, Y, Ui->MenuWidth, RowH, Bg);
+-
+   {
+-    UINTN  SilkY;
+-    UINTN  PixY;
+-
+-    SilkY = (PadY >= 6 * Ui->Scale) ? (Y + PadY - 6 * Ui->Scale) : Y;
+-    PixY  = (PadY >= 8 * Ui->Scale) ? (Y + PadY - 8 * Ui->Scale) : Y;
+-
+-    InnerX = Ui->MenuLeft + Cw;
++    EFI_GRAPHICS_OUTPUT_BLT_PIXEL  RowAccent = EntryAccent (Entry);
++    UINTN                          B         = MAX ((UINTN)1, Ui->Scale / 2);
++
++    Bg   = Selected ? EntrySelectedBg (Entry) : mSurface;
++    Tag  = TypeTag (Entry);
++    TagW = MeasureText (Tag, Ui->Scale);
++
++    //
++    // Fill row surface inside the card border; selected row gets a glowing OS accent left bar.
++    //
++    FillRect (Ui, Ui->MenuLeft + B, Y, (Ui->MenuWidth > 2 * B) ? (Ui->MenuWidth - 2 * B) : Ui->MenuWidth, RowH, Bg);
+     if (Selected) {
+-      DrawText (Ui, InnerX, SilkY, L">", Ui->Scale, mAccent, Bg, 0);
+-    }
+-
+-    UnicodeSPrint (NumBuf, sizeof (NumBuf), L"%u", (UINT32)Index + 1);
+-    DrawText (Ui, InnerX + 2 * Cw, SilkY, NumBuf, Ui->Scale, Selected ? mAccent : mDim, Bg, 0);
+-
+-    TitleX    = InnerX + 4 * Cw;
+-    MaxTitleW = (Ui->MenuLeft + Ui->MenuWidth > TitleX + TagW + 2 * Cw)
+-                ? (Ui->MenuLeft + Ui->MenuWidth - TitleX - TagW - 2 * Cw)
+-                : 0;
+-    FitMenuTextWidth (Entry->Title, MaxTitleW, Ui->Scale, Fit);
+-    DrawMenuText (Ui, TitleX, PixY, Fit, Ui->Scale, Selected ? mText : mTextSoft, Bg, MaxTitleW);
+-
+-    if (TagW > 0) {
+-      DrawText (
+-        Ui,
+-        Ui->MenuLeft + Ui->MenuWidth - Cw - TagW,
+-        SilkY,
+-        Tag,
+-        Ui->Scale,
+-        Selected ? mAmber : mDim,
+-        Bg,
+-        0
+-        );
++      FillRect (Ui, Ui->MenuLeft + B, Y, Ui->Scale + B, RowH, RowAccent);
++    }
++
++    {
++      UINTN  SilkY;
++      UINTN  PixY;
++
++      SilkY = (PadY >= 6 * Ui->Scale) ? (Y + PadY - 6 * Ui->Scale) : Y;
++      PixY  = (PadY >= 8 * Ui->Scale) ? (Y + PadY - 8 * Ui->Scale) : Y;
++
++      InnerX = Ui->MenuLeft + Cw;
++      if (Selected) {
++        DrawText (Ui, InnerX, SilkY, L">", Ui->Scale, RowAccent, Bg, 0);
++      }
++
++      UnicodeSPrint (NumBuf, sizeof (NumBuf), L"%u", (UINT32)Index + 1);
++      DrawText (Ui, InnerX + 2 * Cw, SilkY, NumBuf, Ui->Scale, Selected ? RowAccent : mDim, Bg, 0);
++
++      TitleX    = InnerX + 4 * Cw;
++      MaxTitleW = (Ui->MenuLeft + Ui->MenuWidth > TitleX + TagW + 2 * Cw)
++                  ? (Ui->MenuLeft + Ui->MenuWidth - TitleX - TagW - 2 * Cw)
++                  : 0;
++      FitMenuTextWidth (Entry->Title, MaxTitleW, Ui->Scale, Fit);
++      DrawMenuText (Ui, TitleX, PixY, Fit, Ui->Scale, Selected ? mText : mTextSoft, Bg, MaxTitleW);
++
++      if (TagW > 0) {
++        DrawText (
++          Ui,
++          Ui->MenuLeft + Ui->MenuWidth - Cw - TagW,
++          SilkY,
++          Tag,
++          Ui->Scale,
++          Selected ? RowAccent : mDim,
++          Bg,
++          0
++          );
++      }
+     }
+   }
+ }
