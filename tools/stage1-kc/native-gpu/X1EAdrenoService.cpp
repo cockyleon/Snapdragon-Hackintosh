@@ -85,6 +85,7 @@ static IOSimpleLock *gScanLock = nullptr;
 static x1e_gpu::SurfaceFenceTable gSurfFence{};
 static x1e_gpu::CrossRingSurfaceSyncTable *gCrossRingSync = nullptr;
 static volatile int32_t gX1EGpuXringSync = 1; // 0=off, 1=mutable imported BOs (IOSurfaces), 2=all mutable BOs
+static volatile uint64_t gXringDepHits = 0;
 static volatile uint64_t gXringRawWaits = 0;
 static volatile uint64_t gXringWarWaits = 0;
 static volatile uint64_t gXringWawWaits = 0;
@@ -1436,10 +1437,10 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                     else
                         writesComplete = false;
                 }
-                if (xringMode > 0 && !bo->readOnly && (xringMode >= 2 || bo->imported)) {
+                if (xringMode > 0 && (!bo->readOnly || isRead) && (xringMode >= 2 || bo->imported)) {
                     const uint64_t basePa = bo->basePage();
                     const uint64_t offPa = (offBytes != 0ULL) ? (isWrite ? page : bo->writePage(offBytes)) : 0ULL;
-                    if (isWrite) {
+                    if (isWrite && !bo->readOnly) {
                         if (!basePa || !appendUnique(xringWritePas, xringWriteCount, kMaxXringPas, basePa) ||
                             (offPa && offPa != basePa && !appendUnique(xringWritePas, xringWriteCount, kMaxXringPas, offPa)))
                             xringComplete = false;
@@ -1510,6 +1511,8 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                 IOSimpleLockUnlock(gScanLock);
                 const uint64_t depFence = dep.maxFence();
                 const uint32_t otherRing = (predRing & 1u) ^ 1u;
+                if (depFence != 0ULL)
+                    __atomic_fetch_add(&gXringDepHits, 1ULL, __ATOMIC_RELAXED);
                 if (depFence != 0ULL &&
                     static_cast<int32_t>(x1eGpuRingRetired(otherRing) - static_cast<uint32_t>(depFence)) < 0) {
                     if (dep.rawFence == depFence && dep.rawFence)
@@ -1889,8 +1892,9 @@ static int x1eGpuXringStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
         return EPERM;
     char buf[256] = {};
     snprintf(buf, sizeof(buf),
-             "mode=%d raw=%llu war=%llu waw=%llu unman=%llu to=%llu waitUs=%llu rPages=%llu wPages=%llu",
+             "mode=%d hit=%llu raw=%llu war=%llu waw=%llu unman=%llu to=%llu waitUs=%llu rPages=%llu wPages=%llu",
              static_cast<int>(__atomic_load_n(&gX1EGpuXringSync, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringDepHits, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&gXringRawWaits, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&gXringWarWaits, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&gXringWawWaits, __ATOMIC_RELAXED)),
