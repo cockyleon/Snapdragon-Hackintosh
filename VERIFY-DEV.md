@@ -194,10 +194,12 @@ x1e-cam-tool --capture /tmp/cam-live.ppm --frames 15
 
 ### 3. 回 Linux 必改清单（按优先级）
 
-1. **【新发现 Bug】`x1e-gpu-preempt=3` 导致 Electron/Antigravity 打字狂闪**
-   - **现象**：仅 Electron/Chromium 系应用在打字高频局部重绘时狂闪，原生应用（终端等）不闪；在线执行 `sudo sysctl -w debug.x1e_gpu_preempt=0` 后闪烁**立刻消失**。
-   - **根因**：`X1EAdrenoPreempt.h` 中 `mode=3` 将 WindowServer 单独放 Ring 0、普通 App 全放 Ring 1，WindowServer 抢占 Ring 1 并提前合成未画完的共享 IOSurface（缺少跨环 IOSurface 栅栏同步）。
-   - **Linux 修改建议**：将 `X1EAdrenoCp.cpp` 默认 `x1e-gpu-preempt` 改为 `0`（或实测 `1`，让普通前台 App 与 WindowServer 同走 Ring 0、仅低优先级后台走 Ring 1），后续再补跨环 IOSurface 同步。
+1. **【新发现 Bug】`x1e-gpu-preempt=3` 导致 Electron/Antigravity 打字狂闪，但关闭 `preempt=0` 会导致多 App 启动严重卡顿**
+   - **现象与实测对比**：
+     - `preempt=3` 时桌面合成极顺滑（`X1EPresentLatch` >33 ms 掉帧 `t3+=9`, `gpuskip=3`），但 Electron/Antigravity 打字高频局部重绘时狂闪；
+     - 在线改 `debug.x1e_gpu_preempt=0` 后打字闪烁**立刻消失**，但同时打开 4 个 App 时出现明显卡顿，遥测实锤 **`t3+` 从 `9` 暴涨至 `2,341`（260 倍），`gpuskip` 从 `3` 暴涨至 `356`（118 倍）**（4 个 App 初始化渲染与 WindowServer 堵在同一条 Ring 0）。
+   - **根因**：`X1EAdrenoPreempt.h` 中 `mode=3` 将 WindowServer 单独放 Ring 0、普通 App 放 Ring 1，缺少跨环 IOSurface 栅栏同步导致提前合成未完成帧。
+   - **Linux 修改建议**：**不要**永久关成 `preempt=0`；优先在 `X1EAdrenoCp.cpp` 排查并补齐跨环 IOSurface 同步（或先实测 `mode=1` / `mode=2` 折中方案），同时兼顾多 App 不卡顿与 Electron 不闪烁。
 2. **【④ 合盖息屏修复】`X1EGopDisplay.cpp` 初始化霍尔传感器时解除 GPIO 71 拉高**
    - 参照上游 `x1e80100-lenovo-yoga-slim7x.dts` 的 `hall_int_n_default`：映射 **TLMM GPIO 71（`0x0F147000`）**，配置 `func=0`、`bias-pull-up`、`output-disable`（清零 `GPIO_OE` bit 9）；同时将 **TLMM GPIO 92（`0x0F15C000`）** 配置为 `func=0`、`bias-disable`、`output-disable`。
 3. **【⑤ 自动亮度修复】修正 `sns_reg_config` 格式（`extract-sensors-fw.sh` / `X1EFastRpcStd.h`）**
@@ -212,8 +214,17 @@ x1e-cam-tool --capture /tmp/cam-live.ppm --frames 15
    - **背景**：Yoga Slim 7x 无 BIOS/Lenovo Vantage 养护开关，Windows 智能充电或 Linux `qcom_battmgr` 写入 ADSP/PMIC 的 80% 上限会跨三系统持久化保留（实测 `X1EBattery` 停在 `pct=80% ext=1 chg=0 mA=0`）。
    - **Linux 侧立即可查**：`ls /sys/class/power_supply/qcom-battmgr-bat/charge_*`，若存在 `charge_control_end_threshold` 可直接写 `100` 解除。
    - **macOS 驱动实现**：对照 Linux 主线 `drivers/power/supply/qcom_battmgr.c` 的 `qcom_battmgr_set_charge_control()`（PMIC GLINK `owner=0x800a`, `opcode=0x48` `BATTMGR_CHG_CTRL_LIMIT_REQ`，字段 `enable / target_soc / delta_soc`），在 `X1EBattery.h` 补发充电控制消息并暴露 `debug.x1e_batt_limit` sysctl（`100`/`0` 解除限制充满，`80` 开启养护模式）。
-7. **【稳态持久化建议】**
-   - ① EC 风扇（已生效）、② `x1e-cpufreq=4`、③ GPU DCVS（`swap_opp=3`, `anim_opp=4`, `slumber=1`）已实机确认无性能衰减且降噪明显，可按需写入默认；同时建议评估 `ddr_bw_floor` 拆分为“仅重负载抬 DDR 带宽、轻载/空载不阻断 Slumber”。
+7. **【性能释放优化】解决 `gov=4` 起手爬频慢（710 MHz 低频泥潭）与多 App 冷启动发沉（`X1ECpuFreqPolicy.h` / `X1EGopDisplay.cpp` / `X1EAdrenoGmu.cpp`）**
+   - **实测痛点**：虽然 `gov=4` 长时 Geekbench 跑分与 `gov=3` 持平，但毫秒级短突发慢一倍（`BENCH_SUBMIT_SYNC_100` `5.5~7.8 ms` → `10.2~14.8 ms`），同时打开多个 App 时空簇（如 `c2=710 MHz`）起手发沉。
+   - **根因**：① kext 16 ms 事后轮询天生慢于真 Linux/Windows/Apple CLPC 的调度器事前唤醒；② 710 MHz 低频下周期中途进来的 50% 负载按 `1.25 * 710 * 0.5 = 443 MHz` 原地不动，`nearSaturate` 仅 1.5x；③ `inputFloor` 仅给 `c0` 单簇 1.44 GHz，`c1/c2` 吃不到；④ `ddr_bw_floor=0` 放掉了短突发 DDR 带宽预拉升。
+   - **Linux 修改建议**：
+     - 破掉 710 MHz 低频泥潭：`curKhz <= 1.44 GHz` 时单核占空比 `>= 45%` 直接跳 `>= 2.4 GHz`，`saturateJumpUtil` 由 `90%` 降至 `70%`，`nearSaturate` 倍率由 `1.5x` 提至 `2.0x`；
+     - 活跃期 `x1eCpuGovTick` 轮询由 `16 ms` 缩至 `4~8 ms`（全空载再放宽至 `16~32 ms`）；
+     - `inputFloor` 提升至 `2.1~2.4 GHz` 且覆盖当前有负载的簇（不止 `c0`）；
+     - 拆分 `ddr_bw_floor`：重负载/交互期间保持 DDR 高带宽投票，仅真正空载时释放 `minBwIdx=0` 以允许 GMU Slumber；
+     - 远期终极方案：在 `patches/xnu-x1e/` 调度器唤醒路径挂接轻量回调，实现真事件驱动 `schedutil`（<0.5 ms 响应）。
+8. **【稳态持久化建议】**
+   - ① EC 风扇（已生效）、② `x1e-cpufreq=4`（待完成第 7 项起手爬频优化后持久化）、③ GPU DCVS（`swap_opp=3`, `anim_opp=4`, `slumber=1`）已实机确认降温降噪显著。
 
 ---
 
