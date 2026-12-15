@@ -208,7 +208,11 @@ x1e-cam-tool --capture /tmp/cam-live.ppm --frames 15
 5. **【新发现 Bug】2.4 GHz Wi-Fi 共存下 `x1e-awdl-dp=4` 导致 AirDrop 搜不到人（`Ath12kWifi-x1e-overlay.patch` / `X1EWifiAwdl.cpp`）**
    - **现象**：`en0` 处于 2.4 GHz 信道 11（`coex2g=1`, `ch6_active=1`）时，内置默认 `x1e-awdl-dp=4` 下 `awdl0` 虽然 mDNS 能发现设备，但 `hwdp: active=0 peers=0`，单播 `TCP 8770 SYN` 全部无回包（`ud_ok=0`, `tx_drop=389`）；在线切 `sudo sysctl -w debug.x1e_wifi_awdl_dp_mode=0` 后立刻恢复满血（`peers=16`, `ud_ok=1381`, `ping6` 真 MacBook 4/4 零丢包，多路 TLS 1.3 握手成功）。
    - **Linux 修改建议**：在 `Ath12kWifi-x1e-overlay.patch` 排查 `dp_mode=4` 在 `coex2g=1`（2.4 GHz STA 关联）时为何未回退 offchan / `peers=0`，或在检测到 `en0` 关联 2.4 GHz 时自动回退 `dp_mode=0`（5 GHz STA 再启用 `dp_mode=4`）。
-6. **【稳态持久化建议】**
+6. **【新需求】电池充电上限软件控制（解除 80% 锁定，`X1EBattery.h` / `X1EGopDisplay.cpp`）**
+   - **背景**：Yoga Slim 7x 无 BIOS/Lenovo Vantage 养护开关，Windows 智能充电或 Linux `qcom_battmgr` 写入 ADSP/PMIC 的 80% 上限会跨三系统持久化保留（实测 `X1EBattery` 停在 `pct=80% ext=1 chg=0 mA=0`）。
+   - **Linux 侧立即可查**：`ls /sys/class/power_supply/qcom-battmgr-bat/charge_*`，若存在 `charge_control_end_threshold` 可直接写 `100` 解除。
+   - **macOS 驱动实现**：对照 Linux 主线 `drivers/power/supply/qcom_battmgr.c` 的 `qcom_battmgr_set_charge_control()`（PMIC GLINK `owner=0x800a`, `opcode=0x48` `BATTMGR_CHG_CTRL_LIMIT_REQ`，字段 `enable / target_soc / delta_soc`），在 `X1EBattery.h` 补发充电控制消息并暴露 `debug.x1e_batt_limit` sysctl（`100`/`0` 解除限制充满，`80` 开启养护模式）。
+7. **【稳态持久化建议】**
    - ① EC 风扇（已生效）、② `x1e-cpufreq=4`、③ GPU DCVS（`swap_opp=3`, `anim_opp=4`, `slumber=1`）已实机确认无性能衰减且降噪明显，可按需写入默认；同时建议评估 `ddr_bw_floor` 拆分为“仅重负载抬 DDR 带宽、轻载/空载不阻断 Slumber”。
 
 ---
