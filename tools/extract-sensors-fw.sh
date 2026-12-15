@@ -161,6 +161,9 @@ def record_json(p: Path) -> None:
 
 DEFAULT_SNS_REG_CONFIG = (
     "version=2\n"
+    "file=output=/mnt/vendor/persist/sensors/registry/registry\n"
+    "file=config=/vendor/etc/sensors/config\n"
+    "file=input=json.lst\n"
     "file=hw_platform=/sys/devices/soc0/hw_platform\n"
     "file=soc_id=/sys/devices/soc0/soc_id\n"
     "file=platform_subtype=/sys/devices/soc0/platform_subtype\n"
@@ -169,9 +172,6 @@ DEFAULT_SNS_REG_CONFIG = (
     "file=revision=/sys/devices/soc0/revision\n"
     "file=machine=/sys/devices/soc0/machine\n"
     "file=family=/sys/devices/soc0/family\n"
-    "file=input=json.lst\n"
-    "file=config=/vendor/etc/sensors/config\n"
-    "file=output=/mnt/vendor/persist/sensors/registry/registry\n"
 )
 
 def is_directive_reg_config(p: Path) -> bool:
@@ -181,12 +181,13 @@ def is_directive_reg_config(p: Path) -> bool:
         return False
     stripped = raw.lstrip()
     # Windows persists a JSON cache named sns_reg_config (starts with '{');
-    # ADSP sns_registry_parser.c requires line-oriented directive syntax (version=/file=config=/file=output=).
+    # ADSP qcadsp8380.mbn sns_secure.c scans only the first 10 lines for "output".
     if not stripped or stripped.startswith(b"{"):
         return False
     if b"dir=config=" in raw or b"dir=output=" in raw:
         return False
-    return b"file=config=" in raw and b"file=output=" in raw
+    first10 = b"\n".join(raw.splitlines()[:10])
+    return b"file=config=" in raw and b"file=output=" in first10
 
 # Pass 1: find sns_reg_config directories first
 for root in roots:

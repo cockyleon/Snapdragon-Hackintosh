@@ -375,7 +375,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         const int fd = (int)fr_rd32(ib[0].ptr + 0u);
         const uint32_t want = fr_rd32(ib[0].ptr + 4u);
         const uint32_t out1_len = (have_out_lens && n_out >= 2u && out_lens[1] >= want) ? out_lens[1] : want;
-        const uint32_t data_off = 24u;
+        const uint32_t data_off = (out1_len > 0u) ? 24u : 20u;
         if (out1_len > out_wire_cap || data_off > out_wire_cap - out1_len) return X1E_FRPC_AEE_ENOMEMORY;
         uint32_t got = 0u;
         int eof = 0;
@@ -384,7 +384,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         }
         if (got > want) got = want;
         if (got < out1_len) memset(out_wire + data_off + got, 0, out1_len - got);
-        /* POSIX / Qualcomm apps_std_fread semantics (verified against PianoSensors/SensorsRpc.c):
+        /* POSIX / Qualcomm apps_std_fread semantics (verified against qcadsp8380.mbn & PianoSensors):
          * is_eof is 1 ONLY on a short read (got < want), NEVER when an exact-size read reaches file end! */
         const uint32_t is_eof = (got < want) ? 1u : 0u;
         fr_wr32(out_wire + 0u,  8u);
@@ -392,7 +392,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         fr_wr32(out_wire + 8u,  got);
         fr_wr32(out_wire + 12u, is_eof);
         fr_wr32(out_wire + 16u, out1_len);
-        fr_wr32(out_wire + 20u, 0u);
+        if (out1_len > 0u) fr_wr32(out_wire + 20u, 0u);
         *out_wire_len = data_off + out1_len;
         if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, is_eof ? "fread_eof" : "fread_ok", X1E_FRPC_AEE_SUCCESS);
         return X1E_FRPC_AEE_SUCCESS;

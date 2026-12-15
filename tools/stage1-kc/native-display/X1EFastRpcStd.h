@@ -50,7 +50,7 @@ static constexpr uint32_t kFrpcOutWireCap = 65536u;
 static constexpr uint32_t kMaxFds         = 32u;
 static constexpr uint32_t kMaxDirs        = 8u;
 static constexpr uint32_t kMaxRamFiles    = 1024u;
-static constexpr uint32_t kMaxRamFileSize = 32768u;
+static constexpr uint32_t kMaxRamFileSize = 262144u;
 static constexpr uint32_t kMaxDirEntries  = 512u;
 
 static constexpr const char *kSensorFwRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors";
@@ -386,13 +386,57 @@ static bool containsSub(const char *hay, const char *ndl)
 
 static bool isPersistPath(const char *path, char *normOut, size_t normCap)
 {
+    if (!path || !normOut || normCap < 10u) return false;
     const char *rel = nullptr;
     if (startsWith(path, "/mnt/vendor/persist/")) rel = path + 20;
+    else if (strcmp(path, "/mnt/vendor/persist") == 0) rel = "";
     else if (startsWith(path, "/persist/"))       rel = path + 9;
+    else if (strcmp(path, "/persist") == 0)       rel = "";
     else if (startsWith(path, "persist/"))        rel = path + 8;
     else return false;
-    while (*rel == '/') ++rel;
-    snprintf(normOut, normCap, "/persist/%s", rel);
+
+    // Canonicalize "//", ".", and ".." (needed because ADSP sns_secure.c constructs
+    // "/mnt/vendor/persist/sensors/registry/registry/../parsed_file_list.csv").
+    const char *segs[24];
+    size_t lens[24];
+    size_t depth = 0u;
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/') ++p;
+        if (!*p) break;
+        const char *segStart = p;
+        while (*p && *p != '/') ++p;
+        const size_t segLen = static_cast<size_t>(p - segStart);
+        if (segLen == 1u && segStart[0] == '.') {
+            continue;
+        }
+        if (segLen == 2u && segStart[0] == '.' && segStart[1] == '.') {
+            if (depth > 0u) --depth;
+            continue;
+        }
+        if (depth < 24u) {
+            segs[depth] = segStart;
+            lens[depth] = segLen;
+            ++depth;
+        }
+    }
+
+    size_t pos = 0u;
+    const char *prefix = "/persist";
+    for (size_t i = 0; prefix[i] && pos + 1u < normCap; ++i)
+        normOut[pos++] = prefix[i];
+    if (depth == 0u) {
+        if (pos + 1u < normCap) normOut[pos++] = '/';
+        normOut[pos] = '\0';
+        return true;
+    }
+    for (size_t i = 0; i < depth; ++i) {
+        if (pos + 1u >= normCap) break;
+        normOut[pos++] = '/';
+        for (size_t j = 0; j < lens[i] && pos + 1u < normCap; ++j)
+            normOut[pos++] = segs[i][j];
+    }
+    normOut[pos] = '\0';
     return true;
 }
 
@@ -411,10 +455,17 @@ static const char *lookupSoc0Virtual(const char *path)
     return nullptr;
 }
 
-/* Qualcomm ADSP sns_registry_parser.c directive syntax (verified against qcadsp8380.mbn & sns_reg.conf):
- * MUST use file=config=... and file=output=... (NEVER dir=config= / dir=output=). */
+/* Qualcomm ADSP qcadsp8380.mbn directive syntax (disassembly-verified):
+ * 1) Line 0 MUST be version=2;
+ * 2) sns_secure_file_service_init (sns_secure.c) hard-caps scanning to the FIRST 10 LINES
+ *    (index 0..9) when searching for "output", and aborts sns_registry_init() after 10 retries
+ *    if not found — so file=output=/file=config=/file=input= MUST come immediately on lines 1..3!
+ * 3) MUST use file=config=... and file=output=... (NEVER dir=config= / dir=output=). */
 static constexpr const char *kDefaultSnsRegConfig =
     "version=2\n"
+    "file=output=/mnt/vendor/persist/sensors/registry/registry\n"
+    "file=config=/vendor/etc/sensors/config\n"
+    "file=input=json.lst\n"
     "file=hw_platform=/sys/devices/soc0/hw_platform\n"
     "file=soc_id=/sys/devices/soc0/soc_id\n"
     "file=platform_subtype=/sys/devices/soc0/platform_subtype\n"
@@ -422,10 +473,7 @@ static constexpr const char *kDefaultSnsRegConfig =
     "file=platform_version=/sys/devices/soc0/platform_version\n"
     "file=revision=/sys/devices/soc0/revision\n"
     "file=machine=/sys/devices/soc0/machine\n"
-    "file=family=/sys/devices/soc0/family\n"
-    "file=input=json.lst\n"
-    "file=config=/vendor/etc/sensors/config\n"
-    "file=output=/mnt/vendor/persist/sensors/registry/registry\n";
+    "file=family=/sys/devices/soc0/family\n";
 
 static bool isSnsRegConfigPath(const char *path)
 {
@@ -435,11 +483,12 @@ static bool isSnsRegConfigPath(const char *path)
            strcmp(path, "sns_reg_config") == 0;
 }
 
-/* Reject both Windows JSON-cache sns_reg_config ('{') and legacy invalid dir=config=/dir=output= files. */
+/* Reject Windows JSON-cache ('{'), legacy invalid dir=config=/dir=output=, and files where
+ * file=output= lies past the 10-line scan cap of qcadsp8380.mbn sns_secure_file_service_init. */
 static bool vfsSnsRegConfigInvalid(void *vh, uint64_t sz)
 {
     if (!vh || sz == 0u) return true;
-    char head[512] = {};
+    char head[1024] = {};
     const size_t n = (sz < sizeof(head) - 1u) ? static_cast<size_t>(sz) : (sizeof(head) - 1u);
     if (x1e_adsp_fw_read(vh, 0u, head, n) != 0)
         return true;
@@ -453,7 +502,27 @@ static bool vfsSnsRegConfigInvalid(void *vh, uint64_t sz)
         return true;
     if (!containsSub(head, "file=config=") || !containsSub(head, "file=output="))
         return true;
-    return false;
+    // Verify "file=output=" appears within lines 0..9 (10-line cap in qcadsp8380.mbn).
+    bool outputInFirst10 = false;
+    size_t lineIdx = 0u;
+    const char *p = head;
+    while (*p && lineIdx < 10u) {
+        const char *nl = p;
+        while (*nl && *nl != '\n') ++nl;
+        const size_t len = static_cast<size_t>(nl - p);
+        if (len >= 12u) {
+            for (size_t k = 0; k + 12u <= len; ++k) {
+                if (memcmp(p + k, "file=output=", 12u) == 0) {
+                    outputInFirst10 = true;
+                    break;
+                }
+            }
+        }
+        if (outputInFirst10) break;
+        ++lineIdx;
+        p = (*nl == '\n') ? (nl + 1) : nl;
+    }
+    return !outputInFirst10;
 }
 
 static bool mapSensorRoPath(const char *path, char *hostOut, size_t cap, bool useConfigSubdir = false)

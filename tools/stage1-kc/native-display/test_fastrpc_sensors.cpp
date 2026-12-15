@@ -239,6 +239,18 @@ static void testFastRpcCoreAppsStd()
         assert(x1e_frpc_decode_inbufs(2u, outWire, outLen, dec, 2u) == 0);
         assert(rdLe32(dec[0].ptr + 0u) == 0u);
         assert(rdLe32(dec[0].ptr + 4u) == 1u);
+
+        // Zero-length fread omits trailing 4-byte alignment pad (*out_wire_len == 20)
+        uint32_t zreq[2] = { 3u, 0u };
+        X1EFrpcOutBuf zib[1] = { { reinterpret_cast<uint8_t *>(zreq), sizeof(zreq) } };
+        uint32_t zinLen = x1e_frpc_encode_outbufs(1u, zib, inWire, sizeof(inWire));
+        wrLe32(inWire + zinLen + 0u, 8u);
+        wrLe32(inWire + zinLen + 4u, 0u);
+        zinLen += 8u;
+        rc = x1e_frpc_dispatch_reverse(&ops, 1u, x1e_frpc_scalars(4u, 1u, 2u),
+                                       inWire, zinLen, outWire, sizeof(outWire), &outLen);
+        assert(rc == X1E_FRPC_AEE_SUCCESS);
+        assert(outLen == 20u);
         vfs.pos = 0u;
     }
 
