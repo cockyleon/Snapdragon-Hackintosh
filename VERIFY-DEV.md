@@ -176,6 +176,7 @@ x1e-cam-tool --capture /tmp/cam-live.ppm --frames 15
 | ④ | 标准苹果合盖息屏（`0b98456`） | **❌ 未通过（已定位根因）** | `IOPMrootDomain` 已注册 `AppleClamshellState=No`，但完全合盖 10 秒全程 `debug.x1e_lid_open` 始终为 `1`，无 `Clamshell closed` 事件。根因：Yoga Slim 7x 主板 **GPIO 71 与 GPIO 92 物理短接**，UEFI 默认把 GPIO 71（`0x0F147000`）设为 `output-high` 强拉高，屏蔽了 GPIO 92 的霍尔信号 |
 | ⑤ | 自动亮度与原彩显示（`3985f14`） | **⚠️ 传输链路通过，配置解析未起（已定位根因）** | FastRPC + APPS SMMU CB=70 + `apps_std` 全通（`st=5 run=1 open=1 reg=1 smmu=1 cb=70 tx=117 rx=116 calls=112 ok=10 err=0`），QMI_SNS 正常（`req=192 respOk=192 suidEv=192`）；但 ADSP 读完 `sns_reg_config` 后停止（`wr=0 ram=0`, `registry:0, als=0`）。根因：当前 `/private/var/firmware/.../sensors/sns_reg_config` 是 Windows 持久化 JSON 缓存，非 Qualcomm ADSP 所需的文本指令型 `sns_reg_config` |
 | ⑥ | 内置摄像头（`8314728`） | **⚠️ Stage 9/1 通过，Stage 2 超时 `-203`** | Stage 9 只读探查全通过（`db=1 railsFound=0x1f mxc=0x300a0 mmcx=0x30080`）；Stage 1 上电与时钟全通过（`rails=0x1f/0x1f pll0=0xe0000005 gdsc=0xf822f800`）；Stage 2 CCI1 复位通过，但读写 OV02C10 报 `rc=-203`（100 ms 队列超时，非 NACK `-201`），且拨动右侧物理隐私开关两侧均复现 |
+| ⑦ | 隔空投送 / AWDL（加测） | **⚠️ 驱动层通，`dp_mode=4` 在 2.4 GHz 共存失效** | `en0` 连 2.4 GHz（信道 11）时默认 `x1e-awdl-dp=4` 出现 `peers=0 / ud_ok=0 / TCP 8770 SYN 0/9` 搜不到人；在线切 `debug.x1e_wifi_awdl_dp_mode=0` 立刻恢复（`peers=16`, `ud_ok=1381`, `rx=12785`，`ping6` 真 MacBook 4/4 零丢包，且与周围设备成功建 TLS 1.3）。另实测确认：同 Apple ID 顶部“我的设备”因苹果服务端对 ARM64 SEP BAA 返回 `FTErrorDomain 6001 / ServerRegistrationUnsupported` 导致 IDS 停用（非驱动问题） |
 
 ### 2. 同环境 A/B 性能实测记录（相同前台：Electron/Antigravity + WindowServer + X1EHud）
 
@@ -204,7 +205,10 @@ x1e-cam-tool --capture /tmp/cam-live.ppm --frames 15
 4. **【⑥ 摄像头 Stage 2 修复】排查 CCI1 `rc=-203` 超时（`X1ECameraRegs.h` / `X1ECameraEngine.h`）**
    - 对照 Linux 主线 `pinctrl-x1e80100.c` 核实 GPIO 100（`cam_aon`）与 GPIO 235/236（`aon_cci_i2c_sda3/scl3`）的精确 TLMM `func` 编号与 AON CCI 路由/时钟；
    - 在 `cciRunQueueLocked` 超时分支补充输出 `cciHwVer`、`irqStatus0`、`curWordCnt`、`tlmmSda/Scl` cfg/in 电平及 `camccCci1Cbcr` 便于下轮一针见血。
-5. **【稳态持久化建议】**
+5. **【新发现 Bug】2.4 GHz Wi-Fi 共存下 `x1e-awdl-dp=4` 导致 AirDrop 搜不到人（`Ath12kWifi-x1e-overlay.patch` / `X1EWifiAwdl.cpp`）**
+   - **现象**：`en0` 处于 2.4 GHz 信道 11（`coex2g=1`, `ch6_active=1`）时，内置默认 `x1e-awdl-dp=4` 下 `awdl0` 虽然 mDNS 能发现设备，但 `hwdp: active=0 peers=0`，单播 `TCP 8770 SYN` 全部无回包（`ud_ok=0`, `tx_drop=389`）；在线切 `sudo sysctl -w debug.x1e_wifi_awdl_dp_mode=0` 后立刻恢复满血（`peers=16`, `ud_ok=1381`, `ping6` 真 MacBook 4/4 零丢包，多路 TLS 1.3 握手成功）。
+   - **Linux 修改建议**：在 `Ath12kWifi-x1e-overlay.patch` 排查 `dp_mode=4` 在 `coex2g=1`（2.4 GHz STA 关联）时为何未回退 offchan / `peers=0`，或在检测到 `en0` 关联 2.4 GHz 时自动回退 `dp_mode=0`（5 GHz STA 再启用 `dp_mode=4`）。
+6. **【稳态持久化建议】**
    - ① EC 风扇（已生效）、② `x1e-cpufreq=4`、③ GPU DCVS（`swap_opp=3`, `anim_opp=4`, `slumber=1`）已实机确认无性能衰减且降噪明显，可按需写入默认；同时建议评估 `ddr_bw_floor` 拆分为“仅重负载抬 DDR 带宽、轻载/空载不阻断 Slumber”。
 
 ---
