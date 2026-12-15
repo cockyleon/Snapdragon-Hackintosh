@@ -403,48 +403,107 @@ static void test_case8_sco_path_and_scan_bool_clamp(void)
     CHECK(ctx.uart_tx.data[2][4] == 0x01u && ctx.uart_tx.data[2][5] == 0x01u);
 }
 
-// Case 9: BT 5.0 Extended Advertising set random-address tracking (0x2035/0x2036/0x203C/0x203D)
+// Case 9: BT 5.0 Extended Advertising set random-address tracking & 0x2035 injection before 0x2039
 static void test_case9_ext_adv_random_addr_tracking(void)
 {
     struct x1e_bt_h4 h4;
     struct mock_ctx ctx;
     init_fixture(&h4, &ctx);
 
-    // Register random address for adv set handle 3
-    const uint8_t cmd_2035[11] = {
-        0x01u, 0x35u, 0x20u, 0x07u, 0x03u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0xC6u
-    };
-    x1e_bt_h4_feed_tx(&h4, cmd_2035, sizeof(cmd_2035));
-    CHECK(ctx.uart_tx.count == 1u);
-    CHECK((h4.adv_set_rand_mask & (1ULL << 3u)) != 0ULL);
-
-    // 0x2036 on handle 3 with Own_Address_Type=0x01 -> no 0x2005 injection needed
+    // 0x2036 on handle 3 with Own_Address_Type=0x01 MUST pass straight through (never inject 0x2005!)
     uint8_t cmd_2036[4u + 25u];
     memset(cmd_2036, 0, sizeof(cmd_2036));
     cmd_2036[0] = 0x01u; cmd_2036[1] = 0x36u; cmd_2036[2] = 0x20u; cmd_2036[3] = 25u;
     cmd_2036[4] = 0x03u;  // handle 3
     cmd_2036[14] = 0x01u; // Own_Address_Type = Random
     x1e_bt_h4_feed_tx(&h4, cmd_2036, sizeof(cmd_2036));
-    CHECK(ctx.uart_tx.count == 2u);
-    CHECK(rd_le16(ctx.uart_tx.data[1] + 1u) == 0x2036u);
+    CHECK(ctx.uart_tx.count == 1u);
+    CHECK(rd_le16(ctx.uart_tx.data[0] + 1u) == 0x2036u);
+    CHECK(h4.ext_adv_used);
+    CHECK((h4.adv_set_needs_rand_mask & (1ULL << 3u)) != 0ULL);
 
-    // Remove handle 3 -> subsequent 0x2036 on handle 3 triggers 0x2005 injection
+    // Also configure handle 5 with Random addr (no 0x2035 sent for either handle 3 or 5)
+    cmd_2036[4] = 0x05u;
+    x1e_bt_h4_feed_tx(&h4, cmd_2036, sizeof(cmd_2036));
+    CHECK(ctx.uart_tx.count == 2u);
+    CHECK((h4.adv_set_needs_rand_mask & (1ULL << 5u)) != 0ULL);
+
+    // Enable both sets (3 and 5) via 0x2039 -> must chain 0x2035(h=3), then 0x2035(h=5), then flush 0x2039!
+    const uint8_t cmd_2039[4u + 2u + 8u] = {
+        0x01u, 0x39u, 0x20u, 10u,
+        0x01u, 0x02u,             // Enable=1, Num_Sets=2
+        0x03u, 0x00u, 0x00u, 0x00u,
+        0x05u, 0x00u, 0x00u, 0x00u
+    };
+    x1e_bt_h4_feed_tx(&h4, cmd_2039, sizeof(cmd_2039));
+    CHECK(ctx.uart_tx.count == 3u);
+    CHECK(rd_le16(ctx.uart_tx.data[2] + 1u) == 0x2035u);
+    CHECK(ctx.uart_tx.data[2][4] == 0x03u);
+    CHECK((ctx.uart_tx.data[2][10] & 0xC0u) == 0xC0u); // valid static random address
+
+    // CC for 0x2035(h=3) is suppressed and chains 0x2035(h=5)
+    feed_cc(&h4, 0x2035u, 0x00u);
+    CHECK(ctx.host_rx.count == 0u);
+    CHECK((h4.adv_set_rand_mask & (1ULL << 3u)) != 0ULL);
+    CHECK(ctx.uart_tx.count == 4u);
+    CHECK(rd_le16(ctx.uart_tx.data[3] + 1u) == 0x2035u);
+    CHECK(ctx.uart_tx.data[3][4] == 0x05u);
+
+    // CC for 0x2035(h=5) is suppressed and flushes deferred 0x2039
+    feed_cc(&h4, 0x2035u, 0x00u);
+    CHECK(ctx.host_rx.count == 0u);
+    CHECK((h4.adv_set_rand_mask & (1ULL << 5u)) != 0ULL);
+    CHECK(ctx.uart_tx.count == 5u);
+    CHECK(rd_le16(ctx.uart_tx.data[4] + 1u) == 0x2039u);
+
+    // Remove handle 3 & clear all adv sets
     const uint8_t cmd_203c[5] = {0x01u, 0x3Cu, 0x20u, 0x01u, 0x03u};
     x1e_bt_h4_feed_tx(&h4, cmd_203c, sizeof(cmd_203c));
     CHECK((h4.adv_set_rand_mask & (1ULL << 3u)) == 0ULL);
-    x1e_bt_h4_feed_tx(&h4, cmd_2036, sizeof(cmd_2036));
-    CHECK(ctx.uart_tx.count == 4u);
-    CHECK(rd_le16(ctx.uart_tx.data[3] + 1u) == 0x2005u);
-    feed_cc(&h4, 0x2005u, 0x00u);
-    CHECK(ctx.uart_tx.count == 5u);
-    CHECK(rd_le16(ctx.uart_tx.data[4] + 1u) == 0x2036u);
-
-    // Clear all adv sets
-    x1e_bt_h4_feed_tx(&h4, cmd_2035, sizeof(cmd_2035));
-    CHECK(h4.adv_set_rand_mask != 0ULL);
+    CHECK((h4.adv_set_needs_rand_mask & (1ULL << 3u)) == 0ULL);
     const uint8_t cmd_203d[4] = {0x01u, 0x3Du, 0x20u, 0x00u};
     x1e_bt_h4_feed_tx(&h4, cmd_203d, sizeof(cmd_203d));
     CHECK(h4.adv_set_rand_mask == 0ULL);
+    CHECK(h4.adv_set_needs_rand_mask == 0ULL);
+}
+
+// Case 10: Legacy Scan (0x200B/0x200C) auto-translation to Extended Scan (0x2041/0x2042) after ext_adv_used
+static void test_case10_legacy_scan_to_ext_after_ext_adv(void)
+{
+    struct x1e_bt_h4 h4;
+    struct mock_ctx ctx;
+    init_fixture(&h4, &ctx);
+
+    // Mark random addr already set so 0x2005 is skipped and enter ext_adv_used via 0x2036
+    const uint8_t cmd_2005[10] = {0x01u, 0x05u, 0x20u, 0x06u, 1, 2, 3, 4, 5, 0xC6u};
+    x1e_bt_h4_feed_tx(&h4, cmd_2005, sizeof(cmd_2005));
+    uint8_t cmd_2036[4u + 25u];
+    memset(cmd_2036, 0, sizeof(cmd_2036));
+    cmd_2036[0] = 0x01u; cmd_2036[1] = 0x36u; cmd_2036[2] = 0x20u; cmd_2036[3] = 25u;
+    x1e_bt_h4_feed_tx(&h4, cmd_2036, sizeof(cmd_2036));
+    CHECK(h4.ext_adv_used);
+
+    // Host sends legacy 0x200B -> UART gets 0x2041, CC 0x2041 is rewritten back to 0x200B for host
+    const uint8_t cmd_200b[11] = {0x01u, 0x0Bu, 0x20u, 0x07u, 0x01u, 0x60u, 0x00u, 0x30u, 0x00u, 0x01u, 0x00u};
+    x1e_bt_h4_feed_tx(&h4, cmd_200b, sizeof(cmd_200b));
+    CHECK(ctx.uart_tx.count == 3u);
+    CHECK(rd_le16(ctx.uart_tx.data[2] + 1u) == 0x2041u);
+    CHECK(ctx.uart_tx.data[2][4] == 0x01u); // own_addr
+    CHECK(ctx.uart_tx.data[2][6] == 0x01u); // 1M PHY
+    CHECK(ctx.uart_tx.data[2][7] == 0x01u); // scan_type
+    feed_cc(&h4, 0x2041u, 0x00u);
+    CHECK(ctx.host_rx.count == 1u);
+    CHECK(rd_le16(ctx.host_rx.data[0] + 4u) == 0x200Bu);
+
+    // Host sends legacy 0x200C -> UART gets 0x2042, CC 0x2042 is rewritten back to 0x200C for host
+    const uint8_t cmd_200c[6] = {0x01u, 0x0Cu, 0x20u, 0x02u, 0x01u, 0x01u};
+    x1e_bt_h4_feed_tx(&h4, cmd_200c, sizeof(cmd_200c));
+    CHECK(ctx.uart_tx.count == 4u);
+    CHECK(rd_le16(ctx.uart_tx.data[3] + 1u) == 0x2042u);
+    CHECK(ctx.uart_tx.data[3][4] == 0x01u && ctx.uart_tx.data[3][5] == 0x01u);
+    feed_cc(&h4, 0x2042u, 0x00u);
+    CHECK(ctx.host_rx.count == 2u);
+    CHECK(rd_le16(ctx.host_rx.data[1] + 4u) == 0x200Cu);
 }
 
 int main(void)
@@ -458,6 +517,7 @@ int main(void)
     test_case7_le_event_mask_pawr();
     test_case8_sco_path_and_scan_bool_clamp();
     test_case9_ext_adv_random_addr_tracking();
+    test_case10_legacy_scan_to_ext_after_ext_adv();
     printf("PASS: test_bt_h4_coex (%d checks)\n", g_checks);
     return 0;
 }

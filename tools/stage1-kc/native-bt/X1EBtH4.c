@@ -37,6 +37,9 @@
 #define HCI_OP_LE_CREATE_CONN            0x200Du
 #define HCI_OP_LE_SET_ADV_SET_RAND_ADDR  0x2035u
 #define HCI_OP_LE_SET_EXT_ADV_PARAMS     0x2036u
+#define HCI_OP_LE_SET_EXT_ADV_DATA       0x2037u
+#define HCI_OP_LE_SET_EXT_SCAN_RSP       0x2038u
+#define HCI_OP_LE_SET_EXT_ADV_ENABLE     0x2039u
 #define HCI_OP_LE_REMOVE_ADV_SET         0x203Cu
 #define HCI_OP_LE_CLEAR_ADV_SETS         0x203Du
 #define HCI_OP_LE_SET_EXT_SCAN_PARAMS    0x2041u
@@ -283,23 +286,36 @@ static void force_hci_sco_path(uint8_t *params, size_t base)
 
 static bool cmd_requires_random_addr(const struct x1e_bt_h4 *h4, uint16_t opcode, uint8_t plen, const uint8_t *frame)
 {
+    (void)h4;
     if (opcode == HCI_OP_LE_SET_SCAN_PARAMS && plen == 7u && (frame[9] == 0x01u || frame[9] == 0x03u))
         return true;
     if (opcode == HCI_OP_LE_SET_ADV_PARAMS && plen == 15u && (frame[9] == 0x01u || frame[9] == 0x03u))
         return true;
     if (opcode == HCI_OP_LE_CREATE_CONN && plen == 25u && (frame[16] == 0x01u || frame[16] == 0x03u))
         return true;
-    if (opcode == HCI_OP_LE_SET_EXT_ADV_PARAMS && plen == 25u && (frame[14] == 0x01u || frame[14] == 0x03u)) {
-        const uint8_t handle = frame[4];
-        if (handle < 64u && ((h4->adv_set_rand_mask & (1ULL << handle)) != 0ULL))
-            return false;
-        return true;
-    }
     if (opcode == HCI_OP_LE_SET_EXT_SCAN_PARAMS && plen >= 3u && (frame[4] == 0x01u || frame[4] == 0x03u))
         return true;
     if (opcode == HCI_OP_LE_EXT_CREATE_CONN && plen >= 10u && (frame[5] == 0x01u || frame[5] == 0x03u))
         return true;
     return false;
+}
+
+static void inject_adv_set_rand_addr(struct x1e_bt_h4 *h4, uint8_t handle)
+{
+    uint8_t addr[6];
+    memcpy(addr, h4->fallback_rand_addr, 6u);
+    addr[0] ^= handle;
+    addr[5] = (uint8_t)((addr[5] & 0x3Fu) | 0xC0u); // BT Core Spec Static Random Address (top 2 bits = 11)
+    uint8_t cmd_2035[11] = {
+        H4_PKT_CMD, 0x35u, 0x20u, 0x07u, handle,
+        addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]
+    };
+    h4->pending_2035_handle = handle;
+    h4->suppress_next_2035_cc = true;
+    h4->stats.rand_addr_injected++;
+    h4_trace(h4, "TX CMD op=0x2039 DEFERRED -> INJECT 0x2035 h=%u rand=%02x:%02x:%02x:%02x:%02x:%02x\n",
+             handle, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+    send_frame_to_uart(h4, cmd_2035, sizeof(cmd_2035));
 }
 
 static bool should_trace_data_frame(const struct x1e_bt_h4 *h4, uint64_t count)
@@ -475,9 +491,16 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
         if (opcode == HCI_OP_RESET) {
             h4->random_addr_set = false;
             h4->suppress_next_2005_cc = false;
+            h4->suppress_next_2035_cc = false;
+            h4->ext_adv_used = false;
             h4->has_le_features = false;
             memset(h4->le_features, 0, sizeof(h4->le_features));
             h4->adv_set_rand_mask = 0ULL;
+            h4->adv_set_needs_rand_mask = 0ULL;
+            h4->pending_2035_mask = 0ULL;
+            h4->pending_2035_handle = 0u;
+            h4->rewrite_cc_from_opcode = 0u;
+            h4->rewrite_cc_to_opcode = 0u;
             h4->deferred_tx_len = 0u;
             h4->scan_active = false;
             h4->have_legacy_scan_cmd = false;
@@ -492,27 +515,81 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             force_hci_sco_path(frame + 4u, 4u);
         } else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
             h4->random_addr_set = true;
+            if (plen == 6u) {
+                memcpy(h4->fallback_rand_addr, frame + 4u, 6u);
+                h4->fallback_rand_addr[5] = (uint8_t)((h4->fallback_rand_addr[5] & 0x3Fu) | 0xC0u);
+            }
         } else if (opcode == HCI_OP_LE_SET_ADV_SET_RAND_ADDR && plen == 7u) {
             if (frame[4] < 64u)
                 h4->adv_set_rand_mask |= (1ULL << frame[4]);
+        } else if (opcode == HCI_OP_LE_SET_EXT_ADV_PARAMS && plen == 25u) {
+            h4->ext_adv_used = true;
+            const uint8_t handle = frame[4];
+            if (handle < 64u) {
+                if (frame[14] == 0x01u || frame[14] == 0x03u)
+                    h4->adv_set_needs_rand_mask |= (1ULL << handle);
+                else
+                    h4->adv_set_needs_rand_mask &= ~(1ULL << handle);
+            }
+        } else if (opcode == HCI_OP_LE_SET_EXT_ADV_DATA || opcode == HCI_OP_LE_SET_EXT_SCAN_RSP ||
+                   opcode == HCI_OP_LE_SET_EXT_ADV_ENABLE) {
+            h4->ext_adv_used = true;
         } else if (opcode == HCI_OP_LE_REMOVE_ADV_SET && plen == 1u) {
-            if (frame[4] < 64u)
+            if (frame[4] < 64u) {
                 h4->adv_set_rand_mask &= ~(1ULL << frame[4]);
+                h4->adv_set_needs_rand_mask &= ~(1ULL << frame[4]);
+            }
         } else if (opcode == HCI_OP_LE_CLEAR_ADV_SETS && plen == 0u) {
             h4->adv_set_rand_mask = 0ULL;
+            h4->adv_set_needs_rand_mask = 0ULL;
         } else if (opcode == BCM_OP_CREATE_MULTI_ADV_INST && plen >= 7u) {
             memcpy(h4->fallback_rand_addr, frame + 5u, 6u);
             h4->fallback_rand_addr[5] = (uint8_t)((h4->fallback_rand_addr[5] & 0x3Fu) | 0xC0u);
         } else if (opcode == HCI_OP_LE_SET_SCAN_PARAMS && plen == 7u && len == 11u) {
             memcpy(h4->raw_legacy_scan_cmd, frame, 11u);
             h4->have_legacy_scan_cmd = true;
-            h4->scan_is_ext = false;
             const bool clamped = coex_apply_legacy_scan_cmd(h4, frame, h4->coex_enabled && h4->coex_2g_active, true);
             if (clamped) {
                 h4_trace(h4, "TX CMD op=0x200b COEX_CLAMP int=0x%04x->0x%04x win=0x%04x->0x%04x\n",
                          h4->stats.last_scan_int_raw, h4->stats.last_scan_int_eff,
                          h4->stats.last_scan_win_raw, h4->stats.last_scan_win_eff);
             }
+            if (h4->ext_adv_used) {
+                // BT Core Spec v5.4 Vol 4 Part E §3.1.1: after any Extended Advertising cmd,
+                // WCN7850 rejects legacy 0x200B with 0x0C; transparently translate to 0x2041 (1M PHY).
+                uint8_t ext[12] = {
+                    H4_PKT_CMD, 0x41u, 0x20u, 0x08u,
+                    frame[9], frame[10], 0x01u,
+                    frame[4], frame[5], frame[6], frame[7], frame[8]
+                };
+                memcpy(h4->raw_ext_scan_cmd, ext, sizeof(ext));
+                h4->raw_ext_scan_len = sizeof(ext);
+                h4->have_ext_scan_cmd = true;
+                h4->scan_is_ext = true;
+                h4->rewrite_cc_from_opcode = HCI_OP_LE_SET_EXT_SCAN_PARAMS;
+                h4->rewrite_cc_to_opcode = HCI_OP_LE_SET_SCAN_PARAMS;
+                if (h4->vsc_shim && !h4->random_addr_set && !h4->suppress_next_2005_cc &&
+                    (ext[4] == 0x01u || ext[4] == 0x03u)) {
+                    memcpy(h4->deferred_tx_cmd, ext, sizeof(ext));
+                    h4->deferred_tx_len = sizeof(ext);
+                    uint8_t cmd_2005[10] = {
+                        H4_PKT_CMD, 0x05u, 0x20u, 0x06u,
+                        h4->fallback_rand_addr[0], h4->fallback_rand_addr[1], h4->fallback_rand_addr[2],
+                        h4->fallback_rand_addr[3], h4->fallback_rand_addr[4], h4->fallback_rand_addr[5]
+                    };
+                    h4->suppress_next_2005_cc = true;
+                    h4->stats.rand_addr_injected++;
+                    h4_trace(h4, "TX CMD op=0x200b->0x2041 DEFERRED -> INJECT 0x2005\n");
+                    send_frame_to_uart(h4, cmd_2005, sizeof(cmd_2005));
+                    return;
+                }
+                h4_trace(h4, "TX CMD op=0x200b TRANSLATED -> 0x2041 (ext_adv_used)\n");
+                h4->host_cmd_inflight = true;
+                h4->host_inflight_opcode = HCI_OP_LE_SET_EXT_SCAN_PARAMS;
+                send_frame_to_uart(h4, ext, sizeof(ext));
+                return;
+            }
+            h4->scan_is_ext = false;
         } else if (opcode == HCI_OP_LE_SET_EXT_SCAN_PARAMS && plen >= 8u && len <= sizeof(h4->raw_ext_scan_cmd)) {
             const uint8_t n_phys = popcount_u8(frame[6]);
             if (n_phys > 0u && (size_t)plen == 3u + (size_t)n_phys * 5u && len == 4u + (size_t)plen) {
@@ -531,6 +608,24 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             if (frame[4] > 1u) frame[4] = 1u;
             if (frame[5] > 1u) frame[5] = 1u;
             h4->scan_active = (frame[4] != 0u);
+            if (h4->ext_adv_used) {
+                uint8_t ext[10] = {
+                    H4_PKT_CMD, 0x42u, 0x20u, 0x06u,
+                    frame[4], frame[5], 0x00u, 0x00u, 0x00u, 0x00u
+                };
+                h4->scan_is_ext = true;
+                if (h4->scan_active)
+                    memcpy(h4->last_ext_enable_cmd, ext, sizeof(ext));
+                else
+                    h4->coex_reconfig_pending = false;
+                h4->rewrite_cc_from_opcode = HCI_OP_LE_SET_EXT_SCAN_ENABLE;
+                h4->rewrite_cc_to_opcode = HCI_OP_LE_SET_SCAN_ENABLE;
+                h4_trace(h4, "TX CMD op=0x200c TRANSLATED -> 0x2042 en=%u dup=%u\n", frame[4], frame[5]);
+                h4->host_cmd_inflight = true;
+                h4->host_inflight_opcode = HCI_OP_LE_SET_EXT_SCAN_ENABLE;
+                send_frame_to_uart(h4, ext, sizeof(ext));
+                return;
+            }
             h4->scan_is_ext = false;
             if (h4->scan_active)
                 memcpy(h4->last_legacy_enable_cmd, frame, 6u);
@@ -548,12 +643,14 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
         // Sanitize LE_Set_Event_Mask (0x2001):
         //  1) Clear bit 40 (LE Enhanced Connection Complete [v2], BT 5.4 PAwR) unless 0x2003
         //     reported PAwR support (le_features[5] & 0x18), preventing silent LE ACL RX drops on WCN7850/7860.
-        //  2) Ensure LE Data Length Change (bit 6) and LE PHY Update Complete (bit 11) are unmasked.
+        //  2) Ensure LE Data Length Change (bit 6), LE PHY Update Complete (bit 11),
+        //     LE Extended Advertising Report (bit 12), and LE Advertising Set Terminated (bit 17) are unmasked.
         if (h4->patch_le_mask && opcode == HCI_OP_LE_SET_EVENT_MASK && plen == 8u) {
             const bool need_clear_pawr = (!h4->has_le_features || (h4->le_features[5] & 0x18u) == 0u) &&
                                          ((frame[4u + 5u] & 0x01u) != 0u);
             const bool need_le_ready = ((frame[4] & 0x01u) != 0u) &&
-                                       (((frame[4] & 0x40u) == 0u) || ((frame[5] & 0x08u) == 0u));
+                                       (((frame[4] & 0x40u) == 0u) || ((frame[5] & 0x18u) != 0x18u) ||
+                                        ((frame[6] & 0x02u) == 0u));
             if (need_clear_pawr || need_le_ready) {
                 char before[32];
                 format_hex(frame + 4, 8u, 8u, before, sizeof(before));
@@ -561,7 +658,8 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                     frame[4u + 5u] &= (uint8_t)~0x01u;
                 if (need_le_ready) {
                     frame[4] |= 0x40u;
-                    frame[5] |= 0x08u;
+                    frame[5] |= 0x18u; // bit 11 (PHY Update) + bit 12 (Extended Adv Report)
+                    frame[6] |= 0x02u; // bit 17 (Adv Set Terminated)
                 }
                 h4->stats.lemask_patched++;
                 char after[32];
@@ -606,6 +704,34 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                     h4_trace(h4, "TX VSC op=0x%04x len=%u [%s] SHIMMED -> status=0x%02x payload=%zu\n",
                              opcode, plen, hex, st, pl_len);
                     emit_synthetic_cc_payload(h4, opcode, st, pl, pl_len);
+                    return;
+                }
+            }
+        }
+
+        // BT Core Spec v5.4 Vol 4 Part E §7.8.56: Extended Advertising sets using Own_Address_Type
+        // 0x01/0x03 MUST have a per-set random address programmed via 0x2035 AFTER 0x2036 and
+        // BEFORE 0x2039 (Enable=1). Inject 0x2035 for any missing handles and defer 0x2039.
+        if (h4->vsc_shim && opcode == HCI_OP_LE_SET_EXT_ADV_ENABLE && plen >= 2u && frame[4] == 0x01u &&
+            !h4->suppress_next_2035_cc && len <= sizeof(h4->deferred_tx_cmd)) {
+            const uint8_t num_sets = frame[5];
+            if ((size_t)plen == 2u + (size_t)num_sets * 4u) {
+                uint64_t missing = 0ULL;
+                for (uint8_t i = 0u; i < num_sets; i++) {
+                    const uint8_t handle = frame[6u + (size_t)i * 4u];
+                    if (handle < 64u &&
+                        ((h4->adv_set_needs_rand_mask & (1ULL << handle)) != 0ULL) &&
+                        ((h4->adv_set_rand_mask & (1ULL << handle)) == 0ULL)) {
+                        missing |= (1ULL << handle);
+                    }
+                }
+                if (missing != 0ULL) {
+                    memcpy(h4->deferred_tx_cmd, frame, len);
+                    h4->deferred_tx_len = len;
+                    uint8_t first = 0u;
+                    while (((missing >> first) & 1ULL) == 0ULL) first++;
+                    h4->pending_2035_mask = missing & ~(1ULL << first);
+                    inject_adv_set_rand_addr(h4, first);
                     return;
                 }
             }
@@ -659,6 +785,35 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
         h4->stats.rx_evts++;
         const uint8_t evt = frame[1];
         const uint8_t plen = frame[2];
+        if (evt == 0x0Eu && plen >= 4u && get_le16(frame + 4) == HCI_OP_LE_SET_ADV_SET_RAND_ADDR &&
+            h4->suppress_next_2035_cc) {
+            if (frame[6] == 0x00u && h4->pending_2035_handle < 64u)
+                h4->adv_set_rand_mask |= (1ULL << h4->pending_2035_handle);
+            h4_trace(h4, "RX EVT 0x0e (CC op=0x2035 h=%u st=0x%02x) SUPPRESSED (rem=0x%llx)\n",
+                     h4->pending_2035_handle, frame[6], (unsigned long long)h4->pending_2035_mask);
+            if (h4->pending_2035_mask != 0ULL) {
+                uint8_t next_h = 0u;
+                while (((h4->pending_2035_mask >> next_h) & 1ULL) == 0ULL) next_h++;
+                h4->pending_2035_mask &= ~(1ULL << next_h);
+                inject_adv_set_rand_addr(h4, next_h);
+                return;
+            }
+            h4->suppress_next_2035_cc = false;
+            const size_t def_len = h4->deferred_tx_len;
+            if (def_len > 0u && def_len <= sizeof(h4->deferred_tx_cmd)) {
+                uint8_t local_cmd[264];
+                memcpy(local_cmd, h4->deferred_tx_cmd, def_len);
+                h4->deferred_tx_len = 0u;
+                if (def_len >= 4u && local_cmd[0] == H4_PKT_CMD) {
+                    h4->host_cmd_inflight = true;
+                    h4->host_inflight_opcode = get_le16(local_cmd + 1u);
+                }
+                send_frame_to_uart(h4, local_cmd, def_len);
+            } else {
+                h4->deferred_tx_len = 0u;
+            }
+            return;
+        }
         if (evt == 0x0Eu && plen >= 4u && get_le16(frame + 4) == HCI_OP_LE_SET_RANDOM_ADDR &&
             h4->suppress_next_2005_cc) {
             h4->suppress_next_2005_cc = false;
@@ -667,7 +822,7 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4_trace(h4, "RX EVT 0x0e (CC op=0x2005 st=0x%02x) SUPPRESSED -> FLUSH DEFERRED len=%zu\n",
                      frame[6], def_len);
             if (def_len > 0u && def_len <= sizeof(h4->deferred_tx_cmd)) {
-                uint8_t local_cmd[64];
+                uint8_t local_cmd[264];
                 memcpy(local_cmd, h4->deferred_tx_cmd, def_len);
                 h4->deferred_tx_len = 0u;
                 if (def_len >= 4u && local_cmd[0] == H4_PKT_CMD) {
@@ -754,6 +909,12 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             (evt == 0x0Fu && plen >= 4u && h4->host_cmd_inflight && get_le16(frame + 5) == h4->host_inflight_opcode)) {
             h4->host_cmd_inflight = false;
             h4->host_inflight_opcode = 0u;
+        }
+        if (evt == 0x0Eu && plen >= 4u && h4->rewrite_cc_from_opcode != 0u &&
+            get_le16(frame + 4) == h4->rewrite_cc_from_opcode) {
+            put_le16(frame + 4, h4->rewrite_cc_to_opcode);
+            h4->rewrite_cc_from_opcode = 0u;
+            h4->rewrite_cc_to_opcode = 0u;
         }
         if (evt == 0x0Eu && plen == 0x0Cu &&
             get_le16(frame + 4) == HCI_OP_LE_READ_LOCAL_SUPP_FEAT && frame[6] == 0x00u) {
@@ -859,9 +1020,16 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     // Preserve peer_asleep and coex_enabled/coex_2g_active across TTY reopen.
     h4->random_addr_set = false;
     h4->suppress_next_2005_cc = false;
+    h4->suppress_next_2035_cc = false;
+    h4->ext_adv_used = false;
     h4->has_le_features = false;
     memset(h4->le_features, 0, sizeof(h4->le_features));
     h4->adv_set_rand_mask = 0ULL;
+    h4->adv_set_needs_rand_mask = 0ULL;
+    h4->pending_2035_mask = 0ULL;
+    h4->pending_2035_handle = 0u;
+    h4->rewrite_cc_from_opcode = 0u;
+    h4->rewrite_cc_to_opcode = 0u;
     h4->deferred_tx_len = 0u;
     h4->scan_active = false;
     h4->have_legacy_scan_cmd = false;

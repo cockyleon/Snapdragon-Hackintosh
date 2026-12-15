@@ -79,11 +79,18 @@ struct x1e_bt_h4 {
     bool peer_asleep;
     bool random_addr_set;
     bool suppress_next_2005_cc;
+    bool suppress_next_2035_cc;
+    bool ext_adv_used;
     bool has_le_features;
     uint8_t le_features[8];
     uint64_t adv_set_rand_mask;
+    uint64_t adv_set_needs_rand_mask;
+    uint64_t pending_2035_mask;
+    uint8_t pending_2035_handle;
+    uint16_t rewrite_cc_from_opcode;
+    uint16_t rewrite_cc_to_opcode;
     uint8_t fallback_rand_addr[6];
-    uint8_t deferred_tx_cmd[64];
+    uint8_t deferred_tx_cmd[264];
     size_t deferred_tx_len;
 
     // Stage 5 AirDrop A3: Clean-room 2.4 GHz BLE scan duty-cycle coexistence
