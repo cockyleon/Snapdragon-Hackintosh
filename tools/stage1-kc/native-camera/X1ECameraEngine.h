@@ -446,6 +446,7 @@ static bool bringUpPowerAndClocksLocked()
     (void)enableBranch(gCam.camcc, kCamccSleepCbcr, true);
     (void)enableBranch(gCam.camcc, kCamccCoreAhbCbcr, true);
     (void)enableBranch(gCam.camcc, kCamccCamnocDcdXoCbcr, true);
+    (void)enableBranch(gCam.camcc, kCamccCamnocXoCbcr, true);
 
     /* Configure and lock CAM_CC_PLL0 (Lucid OLE, 1200 MHz: MAIN=1200, EVEN=600, ODD=400) */
     const bool pllLocked = ((gCam.camcc.rd32(kCamccPll0 + kPllOpmode) & 1u) != 0u &&
@@ -476,24 +477,12 @@ static bool bringUpPowerAndClocksLocked()
                      gCam.camcc.rd32(kCamccPll0 + kPllOpmode));
             return false;
         }
-        /* Enable MAIN (bit 0), EVEN (bit 1), ODD (bit 2) outputs */
-        gCam.camcc.upd32(kCamccPll0 + kPllUserCtl, 7u, 7u);
-        gCam.camcc.upd32(kCamccPll0 + kPllMode, 1u, 1u); /* OUTCTRL = 1 */
     }
+    /* Always ensure MAIN (bit 0), EVEN (bit 1), ODD (bit 2) outputs + OUTCTRL are enabled */
+    gCam.camcc.upd32(kCamccPll0 + kPllUserCtl, 7u, 7u);
+    gCam.camcc.upd32(kCamccPll0 + kPllMode, 1u, 1u);
 
-    /* Configure all required CAMCC RCGs */
-    (void)configureRcg(gCam.camcc, kCamccSlowAhbRcg,      2u, 14u); /* 600 / 7.5 = 80 MHz */
-    (void)configureRcg(gCam.camcc, kCamccFastAhbRcg,      2u,  5u); /* 600 / 3   = 200 MHz */
-    (void)configureRcg(gCam.camcc, kCamccCamnocAxiRtRcg,  3u,  1u); /* 400 / 1   = 400 MHz */
-    (void)configureRcg(gCam.camcc, kCamccCci1Rcg,         2u, 31u); /* 600 / 16  = 37.5 MHz */
-    (void)configureRcg(gCam.camcc, kCamccMclk4Rcg,        0u,  1u); /* BI_TCXO   = 19.2 MHz */
-    (void)configureRcg(gCam.camcc, kCamccCsi4PhyTimerRcg, 3u,  1u); /* 400 / 1   = 400 MHz */
-    (void)configureRcg(gCam.camcc, kCamccCphyRxRcg,       1u,  5u); /* 1200 / 3  = 400 MHz */
-    (void)configureRcg(gCam.camcc, kCamccCsidRcg,         1u,  5u); /* 1200 / 3  = 400 MHz */
-    (void)configureRcg(gCam.camcc, kCamccIfeLiteRcg,      3u,  1u); /* 400 / 1   = 400 MHz */
-    (void)configureRcg(gCam.camcc, kCamccIfeLiteCsidRcg,  3u,  1u); /* 400 / 1   = 400 MHz */
-
-    /* Power on TITAN_TOP_GDSC */
+    /* Power on TITAN_TOP_GDSC before configuring CAMSS-domain RCGs & branch clocks */
     if (!enableGdsc(gCam.camcc, kCamccTitanTopGdsc)) {
         gCam.lastErr = -106;
         snprintf(gCam.detail, sizeof(gCam.detail), "titan_top gdsc timeout gdscr=%#x cfg=%#x",
@@ -501,7 +490,31 @@ static bool bringUpPowerAndClocksLocked()
         return false;
     }
 
-    /* Enable GCC AXI and CAMCC branch clocks */
+    /* Configure all required CAMCC RCGs and verify CMD_RCGR UPDATE clears */
+    struct RcgCfg { uint32_t off; uint32_t src; uint32_t hid; };
+    static constexpr RcgCfg kRcgs[] = {
+        { kCamccSlowAhbRcg,      2u, 14u }, /* 600 / 7.5 = 80 MHz */
+        { kCamccFastAhbRcg,      2u,  5u }, /* 600 / 3   = 200 MHz */
+        { kCamccCamnocAxiRtRcg,  3u,  1u }, /* 400 / 1   = 400 MHz */
+        { kCamccCci1Rcg,         2u, 31u }, /* 600 / 16  = 37.5 MHz */
+        { kCamccMclk4Rcg,        0u,  1u }, /* BI_TCXO   = 19.2 MHz */
+        { kCamccCsi4PhyTimerRcg, 3u,  1u }, /* 400 / 1   = 400 MHz */
+        { kCamccCphyRxRcg,       1u,  5u }, /* 1200 / 3  = 400 MHz */
+        { kCamccCsidRcg,         1u,  5u }, /* 1200 / 3  = 400 MHz */
+        { kCamccIfeLiteRcg,      3u,  1u }, /* 400 / 1   = 400 MHz */
+        { kCamccIfeLiteCsidRcg,  3u,  1u }, /* 400 / 1   = 400 MHz */
+    };
+    for (const auto &r : kRcgs) {
+        if (!configureRcg(gCam.camcc, r.off, r.src, r.hid)) {
+            gCam.lastErr = -107;
+            snprintf(gCam.detail, sizeof(gCam.detail), "stage1 rcg %#x timeout cmd=%#x cfg=%#x",
+                     r.off, gCam.camcc.rd32(r.off), gCam.camcc.rd32(r.off + 4u));
+            IOLog("[x1e-cam] %s\n", gCam.detail);
+            return false;
+        }
+    }
+
+    /* Enable GCC AXI and CAMCC branch clocks (refuse Stage 3 if any critical branch stays halted) */
     (void)enableBranch(gCam.gcc, kGccCameraHfAxiCbcr, true);
     (void)enableBranch(gCam.gcc, kGccCameraSfAxiCbcr, true);
 
@@ -514,8 +527,15 @@ static bool bringUpPowerAndClocksLocked()
         kCamccIfeLiteAhbCbcr, kCamccCpasIfeLiteCbcr,
         kCamccIfeLiteCbcr, kCamccIfeLiteCsidCbcr, kCamccIfeLiteCphyRxCbcr,
     };
-    for (uint32_t off : kBranches)
-        (void)enableBranch(gCam.camcc, off, false);
+    for (uint32_t off : kBranches) {
+        if (!enableBranch(gCam.camcc, off, false)) {
+            gCam.lastErr = -108;
+            snprintf(gCam.detail, sizeof(gCam.detail), "stage1 cbcr %#x halted val=%#x",
+                     off, gCam.camcc.rd32(off));
+            IOLog("[x1e-cam] %s\n", gCam.detail);
+            return false;
+        }
+    }
 
     gCam.clocksUp = true;
     gCam.stage = 1u;
@@ -758,15 +778,18 @@ static bool allocPtPage(IOBufferMemoryDescriptor *&desc, uint64_t *&va, uint64_t
     return true;
 }
 
-static void smmuTlbiAll()
+static void smmuTlbiCb()
+{
+    if (!gCam.smmu.va || gCam.smmuBank == 0xFFFFFFFFu) return;
+    const uint32_t cbOff = (gCam.smmuPages + gCam.smmuBank) * gCam.smmuPgSz;
+    gCam.smmu.wr32(cbOff + 0x618u, 0xFFFFFFFFu);
+    gCam.smmu.wr32(cbOff + 0x7F0u, 0xFFFFFFFFu);
+    (void)pollMask(gCam.smmu, cbOff + 0x7F4u, 1u, 0u, 1u, 1000u);
+}
+
+static void smmuTlbiGlobal()
 {
     if (!gCam.smmu.va) return;
-    if (gCam.smmuBank != 0xFFFFFFFFu) {
-        const uint32_t cbOff = (gCam.smmuPages + gCam.smmuBank) * gCam.smmuPgSz;
-        gCam.smmu.wr32(cbOff + 0x618u, 0xFFFFFFFFu);
-        gCam.smmu.wr32(cbOff + 0x7F0u, 0xFFFFFFFFu);
-        (void)pollMask(gCam.smmu, cbOff + 0x7F4u, 1u, 0u, 1u, 1000u);
-    }
     gCam.smmu.wr32(0x78u, 0xFFFFFFFFu);
     gCam.smmu.wr32(0x70u, 0xFFFFFFFFu);
     (void)pollMask(gCam.smmu, 0x74u, 1u, 0u, 1u, 1000u);
@@ -866,12 +889,14 @@ static bool setupSmmuLocked()
     gCam.smmu.wr32(cbOff + 0x58u, 0xFFFFFFFFu);
 
     gCam.smmuBank = bank;
-    smmuTlbiAll();
+    smmuTlbiCb();
     gCam.smmu.wr32(cbOff + 0x00u, 0x00001027u); /* SCTLR: M=1, TRE=1, AFE=1, CFRE=1 */
 
     uint32_t smMask = 0u;
     for (uint32_t s = 0; s < kCamssNumSids; ++s) {
-        const uint32_t wantSmr = smmuEncodeSmr(kCamssSids[s].sid, kCamssSids[s].mask);
+        const uint16_t wantSid = kCamssSids[s].sid;
+        const uint16_t wantMk  = kCamssSids[s].mask;
+        const uint32_t wantSmr = smmuEncodeSmr(wantSid, wantMk);
         uint32_t slot = 0xFFFFFFFFu, freeSlot = 0xFFFFFFFFu;
         for (uint32_t i = 0; i < groups; ++i) {
             const uint32_t smr = gCam.smmu.rd32(0x800u + 4u * i);
@@ -879,16 +904,28 @@ static bool setupSmmuLocked()
                 if (freeSlot == 0xFFFFFFFFu) freeSlot = i;
                 continue;
             }
-            if (smr == wantSmr) { slot = i; break; }
+            const uint16_t id = static_cast<uint16_t>(smr & 0x7FFFu);
+            const uint16_t mk = static_cast<uint16_t>((smr >> 16) & 0x7FFFu);
+            if (((id ^ wantSid) & static_cast<uint16_t>(~(mk | wantMk))) == 0u) {
+                slot = i;
+                break;
+            }
         }
         if (slot == 0xFFFFFFFFu) slot = freeSlot;
         if (slot == 0xFFFFFFFFu) continue;
+        const uint32_t oldSmr  = gCam.smmu.rd32(0x800u + 4u * slot);
+        const uint32_t oldS2cr = gCam.smmu.rd32(0xC00u + 4u * slot);
         gCam.smmu.wr32(0xC00u + 4u * slot, bank & 0xFFu);
         gCam.smmu.wr32(0x800u + 4u * slot, wantSmr);
+        IOLog("[x1e-cam] SMMU SID 0x%x/0x%x -> slot[%u] CB[%u] (old %#x/%#x -> new %#x/%#x)\n",
+              wantSid, wantMk, slot, bank, oldSmr, oldS2cr,
+              gCam.smmu.rd32(0x800u + 4u * slot), gCam.smmu.rd32(0xC00u + 4u * slot));
         smMask |= (1u << s);
     }
     gCam.smmuMask  = smMask;
-    smmuTlbiAll();
+    smmuTlbiGlobal();
+    IOLog("[x1e-cam] SMMU CB[%u] ready smMask=%#x gfsr=%#x fsr=%#x\n",
+          bank, smMask, gCam.smmu.rd32(0x48u), gCam.smmu.rd32(cbOff + 0x58u));
     gCam.smmuReady = (smMask != 0u);
     if (gCam.ctl) gCam.ctl->smmu_cb = bank;
     return gCam.smmuReady;
@@ -910,6 +947,7 @@ static bool bringUpPipelineLocked()
     if (!gCam.vfeLite0.va && !gCam.vfeLite0.open(kVfeLite0Phys, kVfeLite0Size)) { gCam.lastErr = -305; return false; }
 
     /* 1. CSIPHY4 reset & 2-lane D-PHY init (data lanes 0,1 + clock lane 7) */
+    IOLog("[x1e-cam] stage3 step1: CSIPHY4 init\n");
     gCam.csiphy4.wr32(csiphyCmnCtrl(0u), 1u);
     IOSleep(6);
     gCam.csiphy4.wr32(csiphyCmnCtrl(0u), 0u);
@@ -932,6 +970,7 @@ static bool bringUpPipelineLocked()
         gCam.csiphy4.wr32(csiphyCmnCtrl(i), 0u);
 
     /* 2. CSID_LITE0 reset */
+    IOLog("[x1e-cam] stage3 step2: CSID_LITE0 reset\n");
     gCam.csidHwVer = gCam.csidLite0.rd32(kCsidHwVersion);
     gCam.csidLite0.wr32(kCsidIrqCmd, 1u);
     gCam.csidLite0.wr32(kCsidResetCfg, (1u << 0) | (1u << 4)); /* IMMEDIATE | COMPLETE */
@@ -948,10 +987,11 @@ static bool bringUpPipelineLocked()
     gCam.csidLite0.wr32(kCsidIrqCmd, 1u);
 
     gCam.csidLite0.wr32(kCsidRdi0IrqMask, kCsidRdi0IrqRupDone);
-    gCam.csidLite0.wr32(kCsidBufDoneIrqMask, 0xFFFFFFFFu);
-    gCam.csidLite0.wr32(kCsidTopIrqMask, 0xFFFFFFFFu);
+    gCam.csidLite0.wr32(kCsidBufDoneIrqMask, kCsidLiteBufDoneRdi0);
+    gCam.csidLite0.wr32(kCsidTopIrqMask, kCsidTopIrqReset | kCsidTopIrqBufDone);
 
     /* 3. CSID_WRAPPER & CSID_LITE0 RDI0 stream configuration */
+    IOLog("[x1e-cam] stage3 step3: CSID_WRAPPER(id=%u) & CSID_LITE0 RDI0\n", kCsidLite0Id);
     gCam.csidWrap.wr32(csidWrapIoPathCfg0(kCsidLite0Id),
                        kCsidWrapOutputIfeEn | kCsidWrapInternalCsid);
 
@@ -967,6 +1007,7 @@ static bool bringUpPipelineLocked()
     gCam.csidLite0.wr32(kCsidRdi0Ctrl, 1u); /* RESUME_AT_FRAME_BOUNDARY */
 
     /* 4. VFE_LITE0 WM0 (RDI0) DMA configuration */
+    IOLog("[x1e-cam] stage3 step4: VFE_LITE0 WM0 iova0=%#x\n", slotIova(0u));
     gCam.vfeLite0.wr32(kVfeLiteTopIrqMask0, 0u);
     gCam.vfeLite0.wr32(kVfeLiteTopIrqMask1, 0u);
     gCam.vfeLite0.wr32(kVfeLiteBusIrqMask0, 0u);

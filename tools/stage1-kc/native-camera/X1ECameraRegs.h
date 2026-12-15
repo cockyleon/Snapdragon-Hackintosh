@@ -182,6 +182,7 @@ static constexpr uint32_t kCamccCsidCbcr         = 0x138ECu;
 static constexpr uint32_t kCamccCamnocAxiRtCbcr  = 0x13910u;
 static constexpr uint32_t kCamccCamnocAxiNrtCbcr = 0x13920u;
 static constexpr uint32_t kCamccCamnocDcdXoCbcr  = 0x1392Cu;
+static constexpr uint32_t kCamccCamnocXoCbcr     = 0x13930u;
 static constexpr uint32_t kCamccMclk4Cbcr        = 0x15088u;
 static constexpr uint32_t kCamccCsidCsiphyRxCbcr = 0x15100u;
 static constexpr uint32_t kCamccCsi4PhyTimerCbcr = 0x154B8u;
@@ -445,7 +446,7 @@ static constexpr CsiphyRegEntry kCsiphyX1eRegs[] = {
 };
 
 /* ---- CSID_WRAPPER (0x0ACB6000) & CSID_LITE0 (0x0ACC6000, CSID680) ---- */
-static constexpr uint32_t kCsidLite0Id           = 3u; /* csid0=0, csid1=1, csid2=2, csid_lite0=3 */
+static constexpr uint32_t kCsidLite0Id           = 2u; /* csid_res_x1e80100: csid0=0, csid1=1, csid_lite0=2, csid_lite1=3 */
 static constexpr uint32_t kCsiphy4Index          = 4u; /* PHY_NUM_SEL = 4 + 1 = 5 */
 
 static inline uint32_t csidWrapIoPathCfg0(uint32_t csidId) { return 4u * csidId; }
@@ -562,16 +563,13 @@ struct SmmuSidMask {
     uint16_t mask;
 };
 
-static constexpr uint32_t kCamssNumSids = 8u;
+/* Exact deduplicated X1E80100 CAMSS SMRs from live Yoga Slim 7x DT (/soc@0/isp@acb7000/iommus):
+ * 0x800/0x60, 0x820/0x60, 0x840/0x60, 0x860/0x60 all collapse into {0x0800, 0x0060}; plus {0x18A0, 0x0000}.
+ * NEVER install overlapping SMRs or non-CAMSS SIDs on Qualcomm's EL2-trapped Apps SMMU (causes sync hang/SError). */
+static constexpr uint32_t kCamssNumSids = 2u;
 static constexpr SmmuSidMask kCamssSids[kCamssNumSids] = {
     { 0x0800u, 0x0060u },
-    { 0x0860u, 0x0060u },
-    { 0x1800u, 0x0060u },
-    { 0x1860u, 0x0060u },
-    { 0x18E0u, 0x0000u },
-    { 0x1900u, 0x0000u },
-    { 0x1980u, 0x0020u },
-    { 0x19A0u, 0x0020u },
+    { 0x18A0u, 0x0000u },
 };
 
 /* Dedicated 32-bit IOVA window for the 4-slot RAW10 ring (well below 4 GiB) */

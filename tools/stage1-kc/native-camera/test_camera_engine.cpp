@@ -287,8 +287,19 @@ static void testPureProtocolEncoders()
     assert(x1e_cam_hw::cciPackWriteWords(regWrite3, 0u, w) == 0u);
     assert(x1e_cam_hw::cciPackWriteWords(regWrite3, 11u, w) == 0u);
 
+    assert(x1e_cam_hw::kCsidLite0Id == 2u);
+    assert(x1e_cam_hw::csidWrapIoPathCfg0(x1e_cam_hw::kCsidLite0Id) == 0x08u);
+    assert(x1e_cam_hw::kCamssNumSids == 2u);
     assert(x1e_cam_hw::smmuEncodeSmr(0x0800u, 0x0060u) == (0x80000000u | (0x0060u << 16) | 0x0800u));
-    assert(x1e_cam_hw::smmuEncodeSmr(0x18E0u, 0x0000u) == (0x80000000u | 0x18E0u));
+    assert(x1e_cam_hw::smmuEncodeSmr(0x18A0u, 0x0000u) == (0x80000000u | 0x18A0u));
+    // Regression guard: NO two CAMSS SMRs may overlap on ARM SMMUv2 (overlapping SMRs hang EL2 Apps SMMU)
+    for (uint32_t a = 0; a < x1e_cam_hw::kCamssNumSids; ++a) {
+        for (uint32_t b = a + 1u; b < x1e_cam_hw::kCamssNumSids; ++b) {
+            const uint16_t s1 = x1e_cam_hw::kCamssSids[a].sid, m1 = x1e_cam_hw::kCamssSids[a].mask;
+            const uint16_t s2 = x1e_cam_hw::kCamssSids[b].sid, m2 = x1e_cam_hw::kCamssSids[b].mask;
+            assert(((s1 ^ s2) & static_cast<uint16_t>(~(m1 | m2))) != 0u);
+        }
+    }
 
     assert(sizeof(x1e_cam_hw::kOv02c10BaseRegs) / sizeof(x1e_cam_hw::kOv02c10BaseRegs[0]) == 199u);
     assert(sizeof(x1e_cam_hw::kOv02c10Lane2Regs) / sizeof(x1e_cam_hw::kOv02c10Lane2Regs[0]) == 23u);
@@ -333,6 +344,7 @@ static void testFullHardwareStateMachineSimulation()
         uint32_t v[3] = { x1e_cam_hw::kCameraRails[i].millivolts, x1e_cam_hw::kCameraRails[i].mode, 1u };
         sendBatch(a, v, 3u);
     }
+    assert(mock_hw::gRpmhWrites == 15u);
     assert(mock_hw::gRpmhLastVal[0x40100u] == 1800u && mock_hw::gRpmhLastVal[0x40104u] == 1u);
     assert(mock_hw::gRpmhLastVal[0x40200u] == 2800u && mock_hw::gRpmhLastVal[0x40204u] == 1u);
     assert(mock_hw::gRpmhLastVal[0x40300u] == 1200u && mock_hw::gRpmhLastVal[0x40304u] == 1u);
