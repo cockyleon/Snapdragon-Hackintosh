@@ -329,7 +329,7 @@ private:
     void apply(IOTimerEventSource *)
     {
         IOLockLock(fLock);
-        if (!fPending || fStopped) {
+        if (!fPending || fStopped || fDisplayOff) {
             fArmed = false;
             IOLockUnlock(fLock);
             return;
@@ -344,6 +344,12 @@ private:
 
         IOLockLock(fLock);
         fLastApply = mach_absolute_time();
+        if (fDisplayOff || fStopped) {
+            fArmed = false;
+            fPending = false;
+            IOLockUnlock(fLock);
+            return;
+        }
         if (rc == 0) {
             fLevel = level;
             fShownLevel = level;

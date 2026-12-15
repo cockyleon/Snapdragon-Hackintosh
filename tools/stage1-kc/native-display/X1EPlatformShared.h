@@ -50,6 +50,9 @@ struct X1EPlatformShared {
     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
     volatile uint32_t cdspActiveCount;
     IOLock *rpmhLock;
+
+    // Clamshell HID suppression: 0 = open/unknown (fail-open), 1 = debounced closed
+    volatile uint32_t lidClosed;
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
@@ -103,6 +106,8 @@ static inline X1EPlatformShared *x1ePlatformSharedInit()
         IOFree(p, sizeof(X1EPlatformShared));
         return nullptr;
     }
+    p->lidOpen = 1u;
+    p->lidClosed = 0u;
     p->magic = kX1EPlatformSharedMagic;
     __asm__ volatile("dmb ish" ::: "memory");
 

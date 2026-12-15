@@ -72,6 +72,17 @@ void SnapI2CHIDBus::deliver(void *ctx, const uint8_t *report, uint32_t len)
 #if X1E_TRACKPAD_TEST
     self->cancelTrackpadTest();
 #endif
+    X1EPlatformShared *shared = x1ePlatformShared();
+    if (shared && __atomic_load_n(&shared->lidClosed, __ATOMIC_ACQUIRE) != 0u) {
+        if (!self->fLidSuppressed) {
+            self->fLidSuppressed = true;
+            if (self->fKeyboardStarted)
+                self->fKeyboardStarted->releaseKeys();
+        }
+        return;
+    }
+    if (self->fLidSuppressed)
+        self->fLidSuppressed = false;
     if (self->fDev && self->fDev->state == I2C_HID_S_RUNNING)
         x1eNoteUserInteraction();
     if (self->fKeyboard)

@@ -534,6 +534,7 @@ private:
 #endif
     bool fStopping = false;
     volatile bool fSystemSuspended = false;
+    bool fLidSuppressed = false;
     int fSleepSlot = -1;
     IONotifier *fEventNotifier = nullptr;
 #if SNAP_I2C_HID_LATENCY

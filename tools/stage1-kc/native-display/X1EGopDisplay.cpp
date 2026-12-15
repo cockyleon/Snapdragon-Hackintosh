@@ -37,6 +37,7 @@
 #include "X1EDpu10Bit.h"
 #include "X1ECpuFreq.h"
 #include "X1ECpuFreqPolicy.h"
+#include "X1EClamshellPolicy.h"
 #include "X1EMemlat.h"
 #include "X1ETsens.h"
 #include "X1EYogaEC.h"
@@ -1258,6 +1259,7 @@ static uint16_t gX1EBrightnessRaw = 1024u;
 static uint16_t gX1EBrightnessSavedRaw = 1024u;
 static int gX1EBrightnessPct = 50;
 static bool gX1EBrightnessInited = false;
+static volatile uint32_t gX1EDisplayPowerOff = 0u;
 
 static constexpr uint16_t kX1EOledStepTable[16] = {
     20u, 44u, 80u, 128u, 188u, 260u, 348u, 452u,
@@ -1327,6 +1329,17 @@ int x1eEdpSetRaw(uint16_t raw, bool saveForWake)
         gX1EEdpAuxLock = IOLockAlloc();
     if (gX1EEdpAuxLock)
         IOLockLock(gX1EEdpAuxLock);
+
+    if (raw > 0u && __atomic_load_n(&gX1EDisplayPowerOff, __ATOMIC_ACQUIRE) != 0u) {
+        if (saveForWake) {
+            const uint16_t clamped = (raw <= gX1EBrightnessMaxRaw) ? raw : gX1EBrightnessMaxRaw;
+            if (clamped > 0u)
+                gX1EBrightnessSavedRaw = clamped;
+        }
+        if (gX1EEdpAuxLock)
+            IOLockUnlock(gX1EEdpAuxLock);
+        return 0;
+    }
 
     IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
     if (!edpMem) {
@@ -1985,7 +1998,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         return;
 
     X1EPlatformShared *shared = x1ePlatformShared();
-    const bool boostEnabled = (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
+    const bool dispOff = (shared && __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE) != 0u);
+    const bool boostEnabled = !dispOff && (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
     bool inputBoost = false;
     if ((gov == 3 || gov == 4) && shared && boostEnabled) {
         const uint64_t lastIn = __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_ACQUIRE);
@@ -2163,7 +2177,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
         uint64_t dl = 0;
-        uint32_t ms = (gov == 3) ? ((inputBoost || animBoost) ? 8u : 16u)
+        uint32_t ms = dispOff ? 100u
+                    : (gov == 3) ? ((inputBoost || animBoost) ? 8u : 16u)
                     : (gov == 4) ? (inputBoost ? 10u : 16u)
                     : ((gov == 2) ? 500u : 100u);
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
@@ -4050,10 +4065,8 @@ static volatile uint32_t *gX1ELidReg = nullptr;
 static thread_call_t gX1ELidPollCall = nullptr;
 static IONotifier *gX1ESleepNotifier = nullptr;
 static volatile int32_t gX1ELidOpenCached = 1;
-static bool gX1ELidPublished = false;
-static int32_t gX1ELidReportedState = -1;
-static int32_t gX1ELidCandState = -1;
-static uint32_t gX1ELidCandStreak = 0u;
+static volatile int32_t gX1EClamshellEnable = 1; // 1=report lid to IOPMrootDomain for standard Apple display sleep
+static x1e_clamshell::X1EClamshellState gX1EClamshellState = {};
 static bool gX1ELidSysctlRegistered = false;
 
 static int x1eReadLidOpenRaw()
@@ -4082,6 +4095,26 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_open, CTLTYPE_INT | CTLFLAG_RD | CTL
                   nullptr, 0, x1eLidOpenSysctl, "I",
                   "X1E G-2b: Lenovo Yoga Slim 7x clamshell hall sensor GPIO 92 (1=open, 0=closed)");
 
+static int x1eClamshellSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1EClamshellEnable, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val != 0 && val != 1)
+        return EINVAL;
+    int prev = __atomic_exchange_n(&gX1EClamshellEnable, val, __ATOMIC_ACQ_REL);
+    if (prev != val && val == 0 && !x1e_sleep_enabled()) {
+        if (X1EPlatformShared *shared = x1ePlatformShared())
+            __atomic_store_n(&shared->lidClosed, 0u, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_clamshell, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eClamshellSysctl, "I",
+                  "X1E clamshell reporting to IOPMrootDomain for standard Apple display sleep (0=off, 1=on)");
+
 static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
 {
     const int curOpen = x1eReadLidOpenRaw();
@@ -4090,36 +4123,41 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
     if (shared)
         __atomic_store_n(&shared->lidOpen, curOpen ? 1u : 0u, __ATOMIC_RELEASE);
 
-    if (x1e_sleep_enabled() && (!shared || __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) == 0u)) {
+    const bool clamshellOn = (__atomic_load_n(&gX1EClamshellEnable, __ATOMIC_ACQUIRE) != 0) || x1e_sleep_enabled();
+    const bool sleeping = (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u);
+    const auto act = x1e_clamshell::step(gX1EClamshellState, clamshellOn, sleeping, curOpen != 0);
+    if (shared)
+        __atomic_store_n(&shared->lidClosed,
+                         x1e_clamshell::isDebouncedClosed(gX1EClamshellState, clamshellOn) ? 1u : 0u,
+                         __ATOMIC_RELEASE);
+
+    if (act != x1e_clamshell::ClamshellAction::kNone) {
         if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
-            if (!gX1ELidPublished) {
-                gX1ELidPublished = true;
-                gX1ELidReportedState = curOpen;
-                gX1ELidCandState = curOpen;
-                gX1ELidCandStreak = 0u;
+            switch (act) {
+            case x1e_clamshell::ClamshellAction::kInitOpen:
+            case x1e_clamshell::ClamshellAction::kInitClosed:
                 rd->receivePowerNotification(kIOPMEnableClamshell |
                                              (curOpen ? kIOPMClamshellOpened : kIOPMClamshellClosed));
-                IOLog("[x1e-sleep] Clamshell monitor initialized (GPIO92 lid=%d)\n", curOpen);
-            } else if (curOpen != gX1ELidReportedState) {
-                if (curOpen == gX1ELidCandState) {
-                    if (++gX1ELidCandStreak >= 3u) { // 150 ms debounce (3 * 50 ms)
-                        gX1ELidReportedState = curOpen;
-                        gX1ELidCandStreak = 0u;
-                        if (curOpen) {
-                            rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
-                            IOLog("[x1e-sleep] Lid OPENED -> notifying IOPMrootDomain\n");
-                        } else {
-                            rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
-                            IOLog("[x1e-sleep] Lid CLOSED -> notifying IOPMrootDomain (triggering sleep)\n");
-                        }
-                    }
-                } else {
-                    gX1ELidCandState = curOpen;
-                    gX1ELidCandStreak = 1u;
-                }
-            } else {
-                gX1ELidCandState = curOpen;
-                gX1ELidCandStreak = 0u;
+                IOLog("[x1e-clamshell] Clamshell monitor initialized (GPIO92 lid=%d, s2idle=%d)\n",
+                      curOpen, x1e_sleep_enabled() ? 1 : 0);
+                break;
+            case x1e_clamshell::ClamshellAction::kOpened:
+                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
+                if (gX1EDisplay)
+                    rd->requestUserActive(gX1EDisplay, "x1e.lid-open");
+                IOLog("[x1e-clamshell] Lid OPENED -> notifying IOPMrootDomain + waking display\n");
+                break;
+            case x1e_clamshell::ClamshellAction::kClosed:
+                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
+                IOLog("[x1e-clamshell] Lid CLOSED -> notifying IOPMrootDomain (s2idle=%d)\n",
+                      x1e_sleep_enabled() ? 1 : 0);
+                break;
+            case x1e_clamshell::ClamshellAction::kDisabled:
+                rd->receivePowerNotification(kIOPMDisableClamshell | kIOPMClamshellOpened);
+                IOLog("[x1e-clamshell] Clamshell monitor disabled -> notifying IOPMrootDomain\n");
+                break;
+            case x1e_clamshell::ClamshellAction::kNone:
+                break;
             }
         }
     }
@@ -4182,14 +4220,17 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     case kIOMessageSystemHasPoweredOn: {
         const int lidOpen = x1eReadLidOpenRaw();
         __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
-        if (shared)
+        const bool clamshellOn = (__atomic_load_n(&gX1EClamshellEnable, __ATOMIC_ACQUIRE) != 0) || x1e_sleep_enabled();
+        if (shared) {
             __atomic_store_n(&shared->lidOpen, lidOpen ? 1u : 0u, __ATOMIC_RELEASE);
-        if (x1e_sleep_enabled() && lidOpen) {
+            if (lidOpen)
+                __atomic_store_n(&shared->lidClosed, 0u, __ATOMIC_RELEASE);
+        }
+        if (x1e_clamshell::resyncAfterWake(gX1EClamshellState, clamshellOn, lidOpen != 0)) {
             if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
-                gX1ELidReportedState = 1;
-                gX1ELidCandState = 1;
-                gX1ELidCandStreak = 0u;
                 rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened);
+                if (gX1EDisplay)
+                    rd->requestUserActive(gX1EDisplay, "x1e.lid-wake");
             }
         }
         return kIOReturnSuccess;
@@ -4296,7 +4337,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_start);
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
     x1eAlsPublishStart();
+    {
+        uint32_t csEn = 1u;
+        PE_parse_boot_argn("x1e-clamshell", &csEn, sizeof(csEn));
+        __atomic_store_n(&gX1EClamshellEnable, csEn ? 1 : 0, __ATOMIC_RELEASE);
+        x1e_clamshell::reset(gX1EClamshellState);
+    }
     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
+    sysctl_register_oid(&sysctl__debug_x1e_clamshell);
     gX1ELidSysctlRegistered = true;
     (void)x1eReadLidOpenRaw();
     if (!gX1ESleepNotifier)
@@ -4696,6 +4744,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
             if (gX1ELidSysctlRegistered) {
+                sysctl_unregister_oid(&sysctl__debug_x1e_clamshell);
                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
                 gX1ELidSysctlRegistered = false;
             }
@@ -5611,6 +5660,7 @@ IOReturn XnuDisplay::do_power_state_change_gated()
         __atomic_store_n(&shared->displayOff, on ? 0u : 1u, __ATOMIC_RELEASE);
     IOLog("XnuDisplay: display %s\n", on ? "on" : "off");
     if (!on) {
+        __atomic_store_n(&gX1EDisplayPowerOff, 1u, __ATOMIC_RELEASE);
         if (gX1EBrightnessRaw > 0u)
             gX1EBrightnessSavedRaw = gX1EBrightnessRaw;
         if (X1EBacklight *bl = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE))
@@ -5634,6 +5684,7 @@ IOReturn XnuDisplay::do_power_state_change_gated()
             __asm__ volatile("dsb sy" ::: "memory");
         }
         scheduleNextVBL();
+        __atomic_store_n(&gX1EDisplayPowerOff, 0u, __ATOMIC_RELEASE);
         const uint16_t wakeRaw = gX1EBrightnessSavedRaw > 0u ? gX1EBrightnessSavedRaw : 1024u;
         (void)x1eEdpSetRaw(wakeRaw, true);
         if (X1EBacklight *bl = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE))
