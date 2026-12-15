@@ -84,7 +84,66 @@ def job(line):
 
 
 def patched_bridge(source):
-    return source.read_text()
+    text = source.read_text()
+    # Fix 2.4 GHz STA + dp_mode=4 coexistence: WCN7850 cannot run concurrent 2.4 GHz STA +
+    # 5 GHz VHT80 HWDP vdev; previously hwdp_want stayed true for 8 s and cancelled ROC every
+    # 16 ms before sync_vdev failed, dropping all unicast AirDrop TCP 8770 SYNs (ud_ok=0).
+    old_coex = (
+        "  bool hwdp_coex_active = false;\n"
+        "  if (dp_mode == 4u && coex.connected) {\n"
+        "    lx_shared_spin_lock(&g_awdl_lock);\n"
+        "    if (rt->proto.xfer_lock_until_ms > now_ms) {\n"
+        "      rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;\n"
+        "    }\n"
+        "    hwdp_coex_active = (now_ms < rt->hwdp_coex_hold_until_ms);\n"
+        "    lx_shared_spin_unlock(&g_awdl_lock);\n"
+        "  }\n"
+        "  /* STA+AWDL 共存模式（dp_mode=4）：仅在真实单播会话期间按需拉起硬件数据面，静默 8 秒后自动释放 vdev，\n"
+        "   * 既保证 AirDrop 发现/传输瞬时满血，又避免空闲或后台控制包触发异频 MCC 拖垮 en0。 */\n"
+        "  bool hwdp_coex_ok = (dp_mode == 4u) && proto_enabled &&\n"
+        "                      coex.radio_enabled && !coex.sleeping && coex.connected &&\n"
+        "                      !sta_busy_any && hwdp_coex_active;"
+    )
+    new_coex = (
+        "  bool sta_5g = coex.connected && coex.home_freq_mhz >= 5180u;\n"
+        "  bool hwdp_coex_active = false;\n"
+        "  if (dp_mode == 4u && sta_5g) {\n"
+        "    lx_shared_spin_lock(&g_awdl_lock);\n"
+        "    if (rt->proto.xfer_lock_until_ms > now_ms) {\n"
+        "      rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;\n"
+        "    }\n"
+        "    hwdp_coex_active = (now_ms < rt->hwdp_coex_hold_until_ms);\n"
+        "    lx_shared_spin_unlock(&g_awdl_lock);\n"
+        "  }\n"
+        "  /* STA+AWDL 共存模式（dp_mode=4）：仅在 5 GHz STA 且真实单播会话期间按需拉起硬件数据面，\n"
+        "   * 2.4 GHz STA 自动回退 offchan ROC，避免跨频 sync_vdev 失败反复取消 ROC 导致 AirDrop 失联。 */\n"
+        "  bool hwdp_coex_ok = (dp_mode == 4u) && proto_enabled &&\n"
+        "                      coex.radio_enabled && !coex.sleeping && sta_5g &&\n"
+        "                      !sta_busy_any && hwdp_coex_active;"
+    )
+    if old_coex not in text:
+        raise ValueError("nw_awdl_bridge.c: expected dp_mode=4 coex block not found")
+    text = text.replace(old_coex, new_coex, 1)
+
+    old_fail = (
+        '    } else {\n'
+        '      lx_log(4, "awdl: hwdp sync_vdev freq=%u failed rc=%d, fallback roc", dp_freq, dp_rc);\n'
+        '    }'
+    )
+    new_fail = (
+        '    } else {\n'
+        '      lx_log(4, "awdl: hwdp sync_vdev freq=%u failed rc=%d, fallback roc", dp_freq, dp_rc);\n'
+        '      if (dp_mode == 4u && coex.connected) {\n'
+        '        lx_shared_spin_lock(&g_awdl_lock);\n'
+        '        rt->hwdp_coex_hold_until_ms = 0u;\n'
+        '        lx_shared_spin_unlock(&g_awdl_lock);\n'
+        '      }\n'
+        '    }'
+    )
+    if old_fail not in text:
+        raise ValueError("nw_awdl_bridge.c: expected hwdp sync_vdev fail block not found")
+    text = text.replace(old_fail, new_fail, 1)
+    return text
 
 
 def compile_one(j):

@@ -80,6 +80,7 @@ uint32_t gAwdlAfRxCount = 0, gAwdlAfRxDrop = 0;
 volatile uint32_t gAwdlCoex2g = 0;
 // 硬件高速数据面（dp_mode >= 1）直连 3-Ring TCL 支持标准 1500 B MTU；仅回退 offchan (dp_mode=0) 时降为 1452 B。
 uint32_t gAwdlTargetMtu = 1500u;
+volatile uint32_t gAwdlMtuUserOverride = 0u;
 uint32_t gAwdlTxp0 = 0u;
 uint32_t gAwdlTxp1 = 0u;
 uint32_t gAwdlDpMode = 1u;
@@ -197,14 +198,32 @@ void opsSleepQuiesce(void *)
     nw_wifi_awdl_sleep_quiesce();
 }
 
+void syncAwdlMtuForBand()
+{
+    if (__atomic_load_n(&gAwdlMtuUserOverride, __ATOMIC_RELAXED) != 0u)
+        return;
+    const uint32_t dpMode = nw_awdl_get_dp_mode();
+    uint32_t desiredMtu = (dpMode == 0u) ? 1452u : 1500u;
+    if (dpMode == 4u) {
+        nw_wifi_status ws = {};
+        nw_wifi_status_get(&ws);
+        if (ws.state == NW_STA_UP && ws.freq_mhz > 0u && ws.freq_mhz < 4000u)
+            desiredMtu = 1452u;
+    }
+    const uint32_t prevMtu = __atomic_exchange_n(&gAwdlTargetMtu, desiredMtu, __ATOMIC_RELAXED);
+    if (ifnet_t ifp = awdlIfnet()) {
+        if (ifnet_mtu(ifp) != desiredMtu) {
+            (void)ifnet_set_mtu(ifp, desiredMtu);
+            if (prevMtu != desiredMtu)
+                awdlLog("wifi-awdl: auto-adjusted awdl0 mtu=%u (dp_mode=%u)\n", desiredMtu, dpMode);
+        }
+    }
+}
+
 void opsSetLink(void *, int up)
 {
     if (up != 0) {
-        if (ifnet_t ifp = awdlIfnet()) {
-            const uint32_t targetMtu = __atomic_load_n(&gAwdlTargetMtu, __ATOMIC_RELAXED);
-            if (ifnet_mtu(ifp) != targetMtu)
-                (void)ifnet_set_mtu(ifp, targetMtu);
-        }
+        syncAwdlMtuForBand();
     }
     if (gAwdlEthAttached && gAwdlEthOps.link)
         gAwdlEthOps.link(up != 0 ? 1 : 0);
@@ -374,6 +393,7 @@ void onAwdlStateChanged(const struct nw_wifi_awdl_status *status)
     }
     uint32_t ev = status->enabled ? (status->is_master ? 2u : 1u) : 0u;
     postAwdlEvent(nullptr, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof(ev));
+    syncAwdlMtuForBand();
     if (gAwdlNodeLock && gAwdlNodes) {
         IOLockLock(gAwdlNodeLock);
         sheng_awdl_nodes_update(gAwdlNodes, status);
@@ -695,6 +715,7 @@ int awdlMtuSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
     if (val < 1280 || val > 1500)
         return EINVAL;
     const uint32_t target = static_cast<uint32_t>(val);
+    __atomic_store_n(&gAwdlMtuUserOverride, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gAwdlTargetMtu, target, __ATOMIC_RELAXED);
     if (ifp) {
         const errno_t mtuRc = ifnet_set_mtu(ifp, target);
@@ -741,13 +762,12 @@ int awdlDpModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
     if (val < 0 || val > 4)
         return EINVAL;
     const uint32_t uval = static_cast<uint32_t>(val);
+    __atomic_store_n(&gAwdlMtuUserOverride, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gAwdlDpMode, uval, __ATOMIC_RELAXED);
     nw_awdl_set_dp_mode(uval);
-    const uint32_t targetMtu = (uval == 0u) ? 1452u : 1500u;
-    __atomic_store_n(&gAwdlTargetMtu, targetMtu, __ATOMIC_RELAXED);
-    if (ifnet_t ifp = awdlIfnet())
-        (void)ifnet_set_mtu(ifp, targetMtu);
-    awdlLog("wifi-awdl: dp_mode=%u awdl0_mtu=%u\n", uval, targetMtu);
+    syncAwdlMtuForBand();
+    awdlLog("wifi-awdl: dp_mode=%u awdl0_mtu=%u\n", uval,
+            __atomic_load_n(&gAwdlTargetMtu, __ATOMIC_RELAXED));
     return 0;
 }
 
