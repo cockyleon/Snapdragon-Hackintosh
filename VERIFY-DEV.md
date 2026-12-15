@@ -321,3 +321,25 @@ sleep 5 && sysctl debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_stats debug.x
 
 # 3. 体感与短突发复测：同时打开多个 App 检查冷启动顺滑度，并复测 BENCH_SUBMIT_SYNC_100（预期回到 ~5.5-8 ms 档位）
 ```
+
+### 测项 ⑨：AirDrop `SameAccount` 无损脚本与运行时 Hook（情况 A）
+> 详细说明见 `tools/macos/README-airdrop-fix.md`（全程不碰 `/System`，不影响 macOS 升级，随时 `hook-off` / `uninstall` 一键还原）。
+```bash
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/macos"
+
+# 1. 基线状态 + 开启「所有人」7 分钟保活（零注入）
+./x1e-airdrop-fix.sh status
+./x1e-airdrop-fix.sh keepalive-on
+
+# 2. 只读观察模式：自动扫描 macOS 27 sharingd 的 SameAccount/isMe selector 并记录实测调用
+./x1e-airdrop-fix.sh hook-on observe
+# 尝试互发 AirDrop 后导出诊断报告（含 discovered-selectors.txt 与 hook.log）
+./x1e-airdrop-fix.sh diagnose --minutes 10
+
+# 3. 切换主动绕过模式实测（若需单点微调，编辑 ~/Library/Application Support/x1e-airdrop/hook.conf 后跑 hook-on custom）
+./x1e-airdrop-fix.sh hook-on bypass
+
+# 4. 升级前或还原原版 sharingd：
+# ./x1e-airdrop-fix.sh hook-off
+# ./x1e-airdrop-fix.sh uninstall
+```

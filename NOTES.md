@@ -29,6 +29,7 @@
 | `1698ca7` | 摄像头 Yoga Slim 7x 真实供电轨与 CCI1 诊断 | `tools/stage1-kc/native-camera/X1ECameraRegs.h`<br>`tools/stage1-kc/native-camera/X1ECameraEngine.h`<br>`tools/stage1-kc/native-camera/test_camera_engine.cpp`<br>`tools/stage1-kc/native-camera/README.md` | 对照本机 Linux 实时设备树将 OV02C10 供电轨由误用的 `ldom4/ldom7/ldom2` 修正为真实的 `ldom3`(1.8V DOVDD) / `ldob7`(2.8V AVDD) / `ldom1`(1.2V DVDD)，对齐 `CSIPHY4` 映射尺寸 `0x4000`，补充上电 10 ms 稳定延时与 `cciRunQueueLocked` 超时详细寄存器诊断 | 🧪 **单测与 KC 构建通过，待实机验证**（2026-12-15）<br>`test_camera_engine`（UBSan）通过 | `git revert 1698ca7` |
 | `824e38f` | 2.4 GHz Wi-Fi 共存下 AWDL `dp_mode=4` 修复 | `tools/stage5-wifi/build-ath12k-objs.py`<br>`tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp` | 将 `dp_mode=4` 按需 HWDP 严格限定于 5 GHz STA（`coex.home_freq_mhz >= 5180`），2.4 GHz STA 自动走 offchan ROC 且 `sync_vdev` 失败立即清零 `hwdp_coex_hold_until_ms` 防 16 ms 循环取消 ROC；`X1EWifiAwdl.cpp` 按频段自动同步 `awdl0` MTU（2.4 GHz 降 1452 B / 5 GHz 恢复 1500 B） | 🧪 **KC 构建通过，待实机验证**（2026-12-15） | `git revert 824e38f` |
 | `4653942` | 合盖 GPIO71 修复、电池充电上限控制与 `gov=4` 爬频优化 | `tools/stage1-kc/native-display/X1EBattery.h`<br>`tools/stage1-kc/native-display/X1ECpuFreqPolicy.h`<br>`tools/stage1-kc/native-display/test_cpufreq_policy.cpp`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp`<br>`tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp` | 1) 合盖初始化解除 TLMM GPIO 71（`0x0F147000`）强拉高（`func=0, pull-up, OE=0`）并设 GPIO 92 输入无上下拉；<br>2) 新增 PMIC GLINK `owner=0x800a, opcode=0x48` 电池充电上限控制（`debug.x1e_batt_limit` sysctl：`0`=解除 / `55..100`=目标 SOC）；<br>3) `gov=4` 新增 710 MHz~1.44 GHz 上升沿低频逃逸（≥45% 跳 2.52 GHz、≥70% 直达 3.42 GHz，稳态轻载零锯齿）、6 ms 活跃轮询、180 ms 多簇 2.19 GHz HID 辅助；<br>4) 拆分 `ddr_bw_floor`（活跃保带宽 / 空载与息屏放行 Slumber），持久化 `x1e-cpufreq=4`、`x1e-gpu-slumber=1`、`swap_opp=3`、`anim_opp=4` 默认值 | 🧪 **单测与 KC 构建通过，待实机验证**（2026-12-15）<br>全部 9 套宿主机 UBSan 单测与 KC 增量构建 0 报错通过 | `git revert 4653942` |
+| *本轮新增* | AirDrop `SameAccount` 无损脚本与运行时 Hook | `tools/macos/x1e-airdrop-fix.sh`<br>`tools/macos/x1e-airdrop-hook.m`<br>`tools/macos/README-airdrop-fix.md` | 针对无 Apple SEP（`FTErrorDomain 6001`）导致的本机 `sharingd` 卡在 `SameAccount`（情况 A），提供零侵入 `/System`（SSV 升级无损）的一键工具：支持 `status` / `diagnose` / `everyone` / `keepalive-on`（7 分钟保活，尊重 `Off`）/ `reset` / `hook-on [observe\|bypass\|custom]`（ObjC 运行时 PAC 安全 swizzle + 20 s 防崩溃熔断 + 自动 shadow 副本回退）/ `hook-off` / `uninstall` | ⏳ **已同步至 macOS 用户目录，待进 macOS 实测**（2026-12-15） | `./x1e-airdrop-fix.sh uninstall` |
 
 ---
 
@@ -226,6 +227,24 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **`tools/stage1-kc/build-kc-x1e.sh`**：统一 `IONET_DIR` 命名并为 `build_x1e_adt.py` 传入 `--display-gamut "${X1E_DISPLAY_GAMUT:-sRGB}"`。
 - **`tools/stage1-kc/native-camera/X1ECameraEngine.h`**：为 `kIODirectionInOut | kIOMemory*` 补齐 `static_cast<IOOptionBits>(...)`，消除 XNU Clang `-Werror,-Wdeprecated-anon-enum-enum-conversion` 报错。
 - **`tools/stage1-kc/native-display/X1EGopDisplay.cpp`**：放宽 `&BGA`（lossless linear BGRA）平面翻页与 `copySurface` 的 `bytesPerElement` 检查并补充首帧诊断日志。
+
+---
+
+## 二点九、AirDrop `SameAccount` 无损脚本与运行时 Hook（2026-12-15）
+
+### 1. 根因与边界
+- X1E 平台缺少苹果硬件 SEP，苹果服务端对 ARM64 BAA 返回 `FTErrorDomain 6001 / ServerRegistrationUnsupported`，导致 `identityservicesd`（IDS）停用，本机缺少苹果签发的 `AppleIDValidationRecord` 与 `RPIdentity-sameaccount`。
+- **本机端（情况 A）**：`sharingd` 在发现或连接同 Apple ID 设备时可能卡在 `SameAccount` 识别/校验路径，可通过用户态无损脚本与运行时 ObjC Hook 排查并绕过。
+- **对端真机限制**：未越狱的 iPhone / 真 Mac 在「仅限联系人」下仍用苹果根证书验签对端 `ValidationRecord`，真机侧发现/接收 Yoga 时仍需开「所有人（10 分钟）」。
+
+### 2. 无损设计（不影响后续 macOS 升级）
+- 工具位于 `tools/macos/x1e-airdrop-fix.sh`、`tools/macos/x1e-airdrop-hook.m` 与使用手册 `tools/macos/README-airdrop-fix.md`。
+- **零修改 `/System`（SSV 完全保留）**、**零修改 `config/machine.env` / 钥匙串**；全部生成物仅存放于 `~/Library/Application Support/x1e-airdrop/` 与 `~/Library/LaunchAgents/org.x1e.*.plist`。
+- **分级测试**：
+  1. `keepalive-on`：用户级 LaunchAgent 每 7 分钟将因 10 分钟超时自动退回「仅限联系人」的 `DiscoverableMode` 恢复为 `Everyone`（尊重手动 `Off`）；
+  2. `hook-on observe`：动态扫描本机 `sharingd` / `Sharing.framework` 中所有 `SameAccount`/`isMe` 类与 selector（写入 `discovered-selectors.txt`），不改变返回值，记录真实调用栈；
+  3. `hook-on bypass`（或通过 `hook.conf` 配置 `custom`）：对严格校验签名（`args=2`，返回 `BOOL`）的 `SameAccount`/`isMe` getter 通过 `imp_implementationWithBlock`（原生 `arm64e` PAC 安全）强制返回 `NO`，跳过残缺 IDS 快速路径；内置 20 秒内 ≥4 次重启自动熔断；若 `dyld` 拦截原版 `sharingd` 注入，脚本自动复制本地 `sharingd-shadow`（保留完整 entitlements 并 ad-hoc 重签）并仍不触碰 `/System`；
+  4. `hook-off` / `uninstall`：1 秒恢复原版 `com.apple.sharingd` 并清理全部用户目录文件，系统升级前随时一键关闭。
 
 ---
 
