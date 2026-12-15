@@ -1,0 +1,217 @@
+# `dev` 分支（`226d5a9`）本次构建改动记录与六项特性逐项验收清单
+
+> 构建时间：2026-12-15  
+> 内核分支：`origin/dev` @ `226d5a9`  
+> 启动菜单：单个 `macOS 27` 启动项（`config/unixnu.toml` `args` 长度 **307 / 1023 字节**）
+
+---
+
+## 零、本次在 Linux 侧完成的构建与配置改动记录
+
+### 1. 本机保留与顺手修复
+- 保留本机 `tools/stage1-kc/build-kc-x1e.sh`（`IONET_DIR` 与 `--display-gamut sRGB`）、`tools/build-unixnu-efi.sh` 与三系统 `config/unixnu.toml`、`tools/stage1-kc/native-display/X1EGopDisplay.cpp`（`&BGA` 修复）。
+- 修复 `tools/stage1-kc/native-camera/X1ECameraEngine.h`（第 723、1237、1261 行）在 XNU Clang 下 `kIODirectionInOut | kIOMemory...` 触发 `-Werror,-Wdeprecated-anon-enum-enum-conversion` 的编译报错（补齐 `static_cast<IOOptionBits>(...)`）。
+- 发现并记录 **DarwinBoot `args` 硬上限**：`DarwinBoot.c` 中 `CommandLine[1024]` 上限为 **1023 字节**，超长会直接 `EFI_BAD_BUFFER_SIZE` 拒绝启动（连跑码都进不去）。
+
+### 2. 日常稳态开关已内置为 kext 默认值（`unixnu.toml` 从 1006 字节精简至 307 字节）
+以下日常必开且已长期验证稳定的开关已写入原生 kext 默认值（**全部仍支持通过 boot-arg 临时覆盖**，如遇 bug 可单独传 `=0` 或指定值）：
+
+| 模块 | 涉及文件 | 已内置为默认值的开关 |
+| :--- | :--- | :--- |
+| 显示与平台 | `native-display/X1EGopDisplay.cpp`<br>`native-display/X1ECpuMetal.cpp` | `x1e-native-metal=1`、`x1e-fb-bgra=1`、`x1e-dpu-irq=2`、`x1e-dpu-flip=2`、`x1e-dpu-90hz=2`、`x1e-scale=1`、`x1e-ext=2`、`x1e-dp-auto=3`、`x1e-typec-pan=3`、`x1e-backlight=1`、`x1e-dpu-pcc=1`、`x1e-batt=1`、`x1e-qrtr-probe=1`、`x1e-cpufreq=3`、`x1e-memlat=1` |
+| GPU | `native-gpu/X1EAdrenoCp.cpp`<br>`native-gpu/X1EAdrenoGmu.cpp`<br>`native-gpu/X1EAdrenoService.cpp` | `x1e-gpu-irq=1`、`x1e-gpu-dcvs=1`、`x1e-gpu-preempt=3`、`x1e-gpu-cboost=11`、`x1e-gpu-va-gib=7`、`x1e-gpu-actlr=0x303` |
+| Wi-Fi / AWDL / 蓝牙 | `native-wifi/X1EApple80211.cpp`<br>`native-wifi/X1EWifiAwdl.cpp`<br>`native-display/X1EEthernet.cpp`<br>`native-bt/X1EBluetooth.cpp` | `x1e-wifi-aj=0`、`x1e-awdl=1`、`x1e-awdl-dp=4`、`x1e-bt=4`（其余 `wifi-irq` / `bt-irq` / `bt-vsc-shim` / `bt-lemask` / `bt-coex` 原先默认即为 `1`） |
+| 输入与 USB | `native-input/SnapI2CHID.cpp`<br>`native-input/SnapI2CHID/keyboard.cpp`<br>`native-input/SnapI2CHID/publish.cpp`<br>`native-usb/X1EUsbXhci.cpp` | `x1e-hid-irq=2`、`x1e-backlight=1`、`x1e-touch-native=2`、`x1e-ets=1` |
+
+精简后当前 `config/unixnu.toml` 的单条 `macOS 27` 启动参数：
+```toml
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=90 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/libexec/PerfPowerServices"
+```
+
+### 3. 未验证特性均未持久化（默认保持关闭/旧稳态）
+- **CPU 调频**：保持默认 `x1e-cpufreq=3`（未持久化 `gov=4`）
+- **GPU Slumber / 轻载地板**：保持默认 `x1e-gpu-slumber=0`、`x1e-ddr-bw-floor=1`、`x1e-gpu-dcvs-swap-opp=6`、`x1e-gpu-anim-opp=10`
+- **自动亮度自动拉起**：默认改为 `x1e-als-auto=0`
+- **内核原生合盖息屏**：默认改为 `x1e-clamshell=0`
+- **内置摄像头**：`X1ECamera` 保持惰性初始化（不写 `debug.x1e_cam_ctrl` 不触碰任何硬件 MMIO）
+
+### 4. 已预装的配套文件
+- 已从 Windows 分区（`/dev/nvme0n1p3`）提取 `sns_reg_config` + 60 个传感器 JSON（含 `8380_crd_tcs3408_0.json`、`8380_idp_tcs3408_0.json`）与 `json.lst`，并直接安装到 macOS 固件目录：
+  `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors/`（`root:wheel`，`755`/`644`），进 macOS 后无需再手动拷贝。
+
+---
+
+## 一、进 macOS 后按风险从低到高逐项验收
+
+> 重启进入 UniXNU 菜单选择 **`macOS 27`**（默认项）。
+
+### ① EC 风扇读数 — GENI I2C5 总线自愈（`e61e2b9`）
+
+```bash
+sysctl debug.x1e_ec_fan debug.x1e_tsens
+sleep 2 && sysctl debug.x1e_ec_fan debug.x1e_tsens
+```
+
+- **预期结果**：返回正常转速（RPM），不再卡死在 `-4`（`irq=0x20000002`），连续读取稳定。
+
+---
+
+### ② CPU `schedutil` 调频器 + 静止光标去误唤醒（`1579127`）
+
+```bash
+# 1. 记录旧策略 gov=3 空闲基线（手离开触控板/鼠标 5 秒）
+sleep 5 && sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_tsens debug.x1e_ec_fan
+
+# 2. 切换至新策略 schedutil (gov=4) 对比
+sudo sysctl -w debug.x1e_cpufreq_gov=4
+sleep 5 && sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_tsens debug.x1e_ec_fan
+```
+
+- **预期结果**：静止不动鼠标时三集群回落至低频，不再被静止光标反复顶起；打开网页/拖窗响应不卡顿。
+- **在线回退**：`sudo sysctl -w debug.x1e_cpufreq_gov=3`
+
+---
+
+### ③ GPU 轻载 DCVS 降频 & GMU Slumber（`c2f02f6` + `4592f78`）
+
+```bash
+# 启用均衡功耗参数（解除 ddr-bw-floor 对 Slumber 的阻断）
+sudo sysctl -w debug.x1e_ddr_bw_floor=0 debug.x1e_gpu_dcvs_swap_opp=3 debug.x1e_gpu_anim_opp=4 debug.x1e_gpu_slumber=1
+
+# 空闲 5 秒观察 Slumber 计数与温度/风扇
+sleep 5 && sysctl debug.x1e_gpu_slumber_stats debug.x1e_tsens debug.x1e_ec_fan
+```
+
+- **预期结果**：桌面空闲时 `x1e_gpu_slumber_stats` 休眠计数持续递增，温度与风扇转速明显回落；90 Hz 拖动 Safari/Finder 毛玻璃窗口无卡顿掉帧。
+- **在线微调 / 回退**：
+  - 90 Hz 动效想更充裕：`sudo sysctl -w debug.x1e_gpu_anim_opp=6 debug.x1e_gpu_dcvs_swap_opp=4`
+  - 恢复原状：`sudo sysctl -w debug.x1e_gpu_slumber=0 debug.x1e_ddr_bw_floor=1 debug.x1e_gpu_dcvs_swap_opp=6 debug.x1e_gpu_anim_opp=10`
+
+---
+
+### ④ 标准苹果合盖息屏与开盖亮屏（`0b98456`）
+
+```bash
+sudo sysctl -w debug.x1e_clamshell=1
+ioreg -r -c IOPMrootDomain -d 1 | grep -E "AppleClamshell|SleepDisabled"
+sysctl debug.x1e_clamshell debug.x1e_lid_open
+```
+
+- **预期结果**：
+  1. `IOPMrootDomain` 出现 `"AppleClamshellState" = No`；
+  2. 合盖后由 `powerd`/`WindowServer` 原生关闭内置 OLED（纯黑 0 nit），轻触键盘/触控板/触屏不再误唤醒；
+  3. 掀盖立即恢复原亮度并亮屏（如之前装了用户态 `x1e-lidd`，检测到原生 `AppleClamshellState` 会自动让权）。
+- **在线回退**：`sudo sysctl -w debug.x1e_clamshell=0`
+
+---
+
+### ⑤ 自动亮度与原彩显示 — AMS TCS3701 / FastRPC / QMI_SNS（`3985f14`）
+
+> 传感器配置已预装在 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors/`，可直接运行：
+
+```bash
+ls /private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors | head -n 10
+sudo sysctl -w debug.x1e_als_auto=1 debug.x1e_fastrpc_start=1
+sleep 2 && sudo sysctl -w debug.x1e_sns_probe=1
+sysctl debug.x1e_fastrpc_status debug.x1e_sns_status debug.x1e_als_status
+
+# 遮挡或用手电筒照射屏幕顶部摄像头旁光线传感器，观察 15 秒
+bash tools/macos/check-als.sh --watch 15
+```
+
+- **预期结果**：
+  - `debug.x1e_fastrpc_status`：`st=5 run=1 open=1 reg=1 ok>0`
+  - `debug.x1e_sns_status`：`als=1 color=1 alsEv>0`
+  - `debug.x1e_als_status`：`src=tcs3701_hw reports>0`
+  - 遮挡/强光照射时 `lux`、`CoreBrightness AggregatedLux` 与背光亮度联动变化。
+
+---
+
+### ⑥ 内置摄像头 — OV02C10 + CAMSS + SoftISP（`8314728`，建议最后测）
+
+> 先确认机身右侧物理摄像头隐私开关处于**开启**状态。
+
+#### 1. 逐级验证内核硬件链路（每步先看 status 再进下一步）
+```bash
+# Stage 9: 只读探查 cmd-db 供电轨 / GCC / TLMM（零写操作）
+sudo sysctl -w debug.x1e_cam_ctrl=9 && sysctl debug.x1e_cam_status
+
+# Stage 1: RPMh 供电 + GCC/CAMCC PLL0 + TITAN_TOP_GDSC + TLMM
+sudo sysctl -w debug.x1e_cam_ctrl=1 && sysctl debug.x1e_cam_status
+
+# Stage 2: CCI1 初始化 + 读 OV02C10 Chip ID（期望 0x560243）
+sudo sysctl -w debug.x1e_cam_ctrl=2 && sysctl debug.x1e_cam_status
+
+# Stage 3: Apps SMMU + CSIPHY4 + CSID_LITE0 + VFE_LITE0 RDI0
+sudo sysctl -w debug.x1e_cam_ctrl=3 && sysctl debug.x1e_cam_status
+
+# Stage 4/5: 启动实时取流（4=实拍，5=传感器硬件彩条），观察 frames/pkts 递增
+sudo sysctl -w debug.x1e_cam_ctrl=4 && sleep 1 && sysctl debug.x1e_cam_status
+
+# 停止并安全断电
+sudo sysctl -w debug.x1e_cam_ctrl=0
+```
+
+#### 2. 内核链路通过后，构建并验收用户态扩展与抓帧工具
+```bash
+bash tools/stage1-kc/native-camera/userspace/build-camera-macos.sh
+sudo bash tools/stage1-kc/native-camera/userspace/install-camera-macos.sh
+x1e-cam-tool --list --probe
+x1e-cam-tool --capture /tmp/cam-live.ppm --frames 15
+```
+
+---
+
+## 二、2026-12-15 实机验收结果与待回 Linux 修改清单
+
+> 实机环境：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB），macOS 27.3（25.5.0），接交流电源（80% 电量），90 Hz，`dev` @ `226d5a9`。
+
+### 1. 六项验收结果总览
+
+| 序号 | 特性 | 实机结论 | 关键实测证据 |
+| :---: | :--- | :---: | :--- |
+| ① | EC 风扇读数（`e61e2b9`） | **✅ 通过** | 连续多次读取及压测全程稳定返回 `2785 ~ 4211 RPM`（`rc=0`），无 `-4`（`irq=0x20000002`）卡死；`debug.x1e_tsens` 全程 `valid=1` |
+| ② | CPU `schedutil`（`gov=4`，`1579127`） | **✅ 通过（含 A/B 性能测试）** | 空载三集群回落至 `710.4 MHz`（温度 `55.5°C → 46.4°C`，风扇 `3800 → 2785 RPM`）；单核突刺 `t+160ms` `c0` 达 `3417.6 MHz`，12 核突刺 `t+183ms` 三集群满频 `3417.6 MHz`（`thr=0`）。同环境 Geekbench 7 CPU A/B 实测无性能衰减（见下表） |
+| ③ | GPU 轻载 DCVS & GMU Slumber（`c2f02f6` + `4592f78`） | **✅ DCVS 通过 / ⏳ Slumber 待息屏复测** | 静止桌面稳定在 `687 MHz`（`anim_opp=4`），操作/负载立即拉满 `1250 MHz`；同环境 GPU 微基准与旧策略持平。前台开着 Electron 动画时（~200 submits/s）`entries=0` 属正常，待无前台刷帧或合盖息屏修复后复测 `entries > 0` |
+| ④ | 标准苹果合盖息屏（`0b98456`） | **❌ 未通过（已定位根因）** | `IOPMrootDomain` 已注册 `AppleClamshellState=No`，但完全合盖 10 秒全程 `debug.x1e_lid_open` 始终为 `1`，无 `Clamshell closed` 事件。根因：Yoga Slim 7x 主板 **GPIO 71 与 GPIO 92 物理短接**，UEFI 默认把 GPIO 71（`0x0F147000`）设为 `output-high` 强拉高，屏蔽了 GPIO 92 的霍尔信号 |
+| ⑤ | 自动亮度与原彩显示（`3985f14`） | **⚠️ 传输链路通过，配置解析未起（已定位根因）** | FastRPC + APPS SMMU CB=70 + `apps_std` 全通（`st=5 run=1 open=1 reg=1 smmu=1 cb=70 tx=117 rx=116 calls=112 ok=10 err=0`），QMI_SNS 正常（`req=192 respOk=192 suidEv=192`）；但 ADSP 读完 `sns_reg_config` 后停止（`wr=0 ram=0`, `registry:0, als=0`）。根因：当前 `/private/var/firmware/.../sensors/sns_reg_config` 是 Windows 持久化 JSON 缓存，非 Qualcomm ADSP 所需的文本指令型 `sns_reg_config` |
+| ⑥ | 内置摄像头（`8314728`） | **⚠️ Stage 9/1 通过，Stage 2 超时 `-203`** | Stage 9 只读探查全通过（`db=1 railsFound=0x1f mxc=0x300a0 mmcx=0x30080`）；Stage 1 上电与时钟全通过（`rails=0x1f/0x1f pll0=0xe0000005 gdsc=0xf822f800`）；Stage 2 CCI1 复位通过，但读写 OV02C10 报 `rc=-203`（100 ms 队列超时，非 NACK `-201`），且拨动右侧物理隐私开关两侧均复现 |
+
+### 2. 同环境 A/B 性能实测记录（相同前台：Electron/Antigravity + WindowServer + X1EHud）
+
+| 指标 | 旧策略（`gov=3`, `ddr_bw_floor=1`, `swap=6`, `anim=10`, `slumber=0`） | 新策略（`gov=4`, `ddr_bw_floor=0`, `swap=3`, `anim=4`, `slumber=1`） | 对比结论 |
+| :--- | ---: | ---: | :--- |
+| Geekbench 7 CPU 单核 | 2,073 | 2,045 | -1.35%（误差内） |
+| Geekbench 7 CPU 多核 | 13,459 | **13,775** | **+2.35%**（起跑温度更低，多核略优） |
+| Geekbench 7 GPU Metal | — | 18,919 | 0 reset / 0 错误（前台 Electron 占用约 10% 底噪） |
+| GPU `BENCH_BW_VEC4` | 66.4 ~ 72.6 GB/s | 63.4 ~ 71.7 GB/s | 持平 |
+| GPU `BENCH_SGEMM_1024` | 95.1 ~ 95.7 GFLOPS | 94.1 ~ 95.3 GFLOPS | 持平（-0.7%） |
+| GPU `BENCH_ALU_FP32 / FP16` | 1.06~1.12 / 1.15~1.19 TFLOPS | 1.09~1.15 / 1.15~1.20 TFLOPS | 持平略优 |
+| GPU `BENCH_BLUR3K_6PASS` p50 | 1.16 ~ 1.18 ms | 1.17 ~ 1.19 ms | 一致 |
+| `BENCH_SUBMIT_SYNC_100`（<16ms 短突发） | 5.5 ~ 7.8 ms | 10.2 ~ 14.8 ms（`ddr_bw_floor=1` 时 7.3 ~ 9.1 ms） | 16 ms 轮询内冷起跑微差 |
+| 空载温度 / 风扇转速 | 55.5°C / 3,800 RPM | **44.8 ~ 46.4°C / 2,785 RPM** | **降 ~9°C / 降 ~1,000 RPM** |
+
+### 3. 回 Linux 必改清单（按优先级）
+
+1. **【新发现 Bug】`x1e-gpu-preempt=3` 导致 Electron/Antigravity 打字狂闪**
+   - **现象**：仅 Electron/Chromium 系应用在打字高频局部重绘时狂闪，原生应用（终端等）不闪；在线执行 `sudo sysctl -w debug.x1e_gpu_preempt=0` 后闪烁**立刻消失**。
+   - **根因**：`X1EAdrenoPreempt.h` 中 `mode=3` 将 WindowServer 单独放 Ring 0、普通 App 全放 Ring 1，WindowServer 抢占 Ring 1 并提前合成未画完的共享 IOSurface（缺少跨环 IOSurface 栅栏同步）。
+   - **Linux 修改建议**：将 `X1EAdrenoCp.cpp` 默认 `x1e-gpu-preempt` 改为 `0`（或实测 `1`，让普通前台 App 与 WindowServer 同走 Ring 0、仅低优先级后台走 Ring 1），后续再补跨环 IOSurface 同步。
+2. **【④ 合盖息屏修复】`X1EGopDisplay.cpp` 初始化霍尔传感器时解除 GPIO 71 拉高**
+   - 参照上游 `x1e80100-lenovo-yoga-slim7x.dts` 的 `hall_int_n_default`：映射 **TLMM GPIO 71（`0x0F147000`）**，配置 `func=0`、`bias-pull-up`、`output-disable`（清零 `GPIO_OE` bit 9）；同时将 **TLMM GPIO 92（`0x0F15C000`）** 配置为 `func=0`、`bias-disable`、`output-disable`。
+3. **【⑤ 自动亮度修复】修正 `sns_reg_config` 格式（`extract-sensors-fw.sh` / `X1EFastRpcStd.h`）**
+   - 禁止把 Windows 持久化 JSON 缓存（以 `{` 开头）当作 `/vendor/etc/sensors/sns_reg_config`；提供标准文本指令型 `sns_reg_config` 指向 `/vendor/etc/sensors/config` 与 `/mnt/vendor/persist/sensors/registry/registry`，让 ADSP 扫描加载 60 个传感器 JSON 并拉起 `sns_registry` / `ambient_light` / `color`。
+4. **【⑥ 摄像头 Stage 2 修复】排查 CCI1 `rc=-203` 超时（`X1ECameraRegs.h` / `X1ECameraEngine.h`）**
+   - 对照 Linux 主线 `pinctrl-x1e80100.c` 核实 GPIO 100（`cam_aon`）与 GPIO 235/236（`aon_cci_i2c_sda3/scl3`）的精确 TLMM `func` 编号与 AON CCI 路由/时钟；
+   - 在 `cciRunQueueLocked` 超时分支补充输出 `cciHwVer`、`irqStatus0`、`curWordCnt`、`tlmmSda/Scl` cfg/in 电平及 `camccCci1Cbcr` 便于下轮一针见血。
+5. **【稳态持久化建议】**
+   - ① EC 风扇（已生效）、② `x1e-cpufreq=4`、③ GPU DCVS（`swap_opp=3`, `anim_opp=4`, `slumber=1`）已实机确认无性能衰减且降噪明显，可按需写入默认；同时建议评估 `ddr_bw_floor` 拆分为“仅重负载抬 DDR 带宽、轻载/空载不阻断 Slumber”。
+
+---
+
+## 三、排错拉取内核日志
+
+- 如后续测试触发卡死或异常，长按电源键回 Linux 后拉取内核环形日志：
+  ```bash
+  sudo ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh
+  ```
