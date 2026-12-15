@@ -41,7 +41,209 @@ def prepare(source, output):
             cb->_x1eHasMultiPlane = YES;
     }""")
     marker = "static inline BOOL nm_v2_ws_ring0_only_enabled(void) {\n    static std::atomic<uint64_t> sLastNs{0ULL};\n    static std::atomic<uint32_t> sEn{1u};\n    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);"
-    text = replace_once(text, marker, """static inline BOOL nm_v2_ws_ring0_only_enabled(void) {
+    text = replace_once(text, marker, """// X1E XR10 compatibility shim: Adreno X1-85 hardware lacks native Apple XR10 (552..555)
+// pixel formats, so QuartzCore -[CAMetalLayer setPixelFormat:] throws CAMetalLayerInvalid
+// ('unsupported extended range format') in macOS 27 arm64e apps like Photos.app (Tungsten).
+// In non-WindowServer client processes, transparently remap linear XR10 (552/554) to
+// MTLPixelFormatRGBA16Float (115, preserving extended range & P3 gamut) and sRGB XR10
+// (553/555) to MTLPixelFormatBGRA8Unorm_sRGB (81, preserving sRGB transfer curve; override
+// via X1E_XR10_SRGB_FORMAT=115). Killswitch: /Library/GPUBundles/NativeAdrenoMetal.noxr10shim
+// or X1E_DISABLE_XR10_SHIM=1.
+static BOOL x1e_xr10_shim_enabled(void) {
+    static int sEnabled = -1;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        if (nm_v2_is_window_server_proc()) { sEnabled = 0; return; }
+        const char *prog = getprogname();
+        if (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0)) {
+            sEnabled = 0;
+            return;
+        }
+        const char *env = getenv("X1E_DISABLE_XR10_SHIM");
+        if (env && env[0] == '1') { sEnabled = 0; return; }
+        if (access("/Library/GPUBundles/NativeAdrenoMetal.noxr10shim", F_OK) == 0) {
+            sEnabled = 0;
+            return;
+        }
+        sEnabled = 1;
+    });
+    return sEnabled == 1;
+}
+
+static MTLPixelFormat x1e_xr10_remap_pixel_format(MTLPixelFormat fmt) {
+    if (!x1e_xr10_shim_enabled()) return fmt;
+    const NSUInteger raw = (NSUInteger)fmt;
+    if (raw == 552u || raw == 554u) {
+        return MTLPixelFormatRGBA16Float; // 115: linear extended range
+    }
+    if (raw == 553u || raw == 555u) {
+        static MTLPixelFormat sSrgbTarget = MTLPixelFormatBGRA8Unorm_sRGB; // 81
+        static dispatch_once_t sSrgbOnce;
+        dispatch_once(&sSrgbOnce, ^{
+            const char *env = getenv("X1E_XR10_SRGB_FORMAT");
+            if (env && atoi(env) == 115) sSrgbTarget = MTLPixelFormatRGBA16Float;
+        });
+        return sSrgbTarget;
+    }
+    return fmt;
+}
+
+static void x1e_xr10_log_once(const char *where, NSUInteger fromFmt, NSUInteger toFmt) {
+    static std::atomic<uint32_t> sLogged{0u};
+    if (sLogged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+        nm_v2_oslog_err("x1e-xr10: %s remapped MTLPixelFormat %lu -> %lu (proc=%s)",
+                        where, (unsigned long)fromFmt, (unsigned long)toFmt,
+                        getprogname() ?: "?");
+    }
+}
+
+static void (*gX1EOrigCAMetalLayerSetPixelFormat)(id, SEL, MTLPixelFormat) = nullptr;
+static void (*gX1EOrigMTKViewSetColorPixelFormat)(id, SEL, MTLPixelFormat) = nullptr;
+static void (*gX1EOrigMTKViewSetColorPixelFormatAtIndex)(id, SEL, MTLPixelFormat, NSUInteger) = nullptr;
+static void x1e_xr10_compat_try_hook(void);
+
+static void x1e_swz_CAMetalLayer_setPixelFormat(id self, SEL _cmd, MTLPixelFormat fmt) {
+    x1e_xr10_compat_try_hook();
+    MTLPixelFormat eff = x1e_xr10_remap_pixel_format(fmt);
+    if (eff != fmt) x1e_xr10_log_once("CAMetalLayer.setPixelFormat:", (NSUInteger)fmt, (NSUInteger)eff);
+    if (gX1EOrigCAMetalLayerSetPixelFormat) {
+        gX1EOrigCAMetalLayerSetPixelFormat(self, _cmd, eff);
+    }
+}
+
+static void x1e_swz_MTKView_setColorPixelFormat(id self, SEL _cmd, MTLPixelFormat fmt) {
+    MTLPixelFormat eff = x1e_xr10_remap_pixel_format(fmt);
+    if (eff != fmt) x1e_xr10_log_once("MTKView.setColorPixelFormat:", (NSUInteger)fmt, (NSUInteger)eff);
+    if (gX1EOrigMTKViewSetColorPixelFormat) {
+        gX1EOrigMTKViewSetColorPixelFormat(self, _cmd, eff);
+    }
+}
+
+static void x1e_swz_MTKView_setColorPixelFormatAtIndex(id self, SEL _cmd, MTLPixelFormat fmt, NSUInteger idx) {
+    MTLPixelFormat eff = x1e_xr10_remap_pixel_format(fmt);
+    if (eff != fmt) x1e_xr10_log_once("MTKView.setColorPixelFormat:atIndex:", (NSUInteger)fmt, (NSUInteger)eff);
+    if (gX1EOrigMTKViewSetColorPixelFormatAtIndex) {
+        gX1EOrigMTKViewSetColorPixelFormatAtIndex(self, _cmd, eff, idx);
+    }
+}
+
+static void x1e_xr10_compat_try_hook(void) {
+    if (!x1e_xr10_shim_enabled()) return;
+    static std::atomic<uint32_t> sLayerDone{0u};
+    static std::atomic<uint32_t> sMtkDone{0u};
+    if (sLayerDone.load(std::memory_order_acquire) == 0u) {
+        Class cls = objc_getClass("CAMetalLayer");
+        if (cls && sLayerDone.exchange(1u, std::memory_order_acq_rel) == 0u) {
+            Method m = class_getInstanceMethod(cls, @selector(setPixelFormat:));
+            if (m) {
+                gX1EOrigCAMetalLayerSetPixelFormat =
+                    (void (*)(id, SEL, MTLPixelFormat))method_setImplementation(
+                        m, (IMP)x1e_swz_CAMetalLayer_setPixelFormat);
+            }
+        }
+    }
+    if (sMtkDone.load(std::memory_order_acquire) == 0u) {
+        Class cls = objc_getClass("MTKView");
+        if (cls && sMtkDone.exchange(1u, std::memory_order_acq_rel) == 0u) {
+            Method m1 = class_getInstanceMethod(cls, @selector(setColorPixelFormat:));
+            if (m1) {
+                gX1EOrigMTKViewSetColorPixelFormat =
+                    (void (*)(id, SEL, MTLPixelFormat))method_setImplementation(
+                        m1, (IMP)x1e_swz_MTKView_setColorPixelFormat);
+            }
+            Method m2 = class_getInstanceMethod(cls, @selector(setColorPixelFormat:atIndex:));
+            if (m2) {
+                gX1EOrigMTKViewSetColorPixelFormatAtIndex =
+                    (void (*)(id, SEL, MTLPixelFormat, NSUInteger))method_setImplementation(
+                        m2, (IMP)x1e_swz_MTKView_setColorPixelFormatAtIndex);
+            }
+        }
+    }
+}
+
+// X1E ca-free-wakeup=1 port for NativeAdrenoMetalV2 (WindowServer only):
+// Prevents SkyLight from dropping a full frame (90 Hz -> 45 Hz) when a heavy animation frame
+// slightly exceeds the 11.11 ms VBL grid. Controlled by boot-arg ca-free-wakeup=1 and
+// droidvm-display-hz= (fallback vsync=, default 90). Killswitch: /Library/GPUBundles/NativeAdrenoMetal.nofreewakeup.
+static std::atomic<uint64_t> gX1EFreeWakeUpdateBeganNs{0ULL};
+static std::atomic<uint64_t> gX1EFreeWakeLastAskNs{0ULL};
+static double gX1EFreeWakeRefreshSec = 1.0 / 90.0;
+static double (*gX1EOrigNextWakeupTime)(id, SEL) = nullptr;
+static uint64_t (*gX1EOrigBeginExternalUpdate)(id, SEL, void *, uint64_t) = nullptr;
+
+static const char *x1e_find_bootarg_token(const char *args, const char *tok) {
+    if (!args || !tok) return nullptr;
+    const size_t tlen = strlen(tok);
+    const char *p = args;
+    while ((p = strstr(p, tok)) != nullptr) {
+        const bool leftOk = (p == args) || p[-1] == ' ' || p[-1] == '\\t';
+        if (leftOk) return p;
+        p += tlen;
+    }
+    return nullptr;
+}
+
+static uint64_t x1e_swz_beginExternalUpdate(id self, SEL _cmd, void *update, uint64_t software) {
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t askedNs = gX1EFreeWakeLastAskNs.load(std::memory_order_relaxed);
+    const uint64_t startNs = (askedNs != 0ULL && nowNs >= askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs;
+    gX1EFreeWakeUpdateBeganNs.store(startNs, std::memory_order_relaxed);
+    return gX1EOrigBeginExternalUpdate ? gX1EOrigBeginExternalUpdate(self, _cmd, update, software) : 0ULL;
+}
+
+static double x1e_swz_nextWakeupTime(id self, SEL _cmd) {
+    const double grid = gX1EOrigNextWakeupTime ? gX1EOrigNextWakeupTime(self, _cmd) : 0.0;
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    gX1EFreeWakeLastAskNs.store(nowNs, std::memory_order_relaxed);
+    const uint64_t beganNs = gX1EFreeWakeUpdateBeganNs.load(std::memory_order_relaxed);
+    if (grid <= 0.0 || beganNs == 0ULL || nowNs < beganNs) return grid;
+    const double now = (double)nowNs * 1e-9;
+    const double start = (double)beganNs * 1e-9;
+    if (now - start > 1.0) return grid;
+    const double refresh = gX1EFreeWakeRefreshSec;
+    const double due = start + refresh - 0.0005;
+    const double ahead = start + 1.25 * refresh + 0.001;
+    if (now < due) return (due < grid) ? due : grid;
+    return (now > ahead) ? now : ahead;
+}
+
+static void x1e_free_wakeup_install_once(void) {
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        if (!nm_v2_is_window_server_proc()) return;
+        if (access("/Library/GPUBundles/NativeAdrenoMetal.nofreewakeup", F_OK) == 0) return;
+        char args[1100] = {};
+        size_t sz = sizeof(args) - 1u;
+        if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return;
+        const char *fw = x1e_find_bootarg_token(args, "ca-free-wakeup=1");
+        if (!fw || (fw[16] != '\\0' && fw[16] != ' ' && fw[16] != '\\t')) return;
+        unsigned hz = 90u;
+        if (const char *at = x1e_find_bootarg_token(args, "droidvm-display-hz=")) {
+            const int v = atoi(at + 19);
+            if (v >= 30 && v <= 240) hz = (unsigned)v;
+        } else if (const char *at2 = x1e_find_bootarg_token(args, "vsync=")) {
+            const int v = atoi(at2 + 6);
+            if (v >= 30 && v <= 240) hz = (unsigned)v;
+        }
+        gX1EFreeWakeRefreshSec = 1.0 / (double)hz;
+        Class display = objc_getClass("CAWindowServerDisplay");
+        SEL wakeSel = sel_registerName("nextWakeupTime");
+        SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
+        Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
+        Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
+        if (!wake || !begin || method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4) {
+            nm_v2_oslog_err("x1e-free-wakeup: CAWindowServerDisplay lacks expected selectors");
+            return;
+        }
+        gX1EOrigBeginExternalUpdate =
+            (uint64_t (*)(id, SEL, void *, uint64_t))method_setImplementation(begin, (IMP)x1e_swz_beginExternalUpdate);
+        gX1EOrigNextWakeupTime =
+            (double (*)(id, SEL))method_setImplementation(wake, (IMP)x1e_swz_nextWakeupTime);
+        nm_v2_oslog_err("x1e-free-wakeup: enabled at %u Hz (%.2f ms)", hz, gX1EFreeWakeRefreshSec * 1e3);
+    });
+}
+
+static inline BOOL nm_v2_ws_ring0_only_enabled(void) {
     static std::atomic<uint64_t> sLastNs{0ULL};
     static std::atomic<uint32_t> sEn{1u};
     static thread_local uint32_t sTick = 0u;
@@ -472,6 +674,15 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
     }
     if (funcs) nm_air_metallib_free_functions(funcs);
     return lib;""")
+    old_desc_fmt = "    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);"
+    new_desc_fmt = "    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)x1e_xr10_remap_pixel_format(desc.pixelFormat));"
+    if text.count(old_desc_fmt) < 1:
+        raise ValueError("Metal 源码版本不匹配，未找到 desc.pixelFormat 映射位置")
+    text = text.replace(old_desc_fmt, new_desc_fmt)
+    marker = "        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);"
+    text = replace_once(text, marker, "        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)x1e_xr10_remap_pixel_format(ca.pixelFormat));")
+    marker = "- (id<MTLCommandQueue>)newCommandQueue {\n    NMV2DeviceState *st = nm_v2_state(self);"
+    text = replace_once(text, marker, "- (id<MTLCommandQueue>)newCommandQueue {\n    x1e_xr10_compat_try_hook();\n    NMV2DeviceState *st = nm_v2_state(self);")
     dev_marker = "@implementation NativeAdrenoMetalDevice\n\n- (instancetype)initWithAcceleratorPort:(io_service_t)port {"
     text = replace_once(text, dev_marker, """#include "X1ENpuOffload.hpp"
 static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
@@ -482,6 +693,8 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+    x1e_xr10_compat_try_hook();
+    x1e_free_wakeup_install_once();
     x1e_metal_npu::x1e_npu_offload_install_once(nm_v2_x1e_cmdbuf_clean);""")
     output.write_text(text)
 
