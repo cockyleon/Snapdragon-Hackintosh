@@ -52,6 +52,7 @@
 #include "../native-audio/X1EAudioEngine.h"
 #include "../native-video/X1EVpu33Engine.h"
 #include "../native-video/X1EVideoParavirt.h"
+#include "../native-camera/X1ECameraEngine.h"
 
 extern "C" int x1e_boot_wdog_get(void);
 extern "C" void x1e_boot_wdog_disarm(void);
@@ -3667,6 +3668,31 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eVpuCtrlSysctl, "I",
             "X1E 5.39: VPU33 control (0=close sessions, 1=RO probe, 2=boot+SYS_INIT, 3=HEVC selftest, 4=AVC selftest, 20-22=dec selftest)");
 
+static int x1eCamStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    char out[512];
+    x1e_camera::formatStatus(out, sizeof(out));
+    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cam_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eCamStatusSysctl, "A",
+            "X1E Camera: Qualcomm CAMSS + CCI1 + OV02C10 built-in camera status");
+
+static int x1eCamCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = x1e_camera::currentStage();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        (void)x1e_camera::handleSysctlCtrl(val);
+    }
+    return err;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cam_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eCamCtrlSysctl, "I",
+            "X1E Camera control (0=stop, 1=rails+clks, 2=cci+ov02c10, 3=smmu+camss, 4=stream, 5=colorbar, 9=RO survey)");
+
 static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4236,6 +4262,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_armio_compat);
     sysctl_register_oid(&sysctl__debug_x1e_vpu_status);
     sysctl_register_oid(&sysctl__debug_x1e_vpu_ctrl);
+    sysctl_register_oid(&sysctl__debug_x1e_cam_status);
+    sysctl_register_oid(&sysctl__debug_x1e_cam_ctrl);
+    x1e_camera::publishIfEnabled();
     sysctl_register_oid(&sysctl__debug_x1e_typec_status);
     sysctl_register_oid(&sysctl__debug_x1e_typec_log);
     sysctl_register_oid(&sysctl__debug_x1e_typec_pan);

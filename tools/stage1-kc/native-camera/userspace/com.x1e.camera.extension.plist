@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.x1e.camera.extension</string>
+	<key>UserName</key>
+	<string>_cmiodalassistants</string>
+	<key>GroupName</key>
+	<string>_cmiodalassistants</string>
+	<key>POSIXSpawnType</key>
+	<string>Interactive</string>
+	<key>EnableTransactions</key>
+	<true/>
+	<key>EnablePressuredExit</key>
+	<true/>
+	<key>MachServices</key>
+	<dict>
+		<key>com.x1e.camera.extension</key>
+		<true/>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/X1ECamera.systemextension/Contents/MacOS/X1ECameraExtension</string>
+	</array>
+	<key>LaunchEvents</key>
+	<dict>
+		<key>com.apple.cmio.registerassistantservice.system-extensions.matching</key>
+		<dict>
+			<key>com.x1e.camera.extension</key>
+			<dict>
+				<key>CMIOExtensionBundleIdentifier</key>
+				<string>com.x1e.camera.extension</string>
+			</dict>
+		</dict>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/var/log/x1e-camera.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/x1e-camera.log</string>
+</dict>
+</plist>
