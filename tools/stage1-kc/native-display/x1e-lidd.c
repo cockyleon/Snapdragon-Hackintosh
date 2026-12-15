@@ -28,6 +28,7 @@
 extern char **environ;
 
 static const char kLidOpenKey[] = "debug.x1e_lid_open";
+static const char kClamshellKey[] = "debug.x1e_clamshell";
 static const char kSleepEnableKey[] = "debug.x1e_sleep_enable";
 static const char kBrightnessKey[] = "debug.x1e_brightness";
 
@@ -67,6 +68,10 @@ static int readSysctlInt(const char *name, int fallback)
 
 static bool kernelHasNativeClamshell(void)
 {
+    int cs = readSysctlInt(kClamshellKey, -1);
+    if (cs >= 0)
+        return cs != 0;
+
     io_registry_entry_t rd = IOServiceGetMatchingService(
         kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
     if (rd == IO_OBJECT_NULL)

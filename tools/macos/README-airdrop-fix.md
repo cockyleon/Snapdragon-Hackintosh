@@ -92,4 +92,8 @@ chmod +x ./x1e-airdrop-fix.sh
 ## 已知边界说明
 
 - 本脚本解决的是 **Yoga 本机端 `sharingd` 卡在 `SameAccount` 的问题**；
-- 未越狱的 iPhone / 真 Mac 端在「仅限联系人」下仍会用苹果 CA 公钥验签对端 `ValidationRecord`，因此从真机端发现或接收本机文件时，真机侧仍需开启「所有人（10 分钟）」。
+- 未越狱的 iPhone / 真 Mac 端在「仅限联系人」下仍会用苹果 CA 公钥验签对端 `ValidationRecord`，因此从真机端发现或接收本机文件时，真机侧仍需开启「所有人（10 分钟）」；
+- **macOS 27.3（26C60）实测说明**：
+  - 苹果在 macOS 27.3 中已将 AirDrop 核心发现与发送链路迁移至 Swift `AirDropNW` 框架，ObjC 运行时 `isSameAccount` / `isMe` swizzle 对 `AirDropNW` 路径不会触发；
+  - shadow copy 以非 `com.apple.sharingd` 进程身份运行时会被 `contactsd` 沙盒拒绝（error 159）；
+  - 因此在 macOS 27.3 上推荐使用本脚本的 `keepalive-on`（配合内核侧修复的 WCN7850 BLE 广播与 5 GHz AWDL）保持「所有人」稳定互传，`hook-on` 仅用于只读观测/研究。

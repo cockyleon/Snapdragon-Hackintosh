@@ -4161,7 +4161,7 @@ static bool gX1ELidGpioInited = false;
 static thread_call_t gX1ELidPollCall = nullptr;
 static IONotifier *gX1ESleepNotifier = nullptr;
 static volatile int32_t gX1ELidOpenCached = 1;
-static volatile int32_t gX1EClamshellEnable = 1; // 1=report lid to IOPMrootDomain for standard Apple display sleep
+static volatile int32_t gX1EClamshellEnable = 0; // 0=userspace x1e-lidd handles display sleep; 1=report lid to IOPMrootDomain
 static x1e_clamshell::X1EClamshellState gX1EClamshellState = {};
 static bool gX1ELidSysctlRegistered = false;
 
@@ -4281,6 +4281,7 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
                 break;
             case x1e_clamshell::ClamshellAction::kDisabled:
                 rd->receivePowerNotification(kIOPMDisableClamshell | kIOPMClamshellOpened);
+                rd->removeProperty("AppleClamshellState");
                 IOLog("[x1e-clamshell] Clamshell monitor disabled -> notifying IOPMrootDomain\n");
                 break;
             case x1e_clamshell::ClamshellAction::kNone:

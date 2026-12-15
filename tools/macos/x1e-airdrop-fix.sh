@@ -293,7 +293,7 @@ wait_for_hook_load() {
   local i cur_lines
   for i in 1 2 3 4 5 6; do
     sleep 0.5
-    cur_lines="$(wc -l < "$HOOK_LOG" 2>/dev/null || echo 0)"
+    cur_lines="$( [ -f "$HOOK_LOG" ] && wc -l < "$HOOK_LOG" || echo 0 )"
     if [ "$cur_lines" -gt "$prev_lines" ] && tail -n +$((prev_lines + 1)) "$HOOK_LOG" | grep -q "LOADED into"; then
       return 0
     fi
@@ -324,7 +324,7 @@ cmd_hook_on() {
   launchctl bootout "$DOMAIN/$STOCK_LABEL" 2>/dev/null || true
 
   local prev_lines
-  prev_lines="$(wc -l < "$HOOK_LOG" 2>/dev/null || echo 0)"
+  prev_lines="$( [ -f "$HOOK_LOG" ] && wc -l < "$HOOK_LOG" || echo 0 )"
 
   # Tier 1: try direct injection on Apple's untouched /usr/libexec/sharingd.
   write_wrapper_plist "$STOCK_BIN" "$mode"
@@ -342,7 +342,7 @@ cmd_hook_on() {
   echo "Direct DYLD_INSERT_LIBRARIES was stripped by dyld on $STOCK_BIN; switching to local shadow copy..."
   launchctl bootout "$DOMAIN/$WRAPPER_LABEL" 2>/dev/null || true
   prepare_shadow_binary
-  prev_lines="$(wc -l < "$HOOK_LOG" 2>/dev/null || echo 0)"
+  prev_lines="$( [ -f "$HOOK_LOG" ] && wc -l < "$HOOK_LOG" || echo 0 )"
   write_wrapper_plist "$SHADOW_BIN" "$mode"
   launchctl bootstrap "$DOMAIN" "$WRAPPER_PLIST"
   launchctl kickstart -k "$DOMAIN/$WRAPPER_LABEL" 2>/dev/null || true
