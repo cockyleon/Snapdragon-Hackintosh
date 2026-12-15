@@ -40,7 +40,7 @@ static constexpr uint64_t kCci1Phys        = 0x0AC16000ULL;
 static constexpr uint64_t kCci1Size        = 0x00001000ULL;
 
 static constexpr uint64_t kCsiphy4Phys     = 0x0ACEC000ULL;
-static constexpr uint64_t kCsiphy4Size     = 0x00002000ULL;
+static constexpr uint64_t kCsiphy4Size     = 0x00004000ULL;
 
 static constexpr uint64_t kCsidWrapPhys    = 0x0ACB6000ULL;
 static constexpr uint64_t kCsidWrapSize    = 0x00001000ULL;
@@ -88,11 +88,11 @@ struct RailSpec {
 
 static constexpr uint32_t kNumCameraRails = 5u;
 static constexpr RailSpec kCameraRails[kNumCameraRails] = {
-    { "ldom4", 1800u, kPmic5LdoModeHpm, true  }, /* OV02C10 DOVDD (1.8 V) */
-    { "ldom7", 2800u, kPmic5LdoModeHpm, true  }, /* OV02C10 AVDD  (2.8 V) */
-    { "ldom2", 1200u, kPmic5LdoModeHpm, true  }, /* OV02C10 DVDD  (1.2 V) */
-    { "ldoc2",  880u, kPmic5LdoModeHpm, false }, /* CSIPHY4 VDDA 0.88 V   */
-    { "ldoc1", 1200u, kPmic5LdoModeHpm, false }, /* CSIPHY4 VDDA 1.2 V    */
+    { "ldom3", 1800u, kPmic5LdoModeHpm, true  }, /* OV02C10 DOVDD (1.8 V, vreg_l3m_1p8) */
+    { "ldob7", 2800u, kPmic5LdoModeHpm, true  }, /* OV02C10 AVDD  (2.8 V, vreg_l7b_2p8) */
+    { "ldom1", 1200u, kPmic5LdoModeHpm, true  }, /* OV02C10 DVDD  (1.2 V, vreg_l1m_1p2) */
+    { "ldoc2",  880u, kPmic5LdoModeHpm, false }, /* CSIPHY4 VDDA  (0.88 V, vreg_l2c_0p8) */
+    { "ldoc1", 1200u, kPmic5LdoModeHpm, false }, /* CSIPHY4 VDDA  (1.2 V, vreg_l1c_1p2) */
 };
 
 /* ---- GCC camera clock offsets (base 0x00100000) ---- */

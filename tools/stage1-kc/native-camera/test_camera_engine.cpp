@@ -94,9 +94,9 @@ static void initCmdDb()
     memcpy(db->mem.data() + entryBase + 0x400u + 0x000u, levels, sizeof(levels));
     memcpy(db->mem.data() + entryBase + 0x400u + 0x010u, levels, sizeof(levels));
 
-    writeEntry(0x040u + 0 * 24u, "ldom4", 0x40100u, 0u, 0u);
-    writeEntry(0x040u + 1 * 24u, "ldom7", 0x40200u, 0u, 0u);
-    writeEntry(0x040u + 2 * 24u, "ldom2", 0x40300u, 0u, 0u);
+    writeEntry(0x040u + 0 * 24u, "ldom3", 0x40100u, 0u, 0u);
+    writeEntry(0x040u + 1 * 24u, "ldob7", 0x40200u, 0u, 0u);
+    writeEntry(0x040u + 2 * 24u, "ldom1", 0x40300u, 0u, 0u);
     writeEntry(0x040u + 3 * 24u, "ldoc2", 0x40400u, 0u, 0u);
     writeEntry(0x040u + 4 * 24u, "ldoc1", 0x40500u, 0u, 0u);
     writeEntry(0x100u, "MM1", 0x50000u, 0u, 0u);

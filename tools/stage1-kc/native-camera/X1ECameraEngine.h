@@ -8,7 +8,7 @@
  *     MMIO during boot. Hardware is brought up on demand when a userspace
  *     client calls X1ECameraMethodStart or via sysctl debug.x1e_cam_ctrl.
  *   - Power & Clocks: RPMh ARC (mxc.lvl, mmcx.lvl), BCM (MM1), RPMh VRM LDOs
- *     (PM8010 ldom4/ldom7/ldom2 for OV02C10; ldoc2/ldoc1 for CSIPHY4), GCC
+ *     (PM8010 ldom3/ldom1 + PM8550 ldob7 for OV02C10; ldoc2/ldoc1 for CSIPHY4), GCC
  *     camera clocks, CAMCC Lucid OLE PLL0 (1200 MHz), TITAN_TOP_GDSC, RCGs
  *     and branch clocks.
  *   - Control bus: CCI1 (0x0AC16000) master 1 polling I2C @ 400 kHz to
@@ -301,7 +301,7 @@ static bool lookupCmdDbRails(uint32_t *outMxcAddr, uint32_t *outMxcIdx,
 
     gCam.railFoundMask = 0u;
     static const char *const kFallbackNames[kNumCameraRails] = {
-        "L4M", "L7M", "L2M", "L2C", "L1C"
+        "L3M", "L7B", "L1M", "L2C", "L1C"
     };
     for (uint32_t i = 0; i < kNumCameraRails; ++i) {
         gCam.railAddr[i] = 0u;
@@ -419,6 +419,7 @@ static bool bringUpPowerAndClocksLocked()
               gCam.railFoundMask, gCam.railOnMask, gCam.detail);
         return false;
     }
+    IOSleep(10); /* allow PM8010/PM8550 LDOs and I2C pull-up rail (1.8 V) to stabilize */
 
     if (!gCam.gcc.va && !gCam.gcc.open(kGccPhys, kGccSize)) { gCam.lastErr = -102; return false; }
     if (!gCam.camcc.va && !gCam.camcc.open(kCamccPhys, kCamccSize)) { gCam.lastErr = -103; return false; }
@@ -593,6 +594,20 @@ static int cciRunQueueLocked(uint32_t queue, uint32_t doneBit)
         }
         IODelay(20);
     }
+    const uint32_t irqSt = gCam.cci1.rd32(kCciIrqStatus0);
+    const uint32_t curWc = gCam.cci1.rd32(cciCurWordCnt(kCciMasterIdx, queue));
+    const uint32_t sdaCfg = gCam.tlmmSda.va ? gCam.tlmmSda.rd32(kTlmmCfgReg) : 0u;
+    const uint32_t sdaIn  = gCam.tlmmSda.va ? (gCam.tlmmSda.rd32(kTlmmInOutReg) & 1u) : 0u;
+    const uint32_t sclCfg = gCam.tlmmScl.va ? gCam.tlmmScl.rd32(kTlmmCfgReg) : 0u;
+    const uint32_t sclIn  = gCam.tlmmScl.va ? (gCam.tlmmScl.rd32(kTlmmInOutReg) & 1u) : 0u;
+    const uint32_t cciCbcr = gCam.camcc.va ? gCam.camcc.rd32(kCamccCci1Cbcr) : 0u;
+    const uint32_t cciRcgCmd = gCam.camcc.va ? gCam.camcc.rd32(kCamccCci1Rcg) : 0u;
+    const uint32_t cciRcgCfg = gCam.camcc.va ? gCam.camcc.rd32(kCamccCci1Rcg + 4u) : 0u;
+    snprintf(gCam.detail, sizeof(gCam.detail),
+             "cci1 q%u timeout ver=%#x irq=%#x wc=%u->%u sda=%#x/%u scl=%#x/%u cbcr=%#x rcg=%#x/%#x",
+             queue, gCam.cciHwVer, irqSt, words, curWc, sdaCfg, sdaIn, sclCfg, sclIn,
+             cciCbcr, cciRcgCmd, cciRcgCfg);
+    IOLog("[x1e-cam] %s\n", gCam.detail);
     return -203;
 }
 
@@ -685,9 +700,14 @@ static bool probeSensorLocked()
     const int rc = ovReadRegLocked(kOv02c10RegChipId, idBytes, 3u);
     if (rc < 0) {
         gCam.lastErr = rc;
-        snprintf(gCam.detail, sizeof(gCam.detail),
-                 "stage2: OV02C10 I2C read failed rc=%d (check privacy switch!)", rc);
-        IOLog("[x1e-cam] %s\n", gCam.detail);
+        if (rc != -203) {
+            const uint32_t sdaIn = gCam.tlmmSda.va ? (gCam.tlmmSda.rd32(kTlmmInOutReg) & 1u) : 0u;
+            const uint32_t sclIn = gCam.tlmmScl.va ? (gCam.tlmmScl.rd32(kTlmmInOutReg) & 1u) : 0u;
+            snprintf(gCam.detail, sizeof(gCam.detail),
+                     "stage2: OV02C10 I2C read failed rc=%d ver=%#x sdaIn=%u sclIn=%u (check privacy switch!)",
+                     rc, gCam.cciHwVer, sdaIn, sclIn);
+            IOLog("[x1e-cam] %s\n", gCam.detail);
+        }
         return false;
     }
     gCam.chipId = (static_cast<uint32_t>(idBytes[0]) << 16) |

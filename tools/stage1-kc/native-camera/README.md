@@ -20,7 +20,7 @@
 | --- | --- |
 | 传感器 | OmniVision **OV02C10**，1928×1092 @ 30 fps，10-bit GRBG Bayer RAW10（MIPI DT `0x2B`），2-lane D-PHY @ 400 MHz |
 | 控制总线 | `CCI1`（`0x0AC16000`）master 1（`cci1_i2c1`），7-bit I²C 地址 `0x36`，Chip ID `0x560243`（寄存器 `0x300A..0x300C`） |
-| 供电（RPMh VRM） | 传感器 PM8010：`ldom4`（1.8 V DOVDD）、`ldom7`（2.8 V AVDD）、`ldom2`（1.2 V DVDD）；CSIPHY4：`ldoc2`（0.88 V）、`ldoc1`（1.2 V）；共享域：`mxc.lvl`、`mmcx.lvl`、`MM1` |
+| 供电（RPMh VRM） | 传感器：`ldom3`（1.8 V DOVDD / `vreg_l3m_1p8`）、`ldob7`（2.8 V AVDD / `vreg_l7b_2p8`）、`ldom1`（1.2 V DVDD / `vreg_l1m_1p2`）；CSIPHY4：`ldoc2`（0.88 V）、`ldoc1`（1.2 V）；共享域：`mxc.lvl`、`mmcx.lvl`、`MM1` |
 | 时钟与电源域 | `GCC`（`0x00100000`）+ `CAMCC`（`0x0ADE0000`）：单颗 Lucid OLE `CAM_CC_PLL0`（1200 MHz）+ `CAM_CC_TITAN_TOP_GDSC` + `MCLK4`（19.2 MHz）等 |
 | TLMM 引脚 | `gpio100`（`cam_aon` MCLK4，16 mA）、`gpio235`/`gpio236`（`aon_cci` SDA/SCL，pull-up）、`gpio237`（低有效复位） |
 | 采集与 DMA | `CSIPHY4`（`0x0ACEC000`）→ `CSID_WRAPPER`（`0x0ACB6000`）+ `CSID_LITE0`（`0x0ACC6000`）RDI0 → `VFE_LITE0`（`0x0ACC7000`）WM0 → `Apps SMMU`（`0x15000000`，8 组 CAMSS SID） |
