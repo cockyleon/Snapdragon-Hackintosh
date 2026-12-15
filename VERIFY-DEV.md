@@ -556,5 +556,94 @@ ioreg -r -c IOPMrootDomain -d 1 | grep AppleClamshellState   # 预期无输出�
 5. **【高优先级 · 自动亮度 FastRPC】排查 `0365484` 仍停 `calls=42 ok=10`**：在 `apps_std_fread` 增加 `IOLog` 精确打印 DSP 传入的 `sc`/`in_lens`/`out_lens`/`want`/`got` 与返回缓冲区字节，对照 `qcadsp8380.mbn` 反汇编逐字节修复 `apps_std_fread` 或 `sns_reg_config` 解析路径。
 6. **【中优先级 · 合盖整机睡眠】评估实验性 S2Idle（`x1e-sleep=1`）**：当前合盖黑屏/亮屏 + GPU Slumber 已稳定，后续单独排查并验证合盖进入整机睡眠与稳定唤醒。
 
+---
+
+## 八、2026-12-16 第四轮实机复测清单（全部 6 路修复 + 显卡性能/静音平衡已入 KC / DarwinBoot）
+
+> **部署步骤**：
+> 1. 在 Linux 侧执行单行命令部署新版 `DarwinBoot.efi` + `kc-x1e.macho` + `.adt` + `.gpuaddon` + `unixnu.toml` 到 ESP（不改 `BootOrder`，自动 Arm 一次性 `BootNext`）：
+> ```bash
+> sudo bash ~/Snapdragon-Hackintosh/tools/deploy-esp.sh --esp /boot
+> ```
+> 2. 重启进入 macOS 27.3 后，先用 **5 秒本机增量脚本**更新 Metal Bundle（使 `Photos.app` XR10 兼容与 `ca-free-wakeup=1` 生效）：
+> ```bash
+> bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/stage4-native-metal/rebuild-frontend-local-mac.sh" --install
+> ```
+> （注：安装完成后即可直接打开「照片」验证 XR10 修复；注销重登或再重启一次即可让 `WindowServer` 加载新版 `ca-free-wakeup=1`，同时正好顺便验证 iCloud 跨重启免重登！）
+
+### 测项 ①：iCloud 跨重启保持、开机精确 UTC 墙钟与 `en0` 主网卡（`0852def`）
+```bash
+# 1. 验证 X1EEAN NVMe A/B 持久化已启用（首次开机 writes>0 persisted>0，第二次重启后 loaded>0 seq>0）
+sysctl debug.x1e_ean_status
+
+# 2. 验证开机早期墙钟已由 DarwinBoot UEFI RTC 播种（dmesg 有 "seeded wall clock from UEFI RTC"，无 2026-12-02 回退）
+sudo dmesg | grep -E "seeded wall clock|x1e-ean" | tail -n 15
+
+# 3. 验证 en0 IOPrimaryInterface = Yes（awdl0 为 No）
+ioreg -rn X1EWifiInterface -d 1 | grep -E "BSD Name|IOBuiltin|IOPrimaryInterface"
+
+# 4. 跨重启复测：登录一次 iCloud 后重启进入 macOS，检查不再弹出「更新 Apple 账户设置」/ 无 ADIGetIDMSRouting -45061 / 无 CloudKit 401
+log show --last 3m --predicate '(process == "akd" || process == "cloudd") && (eventMessage CONTAINS "-45061" || eventMessage CONTAINS "401" || eventMessage CONTAINS "command: 1200")' --style compact | tail -n 20
+```
+
+### 测项 ②：相册（`Photos.app`）XR10 修复与 `ca-free-wakeup=1`（`b321971`）
+```bash
+# 1. 运行本机 5 秒重编安装脚本后直接打开「照片」应用，确认不再因 CAMetalLayerInvalid 崩溃、缩略图与照片正常显示
+open -a Photos
+sleep 3
+log show --last 2m --predicate 'eventMessage CONTAINS "x1e-xr10" || eventMessage CONTAINS "x1e-free-wakeup"' --style compact | tail -n 20
+
+# 2. 验证无新 Photos 崩溃报告
+ls -lt ~/Library/Logs/DiagnosticReports/Photos-*.ips 2>/dev/null | head -n 5
+```
+
+### 测项 ③：蓝牙 BLE Advertising & AirDrop「所有人」（`78eafbd`）
+```bash
+# 1. 确认 bt_pcie_srs=1 已生效、enableBTSpecAdvertisingSets=1、Server.LE.Advertise 为 stack:ON 且无 0xfd48 STATUS 701
+sysctl kern.bootargs
+log show --last 3m --predicate 'process == "bluetoothd" && (eventMessage CONTAINS "Server.LE.Advertise" || eventMessage CONTAINS "enableBTSpecAdvertisingSets" || eventMessage CONTAINS "0xfd48")' --style compact | tail -n 40
+
+# 2. 检查 HCI 抓包中已发出标准 BT 5.0 扩展广播（0x2036/0x2035/0x2037/0x2039）且无 0x0C Command Disallowed
+sysctl -b debug.x1e_bt_hci_log | grep -E "0x2035|0x2036|0x2037|0x2039|0x2041|0x2042|0xfd48|st=0x0c" | tail -n 40
+
+# 3. 实测 AirDrop：本机与 iPhone 均切「所有人」，分别测 Yoga→iPhone 与 iPhone→Yoga 互相发现和传文件
+```
+
+### 测项 ④：内置摄像头 OV02C10 Stage 1/2/3/4 完整链路（`4f2d4c1`）
+```bash
+# 确认右侧物理摄像头隐私开关开启；现在 Stage 3 使用真机精确 2 组去重 SMR（0x800/0x60 + 0x18A0/0x0），不再触发 SMMU 硬卡死
+sudo sysctl -w debug.x1e_cam_ctrl=9 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=1 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=2 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=3 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=4 && sleep 2 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=0
+```
+- **预期**：Stage 3 输出 `stage3 OK smmuCb=... sidMask=0x3 ... csidVer=...` 且不卡死，Stage 4 开始抓帧计数增长（`frames>0`）。
+
+### 测项 ⑤：自动亮度与原彩显示 FastRPC（`63bc865`）
+```bash
+# 无需手动改磁盘 sns_reg_config，内核 VFS 会自动拦截并下发 file=output= 位于第 2 行的正确配置
+sudo sysctl -w debug.x1e_als_auto=1 debug.x1e_fastrpc_start=1
+sleep 4 && sudo sysctl -w debug.x1e_sns_probe=1
+sysctl debug.x1e_fastrpc_status debug.x1e_sns_status debug.x1e_als_status
+bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/macos/check-als.sh" --watch 15
+```
+- **预期**：`x1e_fastrpc_status` 冲破旧的 `calls=42 ok=10` 瓶颈（`calls>50 wr>0 ram>0`），`x1e_sns_status` 出现 `registry:1 ambient_light:1 color:1 alsEv>0`，遮挡/打光时 `lux` 与屏幕亮度实时变化。
+
+### 测项 ⑥：显卡性能释放 & 动画流畅度 vs 风扇静音平衡（`f8bad14` + `b321971`）
+```bash
+# 1. 检查新默认值（target=35, anim_opp=5=744MHz, swap_opp=3=550MHz, preempt=1, slumber=1）
+sysctl debug.x1e_gpu_dcvs_target debug.x1e_gpu_anim_opp debug.x1e_gpu_swap_opp debug.x1e_gpu_preempt debug.x1e_gpu_slumber
+
+# 2. 在打开 Mission Control / 窗口缩放 / 浏览器平滑滚动 / Electron 动画场景时，观察：
+#    - dmesg 中 [x1e-gpu] perf(5s) 的 maps mean 应从 387 us 暴降至 ~5-20 us
+#    - 动画期间 GPU 顺滑工作在 744 -> 800 -> 1000 MHz（ACV=0），仅真重载冲 1250 MHz，停止后迅速回落 300 MHz
+#    - 观察 EC 风扇转速与 SoC 温度是否显著低于旧版（不再动一下鼠标/动画就狂转 4000+ RPM）
+sudo dmesg | grep "x1e-gpu] perf" | tail -n 10
+sysctl debug.x1e_ec_fan debug.x1e_tsens debug.x1e_gpu_status debug.x1e_gpu_slumber_stats
+```
+
+
 
 
