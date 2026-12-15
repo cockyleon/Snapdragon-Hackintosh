@@ -343,3 +343,158 @@ cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/macos"
 # ./x1e-airdrop-fix.sh hook-off
 # ./x1e-airdrop-fix.sh uninstall
 ```
+
+---
+
+## 五、2026-12-15 第二轮（`4653942`）实机验收结果与回 Linux 精确修复清单
+
+> 实机环境：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB），macOS 27.3（25.5.0 / 26C60），接交流电源，90 Hz，5 GHz Wi-Fi（信道 153 / `5765 MHz`, 80 MHz），`dev` @ `4653942`。
+
+### 1. 九项验收结果总览
+
+| 序号 | 特性 | 实机结论 | 关键实测证据与定位 |
+| :---: | :--- | :---: | :--- |
+| ① | GPU 抢占跨环同步（`1587e8a`） | **❌ 未止闪（`preempt=1` 可绕过）** | `preempt=3` 下累计 `r0=104843 r1=78246 trig=33740`，`debug.x1e_gpu_xring_stats` 记录 `rPages=1720932 wPages=152998`，但 **`raw=0 war=0 waw=0 unman=0 to=0 waitUs=0` 零命中**，Antigravity/Electron 打字仍闪；在线切 `debug.x1e_gpu_preempt=1` 后立刻不闪（前景 App 与 WindowServer 同跑 Ring 0，`r1` 不再增长） |
+| ② | 合盖 GPIO 71 修复 & 原生 Clamshell（`4653942`） | **✅ 霍尔修复通过 / ⚠️ `clamshell=1` 待完善** | 1) GPIO 71 解除拉高**完全生效**：`debug.x1e_lid_open` 合盖准确 `1→0`、开盖 `0→1`；默认 `clamshell=0` 时 `x1e-lidd` 正常调用 `pmset displaysleepnow` 实现合盖纯黑息屏/开盖亮屏；<br>2) 开启 `debug.x1e_clamshell=1` 后，内核注册 `AppleClamshellState`，`x1e-lidd` 自动让权（`yielding`），但在接 AC 电源 + `displaysleep=0` + `powerd/timed/apsd` 持有睡眠阻止断言下，`IOPMrootDomain` 收到 `kIOPMClamshellClosed` 并未熄灭屏幕；<br>3) 切回 `debug.x1e_clamshell=0` 后，`IOPMrootDomain` 在本轮开机内仍持久保留 `AppleClamshellState=No`，导致 `x1e-lidd` 持续误判内核活跃而保持 `yielding` |
+| ③ | 自动亮度与原彩（`821e43b`） | **⚠️ 传输全通，配置解析仍失败** | 已确认 `/private/var/firmware/.../sensors/sns_reg_config` 为 12 行文本指令格式（`version=1` / `file=hw_platform=...` / `file=input=json.lst` / `dir=config=...`），但 `dmesg` 实锤 ADSP 连续重试 **10 次**，每次仅执行 `m=31 stat` → `m=19 fopen_with_env` → **1 次 `fread`** → `fclose` 即放弃（`calls=42 ok=10 miss=1 wr=0 ram=0`），从未访问 `/sys/devices/soc0/*` 或 `json.lst`，`seen=[registry:0,ambient_light:0,color:0]` |
+| ④ | 内置摄像头 OV02C10（`1698ca7`） | **⚠️ Stage 9/1 通过，Stage 2 根因已锁定** | Stage 9（`railsFound=0x1f`，注：日志标签仍打印旧名 `l4m/l7m/l2m`）与 Stage 1（`rails=0x1f/0x1f pll0=0xe0000005 gdsc=0xf822f800`）全部通过；Stage 2 新增诊断精确输出：**`cci1 q0 timeout ver=0x10070000 irq=0 wc=3->1 sda=0x807/1 scl=0x807/1 cbcr=0x1 rcg=0/0x21f`**（已安全 `cam_ctrl=0` 断电） |
+| ⑤ | AWDL / 5 GHz AirDrop（`824e38f`）+ 蓝牙 BLE 广播 | **❌ 抓出 4 处阻塞（含蓝牙 BLE TX 瘫痪）** | 1) 开机早期 `wifip2pd[232]` 竞争卡死在 `Rejecting XPC connection from mDNSResponder because there is no Wi-Fi`（且忽略 `SIGTERM`，需 `kill -9` 重拉才能点亮 `awdl0`）；<br>2) 5 GHz CH 153 下默认 `dp_mode=4` 依然失效（`hwdp: active=1 freq=5745/80MHz`, `mif_rx=0 af_rx=0 peers=0`），切 `dp_mode=0` 立刻通（`ud_ok=214~411`，**`ping6` `音乐的iPhone` 3/3 零丢包 65 ms**）；<br>3) 5 GHz CH 153 切 `dp_mode=0` 后驱动误报 `coex2g=1` 且把 MTU 误降 `1452`，`psf_rx` 极低（`psf_tx=1483` vs `psf_rx=5`）；<br>4) **【重大新发现】蓝牙 `Server.LE.Advertise` 卡死在 `stack:OFF`，Yoga 一包 BLE AirDrop 唤醒广播都发不出去**（见下节详细 HCI 抓包） |
+| ⑥ | 电池充电上限控制（`4653942`） | **✅ 完全通过** | `sudo sysctl -w debug.x1e_batt_limit=100` 数秒后成功解除 80% 锁定，实测 `IsCharging=Yes`、`+3086 ~ +3292 mA`、`8514 mV` 一路充至 `92%+` |
+| ⑦ | `gov=4` 起手爬频优化（`4653942`） | **✅ 默认生效** | `debug.x1e_cpufreq_gov=4` + 2.19 GHz 多簇 HID 辅助已默认生效，EC 风扇 `3374 ~ 3390 RPM` 全程稳定 |
+| ⑧ | 拆分 DDR 带宽 & GMU Slumber（`4653942`） | **✅ 完全通过** | 合盖息屏几秒内 `debug.x1e_gpu_slumber_stats` `entries` 从 `8` 暴涨至 **`50`**（`wakes=50 warm=50 cold=0 fail=0`）；附记小瑕疵：`last_sleep_ms=960764350863`、`total_sleep_ms=7686123027732` 时间单位/初值计算异常 |
+| ⑨ | AirDrop `SameAccount` 无损脚本 & Hook | **✅ 注入机制通 / ⚠️ 仅适用旧 ObjC 路径** | `keepalive-on` 与直接注入 `arm64e` `/usr/libexec/sharingd` 一次成功；但实测发现：① 自定义 `Label`（`org.x1e.sharingd-wrapper`）触发 `com.apple.contactsd.persistence` `error 159 - Sandbox restriction`；② macOS 27 AirDrop 已全面迁至 Swift `AirDropNW`（`[AirDropNW.IDS] Pseudonym service does not have an active IDS account`），老 ObjC 4 个 getter 拦不到新路径；③ 首次运行无 `hook.log` 时第 327 行 `wc -l < "$HOOK_LOG"` 会报一次无害错误提示（已 `hook-off` 还原原版 `sharingd`） |
+
+---
+
+### 2. 回 Linux 精确修复清单（按优先级，附实机抓包证据）
+
+1. **【最高优先级 · AirDrop「所有人」核心阻塞】修复蓝牙 BLE Advertising（`X1EBtH4.c` / `X1EBluetooth.cpp`）**
+   - **实机铁证**：
+     - `bluetoothd` 每次收到 `sharingd` 的 AirDrop BLE Type 5 广播请求（`[17 FF 4C 00 05 12 ...]`）全部丢弃，报错：
+       `[Server.LE.Advertise] Stack is not ready, waiting for the stack to start` / `Stack is not started, updateAdvertisement returning`。
+     - `bluetoothd` 启动日志与 `sysctl -b debug.x1e_bt_hci_log` 逐毫秒对齐结果：
+       1. `0xfc79` 返回 `00:490001000100` 使 `bluetoothd` 将 WCN7850 识别为 Broadcom `BCM_20702B0`（禁用 BT 5.0 标准 Advertising Sets：`enableBTSpecAdvertisingSets=0 enableExtendedAdvertising=0`），进而启用 Broadcom 多实例广播。
+       2. 在 `LeBroadcaster.mm::stackDidStart()` 中，`bluetoothd` 发出两条 VSC：
+          - `TX VSC op=0xfd48 len=7 [01 b4 c3 56 ae 52 70]`（`BD_VSC_LE_CREATE_EXT_ADV_INSTANCE`）→ 被 `default=01` 拦成 `status=0x01`
+          - `TX CMD op=0x2007 len=0 []`（`LE_Read_Advertising_Channel_Tx_Power`）
+          - `TX VSC op=0xfd47 len=3 [00 00 01]` → 被 `default=01` 拦成 `status=0x01`（`STATUS 701`）
+       3. 紧接着 `_initMultipleAdvertisingLocalCB` 报错，导致整个 `Server.LE.Advertise` 卡死在 `stack:OFF`，连主广播实例都无法启动。
+       4. 实测热设 `fd48=00`（空 payload）会导致 `bluetoothd` 解析返回字节崩溃循环（需返回正确 payload 长度/实例号，且仅 fake 成功不会让 WCN7850 真正发射射频包）。
+   - **Linux 修复方案**：
+     - **方案 A（推荐 · 转译至标准 HCI）**：在 `X1EBtH4.c` 完整实现 Broadcom Multi-Adv VSC（`0xfd47` / `0xfd48` / `0xfd49` / `0xfd4a` / `0xfd4b` / `0xfd4c` 等）的状态机与正确响应 payload，并将实际广播参数/数据/使能转译为 WCN7850 原生支持的 **BT 5.4 标准 Extended Advertising（`0x2036~0x2039`）或 Legacy Advertising（`0x2005/0x2006/0x2008/0x200A`）** 发送至芯片射频；
+     - **方案 B（同步核查）**：研究 `bluetoothd` 为何将 `enableBTSpecAdvertisingSets` 设为 `0`（是否可通过修改 `0xfc79` / 控制器信息或 IORegistry 属性直接让 `bluetoothd` 走标准 BT 5.0 Extended Advertising Sets `0x2036~0x2039`，免去 Broadcom VSC 转译）。
+
+2. **【高优先级 · 5 GHz AWDL 回归】修复 `824e38f` 在 5 GHz 信道 153 下的三处异常（`build-ath12k-objs.py` / `X1EWifiAwdl.cpp`）**
+   - **问题 1**：5 GHz 信道 153（`5765 MHz`, 80 MHz）下默认 `dp_mode=4`（`hwdp: active=1 freq=5745/80MHz`）仍完全收不到 AWDL Action Frame（`mif_rx=0 af_rx=0 peers=0`），切 `dp_mode=0` 立刻通（`ping6` 3/3 零丢包）。建议先将默认回退为 **`x1e-awdl-dp=0`**，同时排查 `hwdp` vdev 驻留 5745 MHz（CH 149）与 STA CH 153（5765 MHz）冲突导致丢 Action Frame 的根因。
+   - **问题 2**：`en0` 在 5 GHz（`5765 MHz`）下切 `dp_mode=0` 后，驱动误置 **`coex2g=1`** 并将 `awdl0` MTU 误降为 `1452`，且同步帧收包率低（`psf_tx=1483` vs `psf_rx=5`），需核查 `coex2g` 判定逻辑（避免把 `ch6_active=1` 误当成 2.4 GHz STA 关联）。
+   - **问题 3**：开机早期 `wifip2pd` 启动竞态导致其永久卡在 `there is no Wi-Fi` 拒连 `mDNSResponder`（且无视 `SIGTERM`），需查 `en0`/`awdl0` 就绪通知时序或在启动后置脚本/服务中确保 `wifip2pd` 能感知 Wi-Fi 就绪。
+
+3. **【高优先级 · 摄像头 Stage 2】修复 CCI1 `aon_cci` 引脚路由（`X1ECameraRegs.h` / `X1ECameraEngine.h`）**
+   - **实机铁证**：`cci1 q0 timeout ver=0x10070000 irq=0 wc=3->1 sda=0x807/1 scl=0x807/1 cbcr=0x1 rcg=0/0x21f`。
+   - **分析**：`cbcr=0x1`（`CLK_OFF=0`）且 `wc=3→1` 证明 CCI1 时钟已起振并已执行完 `SET_PARAM` 进入 `WRITE`；在开启 `kCciMiscSclStretch` 时卡死且 `irq=0`（非 NACK `-201`）说明 **CCI1 Master 1 内部采样的 `SCL_IN` 恒为 0**，尽管外部 `sda/scl=0x807/1` 均为高电平。`0x807` 的 bit 11（`0x800`）表明 GPIO 235/236 为 eGPIO/AON 引脚。
+   - **Linux 核查动作**：对照主线 `pinctrl-x1e80100.c` 及在 Linux 下摄像头正常工作时实机 dump 的 GPIO 235/236 `GPIO_CFG`、eGPIO/AON 路由寄存器（如 `AON_CAM_CTL` / `EGPIO_ENABLE` bit 11/12）及 `CCI1` master 编号（确认究竟是 `cci1` master 0/1 还是 `aon_cci`），顺手修正 Stage 9 日志中旧供电轨标签 `l4m/l7m/l2m` → `l3m/l7b/l1m`。
+
+4. **【高优先级 · 自动亮度 FastRPC】排查 ADSP 10 次 `fread` 后拒绝 `sns_reg_config`（`X1EFastRpcCore.c` / `X1EFastRpcStd.h`）**
+   - **实机铁证**：`dmesg` 显示 ADSP 对 `/vendor/etc/sensors/sns_reg_config` 精确重复 10 次：`m=31 stat (rc=0)` → `m=19 fopen_with_env (rc=0)` → 1 次 `fread` → `fclose`，随后停止（`calls=42 ok=10 wr=0 ram=0`），从未读取 `/sys/devices/soc0/*` 或 `json.lst`。
+   - **Linux 核查动作**：对照 `qcadsp8380.mbn` 中 `sns_registry_parser.c` 反汇编，同时核查两点：① `apps_std_fread`（`case 4u`）的 wire 布局（`data_off=24u` / `OutBuf 0` 字段顺序）是否被 ADSP 正确解包（可打印 `m=4` 的 `in_wire` / `sc` / `want` / `got`）；② `qcadsp8380.mbn` 期望的 `sns_reg_config` 精确指令行/换行/字段要求。
+
+5. **【中优先级 · GPU 抢占闪烁】查明 `x1e_gpu_xring_stats` 零命中原因或暂改默认 `preempt=1`（`X1EAdrenoService.cpp` / `X1EAdrenoCp.cpp`）**
+   - **实机铁证**：`preempt=3` 下跑了 7.8 万次 Ring 1 提交、3.3 万次切换、`rPages=172万 / wPages=15万`，但 `raw=0 war=0 waw=0` 零命中且 Electron 打字仍闪；切 `debug.x1e_gpu_preempt=1` 立刻不闪。
+   - **Linux 核查动作**：① 检查 `CrossRingSurfaceSyncTable` 为何从未命中（是否 WindowServer 侧 `bo->readOnly` 被过滤、或 `basePage`/`offsetPage` 不匹配、或 Electron↔WindowServer 根本不缺跨环 fence）；② 检查 `X1EAdrenoCp.cpp` `usePreempt` 路径与 Level-1 抢占切换（如 epilogue 在 `CACHE_CLEAN` 前先发 `CCU_INVALIDATE_COLOR(0x19)` 且缺 `CP_WAIT_MEM_WRITES`）是否导致 Ring 1 局部重绘丢数据；③ 若短期难根治，可先评估将默认改为 `x1e-gpu-preempt=1`（并做多 App 启动压测确认是否不掉帧）。
+
+6. **【中优先级 · 合盖息屏】修 `x1e-lidd` 让权判定 & 内核 `clamshell=1` AC 息屏（`x1e-lidd.c` / `X1EGopDisplay.cpp`）**
+   - 将 `x1e-lidd.c` 的 `kernelHasNativeClamshell()` 改为读取 `debug.x1e_clamshell` sysctl（而非仅查 `IOPMrootDomain` 残留的 `AppleClamshellState`），使切回 `clamshell=0` 时能立刻恢复息屏；
+   - 若要让内核 `clamshell=1` 在接电源 + `displaysleep=0` 下也能独立熄屏，需补充内核侧主动触发显示电源关闭（或保留 `x1e-lidd` 负责 `pmset displaysleepnow`、内核仅负责 `shared->lidClosed` 屏蔽键鼠防误唤醒）。
+
+7. **【低优先级 · 统计与脚本小修】**
+   - 修复 `debug.x1e_gpu_slumber_stats` 中 `last_sleep_ms` / `total_sleep_ms` 时间单位/初值异常（当前打印 `960764350863`）；
+   - 修复 `tools/macos/x1e-airdrop-fix.sh` 第 327 行首次运行无 `hook.log` 时 `wc -l < "$HOOK_LOG"` 的 stderr 报错（改为 `[ -f "$HOOK_LOG" ] && wc -l < "$HOOK_LOG" || echo 0`）。
+
+---
+
+## 六、2026-12-16 第三轮实机复测清单（全部 6 项修复已入 KC）
+
+> 部署前请先在 Linux 侧运行单行命令把新构建的 `build/efi/kc-x1e.macho`（+ `.adt` + `.gpuaddon`）部署到 ESP（不改 `BootOrder`）：
+> ```bash
+> sudo bash ~/Snapdragon-Hackintosh/tools/deploy-esp.sh --esp /boot
+> ```
+> 进入 macOS 27.3 后，按以下顺序逐项粘贴验收即可。
+
+### 测项 ①：蓝牙 BLE Advertising & AirDrop「所有人」（`X1EBtH4.{h,c}`）
+- **改动摘要**：`0xFC79` 默认芯片身份由 `0x49`（`BCM_20702B0`）切换为 `0x85`（`BCM4355`，同步补齐 `0xFC5A`、`0x0C5A`/`0x0C5B`、`0xFC01`/`0xFC1C`/`0xFC1E`/`0xFC7E` 与 `0x1002[18]|=0x0C`）；根据 `0x2003` 实测特性自动剥离 `0x2001` 的 BT 5.4 PAwR bit 40；补齐 `0x043D/0x043E` SCO PCM→HCI 归一化、`0x200C` 布尔钳位与 BT 5.0 扩展广播（`0x2035/0x2036/0x203C/0x203D`）随机地址跟踪。
+```bash
+# 1. 检查 bluetoothd 是否无崩溃且 Server.LE.Advertise 已启动（stack:ON）
+log show --last 3m --predicate 'process == "bluetoothd" && (eventMessage CONTAINS "Server.LE.Advertise" || eventMessage CONTAINS "enableBTSpecAdvertisingSets" || eventMessage CONTAINS "0xfc79" || eventMessage CONTAINS "0xfd48")' --style compact | tail -n 40
+
+# 2. 检查 HCI 抓包中是否已发出标准 LE 广播命令（0x2006/0x2008/0x200A 或 0x2036~0x2039）且无 0xfd48 阻塞
+sysctl -b debug.x1e_bt_hci_log | grep -E "0xfc79|0xfc5a|0xfd48|0x2001|0x2006|0x2008|0x200a|0x2036|0x2039" | tail -n 40
+
+# 3. 实测 AirDrop：本机与 iPhone 均切「所有人」，分别测 Yoga→iPhone 与 iPhone→Yoga 互相发现和传文件
+```
+- **若 `0x85` 下仍出现 `0xfd48` 的单行热检备用命令**（供下轮精确转译用）：
+```bash
+# 仅在上面日志仍出现 0xfd48 且 Server.LE.Advertise 仍为 stack:OFF 时执行：
+otool -tV /usr/sbin/bluetoothd 2>/dev/null | grep -A 35 -B 5 "1b56" | head -n 45
+# 热测试返回 1 字节实例号（不需重启，若异常执行 sudo sysctl -w debug.x1e_bt_vsc_rule="reset" 还原）：
+# sudo sysctl -w debug.x1e_bt_vsc_rule="fd48=00:01" && sudo killall -9 bluetoothd
+```
+
+### 测项 ②：5 GHz AWDL、BT 共存与 `wifip2pd` 开机竞态（`X1EWifiAwdl.cpp` / `X1EWifi.cpp` / `build-ath12k-objs.py`）
+- **改动摘要**：默认回退至已实测 2.4/5 GHz 双通的 `x1e-awdl-dp=0`（MTU 1452，仍支持在线切 `1..4`）；将 5 GHz STA 下 `coex2g` 严格限定为“正在 2.4 GHz ROC 驻留时”才置 `1`（对所有 `dp_mode` 生效）；`X1EWifi.cpp` 在状态非 `OFF` 时立即拉起 `x1e_a80211_driver_available()` 消除 `wifip2pd` 开机早期 `there is no Wi-Fi` 死锁。
+```bash
+# 1. 开机后无需手动 kill -9 wifip2pd，直接验证 awdl0 与 mDNSResponder 状态
+sysctl debug.x1e_wifi_awdl_dp_mode debug.x1e_wifi_awdl_mtu debug.x1e_wifi_awdl_stats
+log show --last 3m --predicate 'process == "wifip2pd" && eventMessage CONTAINS "there is no Wi-Fi"' --style compact | tail -n 10
+
+# 2. 验证 5 GHz CH 153 下非 2.4G ROC 期间 coex2g=0，且打开隔空投送时 peers>0、psf_rx 正常、ping6 零丢包
+```
+
+### 测项 ③：内置摄像头 OV02C10 Stage 2（`X1ECameraRegs.h` / `X1ECameraEngine.h`）
+- **改动摘要**：对照 Linux 主线 `pinctrl-x1e80100.c` / `pinctrl-msm.c` 新增 `tlmmApplyCfg()` RMW，对带 `EGPIO_PRESENT`（bit 11）的 GPIO 100/235/236/237 置位 `EGPIO_ENABLE`（bit 12，`0x807 → 0x1807`），将 AON/eGPIO 引脚路由至 Apps CCI1；修正 Stage 9 日志供电轨标签为 `l3m/l7b/l1m`。
+```bash
+# 确认右侧物理摄像头隐私开关处于开启状态
+sudo sysctl -w debug.x1e_cam_ctrl=9 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=1 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=2 && sysctl debug.x1e_cam_status
+# 预期：stage2 OK ... OV02C10 chipId=0x560243（若通过则继续测 Stage 3/4 抓帧）
+sudo sysctl -w debug.x1e_cam_ctrl=3 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=4 && sleep 1 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=0
+```
+
+### 测项 ④：自动亮度与原彩显示 FastRPC（`X1EFastRpcCore.c` / `X1EFastRpcStd.h` / `extract-sensors-fw.sh`）
+- **改动摘要**：修复 `apps_std_fread`（`case 4u`）解析 DSP 尾随 `out_lens[1]` 并在恰好读满 `want` 字节时严格遵循 POSIX/Qualcomm 语义返回 `is_eof=0`（避免 ADSP 在首次 `fread` 误判 EOF 提前放弃）；将 `kDefaultSnsRegConfig` 修正为 `version=2` + `file=config=` + `file=output=`（替换无效 `dir=`），`/sys/devices/soc0/revision` 对齐本机 `2.1`，并在内核 VFS 自动拦截磁盘上旧的 `dir=` 配置回退内置正确配置（无需重新提取固件）。
+```bash
+sudo sysctl -w debug.x1e_als_auto=1 debug.x1e_fastrpc_start=1
+sleep 3 && sudo sysctl -w debug.x1e_sns_probe=1
+sysctl debug.x1e_fastrpc_status debug.x1e_sns_status debug.x1e_als_status
+bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/macos/check-als.sh" --watch 15
+```
+- **预期**：`x1e_fastrpc_status` 出现 `wr>0 ram>0`，`x1e_sns_status` 出现 `registry:1 als=1 color=1 alsEv>0`，`x1e_als_status` 显示 `src=tcs3701_hw reports>0` 且遮挡/打光时 `lux` 随环境实时变化。
+
+### 测项 ⑤：GPU 抢占零闪烁、跨环只读表面追踪与 Slumber 计时修复（`X1EAdrenoCp.cpp` / `X1EAdrenoService.cpp`）
+- **改动摘要**：默认改为已实测零闪烁的 `x1e-gpu-preempt=1`；修复 `CrossRingSurfaceSyncTable` 跳过 WindowServer 只读导入 IOSurface 导致 `raw/war` 零命中的问题（`(!bo->readOnly || isRead)`）并新增 `hit=` 统计；将 Slumber 计时从 `CNTVCT_EL0` 溢出路径切换为 `mach_absolute_time` 微秒（修复 `last_sleep_ms=960764350863` 异常）。
+```bash
+# 1. 确认默认 preempt=1 且 Electron/Antigravity 打字全程零闪烁
+sysctl debug.x1e_gpu_preempt debug.x1e_gpu_xring_stats
+
+# 2. 合盖息屏 5 秒再开盖，确认 Slumber entries 正常增长且 last_sleep_ms / total_sleep_ms 为合理毫秒值（非 960764350863）
+sysctl debug.x1e_gpu_slumber_stats
+
+# 3. 可选 A/B 复测 preempt=3 下跨环只读追踪是否已有 hit>0 / raw>0：
+# sudo sysctl -w debug.x1e_gpu_preempt=3
+# （打字 10 秒后查看）sysctl debug.x1e_gpu_xring_stats
+# sudo sysctl -w debug.x1e_gpu_preempt=1
+```
+
+### 测项 ⑥：合盖开关切换恢复 `x1e-lidd` 与脚本小修（`X1EGopDisplay.cpp` / `x1e-lidd.c` / `x1e-airdrop-fix.sh`）
+- **改动摘要**：`X1EGopDisplay.cpp` 默认 `gX1EClamshellEnable = 0`，并在 `debug.x1e_clamshell` 切 `1→0` 时显式调用 `rd->removeProperty("AppleClamshellState")`，使旧版 `x1e-lidd` 也能立刻恢复接管；`x1e-lidd.c` 优先读 `debug.x1e_clamshell` sysctl；修复 `x1e-airdrop-fix.sh` 无 `hook.log` 时 `wc -l` 报错。
+```bash
+# 1. 默认 debug.x1e_clamshell=0，合盖息屏/开盖亮屏正常；切换 1 -> 0 后验证 AppleClamshellState 已移除且 x1e-lidd 立刻恢复
+sudo sysctl -w debug.x1e_clamshell=1
+ioreg -r -c IOPMrootDomain -d 1 | grep AppleClamshellState
+sudo sysctl -w debug.x1e_clamshell=0
+ioreg -r -c IOPMrootDomain -d 1 | grep AppleClamshellState   # 预期无输出，合盖立刻恢复息屏
+```
+
+
