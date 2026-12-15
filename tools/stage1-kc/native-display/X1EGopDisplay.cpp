@@ -2007,9 +2007,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         if (lastIn != 0ULL && nowAbs >= lastIn) {
             uint64_t dtNs = 0ULL;
             absolutetime_to_nanoseconds(nowAbs - lastIn, &dtNs);
-            // gov=4 (schedutil) uses a short 120 ms HID assist window on the busiest cluster only;
+            // gov=4 (schedutil) uses a 180 ms HID assist window on active clusters;
             // gov=3 preserves the original 550 ms boost window unchanged.
-            const uint64_t boostWindowNs = (gov == 4) ? 120000000ULL : 550000000ULL;
+            const uint64_t boostWindowNs = (gov == 4) ? 180000000ULL : 550000000ULL;
             if (dtNs <= boostWindowNs)
                 inputBoost = true;
         }
@@ -2102,12 +2102,14 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
             bool anyChange = false;
             if (gov == 4) {
-                // Linux schedutil-style frequency-invariant DVFS (1.25x headroom, PELT-like EWMA,
-                // instant saturation burst jump, 48 ms down-rate limit, mild single-cluster HID assist).
+                // Fast-ramp Linux schedutil-style frequency-invariant DVFS:
+                // - 710 MHz low-freq pit escape (>=45% rising burst -> 2.52 GHz, >=70% -> 3.42 GHz)
+                // - Multi-cluster HID assist (2.19 GHz on busiest + any active cluster with >=15% max / >=25% sum)
                 const auto suParams = x1e_cpufreq_policy::defaultSchedutilParams();
                 for (uint32_t d = 0; d < 3u; ++d) {
                     const uint32_t curL = gX1EClusterHwLvl[d];
-                    const bool clusterBoost = inputBoost && (d == busiestCluster);
+                    const bool clusterBoost = inputBoost &&
+                                              (d == busiestCluster || maxU[d] >= 15u || sumU[d] >= 25u);
                     nextL[d] = x1e_cpufreq_policy::schedutilStepCluster(
                         kX1EOppKhz, 13u, suParams, gX1ESchedutilState.cluster[d],
                         curL, thermalMaxLvl, maxU1024[d], sumU1024[d], clusterBoost);
@@ -2177,9 +2179,12 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
         uint64_t dl = 0;
+        const bool anyAboveMin = (gX1EClusterHwLvl[0] > 0u || gX1EClusterHwLvl[1] > 0u || gX1EClusterHwLvl[2] > 0u);
+        const bool cpuBurstActive = (shared && __atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 25u);
+        const bool gov4Fast = inputBoost || anyAboveMin || cpuBurstActive;
         uint32_t ms = dispOff ? 100u
                     : (gov == 3) ? ((inputBoost || animBoost) ? 8u : 16u)
-                    : (gov == 4) ? (inputBoost ? 10u : 16u)
+                    : (gov == 4) ? (gov4Fast ? 6u : 16u)
                     : ((gov == 2) ? 500u : 100u);
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ECpuGovCall, dl);
@@ -2856,6 +2861,14 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
         gX1EBattSnap.fullCap = info.last_full_capacity;
         gX1EBattSnap.designMv = info.design_voltage;
         gX1EBattSnap.cycleCount = info.cycle_count;
+    } else if (hdr.opcode == x1e_batt::kOpChgCtrlLimitEn) {
+        uint32_t st = 0u;
+        if (plen >= 4u)
+            memcpy(&st, payload, sizeof(st));
+        gX1EBattSnap.chargeLimitAckCount++;
+        gX1EBattSnap.chargeLimitLastStatus = st;
+        IOLog("X1EBattery: charge_ctrl ack status=%#x target=%d acks=%u\n",
+              st, gX1EBattSnap.chargeLimitTarget, gX1EBattSnap.chargeLimitAckCount);
     } else if (hdr.opcode == x1e_batt::kOpBatStatus && plen >= sizeof(x1e_batt::BattStatusPayload)) {
         x1e_batt::BattStatusPayload st;
         memcpy(&st, payload, sizeof(st));
@@ -2917,11 +2930,12 @@ static void x1eBattPublishIoreg()
     if (!gX1EDisplay) return;
     char buf[384];
     snprintf(buf, sizeof(buf),
-        "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u)",
+        "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u) lim=%d(ack=%u,rc=0x%x)",
         gX1EPmicUp ? 1 : 0, gX1EBattSnap.percent, gX1EBattSnap.external ? 1 : 0, gX1EBattSnap.charging ? 1 : 0,
         gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
         gX1EBattSnap.designCap, gX1EBattSnap.powerUnit, gX1EBattSnap.cycleCount, gX1EBattSnap.chgSource,
-        gX1EBattSnap.batState, gX1EBattSnap.powerState, gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount);
+        gX1EBattSnap.batState, gX1EBattSnap.powerState, gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount,
+        gX1EBattSnap.chargeLimitTarget, gX1EBattSnap.chargeLimitAckCount, gX1EBattSnap.chargeLimitLastStatus);
     gX1EDisplay->setProperty("X1EBattery", buf);
 
     char gbuf[384];
@@ -2996,6 +3010,10 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint
     }
 }
 
+static volatile int32_t gX1EBattLimitPending = -1; // -1=none, 0=disable limit, 55..100=target SOC
+static volatile int32_t gX1EBattLimitApplied = -1;
+static int x1eBattSendChargeLimitLocked(int limit);
+
 static void x1eBattPollStepLocked()
 {
     if (!gX1EBattRunning) return;
@@ -3020,6 +3038,10 @@ static void x1eBattPollStepLocked()
 
     if (gX1EPmicUp && gX1EPmicChan) {
         gX1EBattPollTicks++;
+        const int32_t pendLim = __atomic_load_n(&gX1EBattLimitPending, __ATOMIC_ACQUIRE);
+        if (pendLim >= 0) {
+            (void)x1eBattSendChargeLimitLocked(static_cast<int>(pendLim));
+        }
         if (!gX1EBattSnap.infoValid) {
             x1e_batt::BattUpdateReq req = { { x1e_batt::kOwnerBattmgr, x1e_batt::kTypeReqResp, x1e_batt::kOpBatInfo }, 0u };
             (void)qcom_glink_send(&gX1EGlink, gX1EPmicChan, &req, sizeof(req));
@@ -3210,6 +3232,76 @@ static int x1eBattSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct s
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_batt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             nullptr, 0, x1eBattSysctl, "I",
             "X1E ADSP PMIC-GLINK Battery (write 1 to start/poll, read=percent)");
+
+static int x1eBattSendChargeLimitLocked(int limit)
+{
+    if (limit != 0 && (limit < static_cast<int>(x1e_batt::kChgCtrlMinSoc) ||
+                       limit > static_cast<int>(x1e_batt::kChgCtrlMaxSoc)))
+        return EINVAL;
+    if (!gX1EBattRunning) {
+        int rc = x1eBattStartLocked();
+        if (rc != 0) return rc;
+    }
+    if (!gX1EPmicUp || !gX1EPmicChan) {
+        __atomic_store_n(&gX1EBattLimitPending, static_cast<int32_t>(limit), __ATOMIC_RELEASE);
+        return 0;
+    }
+    x1e_batt::BattChgCtrlReq req = {};
+    req.hdr.owner  = x1e_batt::kOwnerBattmgr;
+    req.hdr.type   = x1e_batt::kTypeReqResp;
+    req.hdr.opcode = x1e_batt::kOpChgCtrlLimitEn;
+    if (limit == 0) {
+        req.enable     = 0u;
+        req.target_soc = x1e_batt::kChgCtrlMaxSoc;
+        req.delta_soc  = x1e_batt::kChgCtrlDeltaSoc;
+    } else {
+        req.enable     = 1u;
+        req.target_soc = static_cast<uint32_t>(limit);
+        req.delta_soc  = x1e_batt::kChgCtrlDeltaSoc;
+    }
+    const int sendRc = qcom_glink_send(&gX1EGlink, gX1EPmicChan, &req, sizeof(req));
+    if (sendRc != QcomGlinkOk) {
+        IOLog("X1EBattery: charge_ctrl send failed rc=%d (limit=%d)\n", sendRc, limit);
+        return EIO;
+    }
+    gX1EBattSnap.chargeLimitTarget = limit;
+    __atomic_store_n(&gX1EBattLimitApplied, static_cast<int32_t>(limit), __ATOMIC_RELEASE);
+    __atomic_store_n(&gX1EBattLimitPending, -1, __ATOMIC_RELEASE);
+    IOLog("X1EBattery: sent BATTMGR_CHG_CTRL_LIMIT_EN(0x48) en=%u target=%u delta=%u\n",
+          req.enable, req.target_soc, req.delta_soc);
+    // Poll briefly for ACK and immediately request fresh battery status
+    for (int i = 0; i < 8; ++i) {
+        IODelay(2000);
+        if (qcom_glink_poll(&gX1EGlink) <= 0 && i >= 2) break;
+    }
+    x1e_batt::BattUpdateReq stReq = { { x1e_batt::kOwnerBattmgr, x1e_batt::kTypeReqResp, x1e_batt::kOpBatStatus }, 0u };
+    (void)qcom_glink_send(&gX1EGlink, gX1EPmicChan, &stReq, sizeof(stReq));
+    for (int i = 0; i < 4; ++i) {
+        IODelay(1000);
+        if (qcom_glink_poll(&gX1EGlink) <= 0) break;
+    }
+    x1eBattPublishIoreg();
+    return 0;
+}
+
+static int x1eBattLimitSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&gX1EBattLimitApplied, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && (val < static_cast<int>(x1e_batt::kChgCtrlMinSoc) ||
+                     val > static_cast<int>(x1e_batt::kChgCtrlMaxSoc)))
+        return EINVAL;
+    if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
+    if (gX1EBattLock) IOLockLock(gX1EBattLock);
+    int rc = x1eBattSendChargeLimitLocked(val);
+    if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
+    return rc;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_batt_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eBattLimitSysctl, "I",
+            "X1E PMIC-GLINK battery charge limit SOC (0=disable/100%, 55..100=target SOC; -1=unset)");
 
 static int x1eQrtrProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4059,9 +4151,13 @@ static thread_call_t gX1ECursorSysctlCall = nullptr;
 // CTLFLAG_PERMANENT, __security_const_late oid with a startup entry, and sysctl_register_oid() panics on it
 // ("Use sysctl_register_oid_early to register permanent nodes", 4.23 R1 boots 1 and 2, 2026-12-03). Registered from a
 // thread call some seconds after start() so that a failure here cannot keep the framebuffer from coming up.
-static constexpr uint64_t kX1ELidGpioPhys = 0x0F15C000ULL; // TLMM GPIO 92 (active-low: 1=open, 0=closed)
+static constexpr uint64_t kX1ELidPullGpioPhys = 0x0F147000ULL; // TLMM GPIO 71 (physically shorted to GPIO 92; must be input + pull-up)
+static constexpr uint64_t kX1ELidGpioPhys     = 0x0F15C000ULL; // TLMM GPIO 92 (active-low: 1=open, 0=closed)
+static IOMemoryMap *gX1ELidPullMap = nullptr;
+static volatile uint32_t *gX1ELidPullReg = nullptr;
 static IOMemoryMap *gX1ELidMap = nullptr;
 static volatile uint32_t *gX1ELidReg = nullptr;
+static bool gX1ELidGpioInited = false;
 static thread_call_t gX1ELidPollCall = nullptr;
 static IONotifier *gX1ESleepNotifier = nullptr;
 static volatile int32_t gX1ELidOpenCached = 1;
@@ -4071,6 +4167,14 @@ static bool gX1ELidSysctlRegistered = false;
 
 static int x1eReadLidOpenRaw()
 {
+    if (!gX1ELidPullReg) {
+        if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidPullGpioPhys, 0x1000ULL)) {
+            gX1ELidPullMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+            m->release();
+            if (gX1ELidPullMap)
+                gX1ELidPullReg = reinterpret_cast<volatile uint32_t *>(gX1ELidPullMap->getVirtualAddress());
+        }
+    }
     if (!gX1ELidReg) {
         if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidGpioPhys, 0x1000ULL)) {
             gX1ELidMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
@@ -4081,6 +4185,29 @@ static int x1eReadLidOpenRaw()
     }
     if (!gX1ELidReg)
         return 1; // fail-open if mapping unavailable
+    if (!gX1ELidGpioInited) {
+        gX1ELidGpioInited = true;
+        // Yoga Slim 7x hall_int_n_default (x1e80100-lenovo-yoga-slim7x.dts):
+        // GPIO 71 is wired in parallel with GPIO 92 and UEFI leaves GPIO 71 driving output-high,
+        // masking the open-drain Hall sensor. Switch GPIO 71 to func=0, pull-up (3), output-disable (OE=0),
+        // and GPIO 92 to func=0, bias-disable (0), output-disable (OE=0).
+        constexpr uint32_t kTlmmMask = (3u << 0) | (0xFu << 2) | (1u << 9); // pull[1:0], func[5:2], oe[9]
+        uint32_t orig71 = 0u, cfg71 = 0u, in71 = 0u;
+        if (gX1ELidPullReg) {
+            orig71 = gX1ELidPullReg[0];
+            cfg71 = (orig71 & ~kTlmmMask) | 3u;
+            gX1ELidPullReg[0] = cfg71;
+        }
+        const uint32_t orig92 = gX1ELidReg[0];
+        const uint32_t cfg92 = orig92 & ~kTlmmMask;
+        gX1ELidReg[0] = cfg92;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (gX1ELidPullReg)
+            in71 = gX1ELidPullReg[1] & 1u;
+        const uint32_t in92 = gX1ELidReg[1] & 1u;
+        IOLog("[x1e-clamshell] Hall GPIO init: gpio71 cfg %#x->%#x in=%u, gpio92 cfg %#x->%#x in=%u\n",
+              orig71, cfg71, in71, orig92, cfg92, in92);
+    }
     return (gX1ELidReg[1] & 1u) != 0u ? 1 : 0;
 }
 
@@ -4285,6 +4412,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);
+    sysctl_register_oid(&sysctl__debug_x1e_batt_limit);
     sysctl_register_oid(&sysctl__debug_x1e_qrtr_probe);
     sysctl_register_oid(&sysctl__debug_x1e_qrtr_services);
     sysctl_register_oid(&sysctl__debug_x1e_qrtr_servloc);
@@ -4360,7 +4488,12 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         uint32_t qrtrServloc = 1;
         uint32_t adspPas = 0;
         uint32_t alsAuto = 0;
+        uint32_t battLimitArg = 0;
         PE_parse_boot_argn("x1e-batt", &battMode, sizeof(battMode));
+        if (PE_parse_boot_argn("x1e-batt-limit", &battLimitArg, sizeof(battLimitArg))) {
+            if (battLimitArg == 0u || (battLimitArg >= x1e_batt::kChgCtrlMinSoc && battLimitArg <= x1e_batt::kChgCtrlMaxSoc))
+                __atomic_store_n(&gX1EBattLimitPending, static_cast<int32_t>(battLimitArg), __ATOMIC_RELEASE);
+        }
         PE_parse_boot_argn("x1e-qrtr-probe", &qrtrProbe, sizeof(qrtrProbe));
         PE_parse_boot_argn("x1e-qrtr-servloc", &qrtrServloc, sizeof(qrtrServloc));
         PE_parse_boot_argn("x1e-adsp-pas", &adspPas, sizeof(adspPas));
@@ -4393,7 +4526,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         }
     }
     {
-        uint32_t cfMode = 3;
+        uint32_t cfMode = 4;
         PE_parse_boot_argn("x1e-cpufreq", &cfMode, sizeof(cfMode));
         if (cfMode >= 1u) {
             if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();

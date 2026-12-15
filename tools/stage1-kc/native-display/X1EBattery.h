@@ -41,6 +41,10 @@ static constexpr uint32_t kOpUcsiWrite      = 0x12u;
 static constexpr uint32_t kOpUcsiNotify     = 0x13u;
 static constexpr uint32_t kOpPanCmd         = 0x15u;
 static constexpr uint32_t kOpPanNotif       = 0x16u;
+static constexpr uint32_t kOpChgCtrlLimitEn = 0x48u; // BATTMGR_CHG_CTRL_LIMIT_EN
+static constexpr uint32_t kChgCtrlMinSoc    = 55u;
+static constexpr uint32_t kChgCtrlMaxSoc    = 100u;
+static constexpr uint32_t kChgCtrlDeltaSoc  = 5u;
 static constexpr uint32_t kPanCmdEnable     = 0x10u;
 static constexpr uint32_t kPanCmdAck        = 0x11u;
 
@@ -127,6 +131,14 @@ struct __attribute__((packed)) BattUpdateReq {
     uint32_t battery_id;
 };
 
+struct __attribute__((packed)) BattChgCtrlReq {
+    PmicGlinkHdr hdr;
+    uint32_t enable;       // 0=disable limit, 1=enable limit
+    uint32_t target_soc;   // 55..100 (e.g. 80 or 100)
+    uint32_t delta_soc;    // hysteresis (5 -> resume at target_soc - 5)
+};
+static_assert(sizeof(BattChgCtrlReq) == 24u, "PMIC GLINK charge ctrl req must be 24 bytes");
+
 struct __attribute__((packed)) BattInfoPayload {
     uint32_t power_unit;          // 0=mWh, 1=mAh
     uint32_t design_capacity;
@@ -171,6 +183,9 @@ struct BattSnapshot {
     uint32_t rxCount;
     uint32_t infoRxCount;
     uint32_t statusRxCount;
+    int      chargeLimitTarget = -1; // -1=unset, 0=disabled, 55..100=target SOC
+    uint32_t chargeLimitAckCount;
+    uint32_t chargeLimitLastStatus;
 };
 
 } // namespace x1e_batt
