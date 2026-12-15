@@ -411,6 +411,44 @@ static const char *lookupSoc0Virtual(const char *path)
     return nullptr;
 }
 
+static constexpr const char *kDefaultSnsRegConfig =
+    "version=1\n"
+    "file=hw_platform=/sys/devices/soc0/hw_platform\n"
+    "file=soc_id=/sys/devices/soc0/soc_id\n"
+    "file=platform_subtype=/sys/devices/soc0/platform_subtype\n"
+    "file=platform_subtype_id=/sys/devices/soc0/platform_subtype_id\n"
+    "file=platform_version=/sys/devices/soc0/platform_version\n"
+    "file=revision=/sys/devices/soc0/revision\n"
+    "file=machine=/sys/devices/soc0/machine\n"
+    "file=family=/sys/devices/soc0/family\n"
+    "file=input=json.lst\n"
+    "dir=config=/vendor/etc/sensors/config\n"
+    "dir=output=/mnt/vendor/persist/sensors/registry/registry\n";
+
+static bool isSnsRegConfigPath(const char *path)
+{
+    if (!path) return false;
+    return strcmp(path, "/vendor/etc/sensors/sns_reg_config") == 0 ||
+           strcmp(path, "/etc/sensors/sns_reg_config") == 0 ||
+           strcmp(path, "sns_reg_config") == 0;
+}
+
+static bool vfsFileIsJsonCache(void *vh, uint64_t sz)
+{
+    if (!vh || sz == 0u) return true;
+    uint8_t head[16] = {};
+    const size_t n = (sz < sizeof(head)) ? static_cast<size_t>(sz) : sizeof(head);
+    if (x1e_adsp_fw_read(vh, 0u, head, n) != 0)
+        return true;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t c = head[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        return c == '{';
+    }
+    return true;
+}
+
 static bool mapSensorRoPath(const char *path, char *hostOut, size_t cap, bool useConfigSubdir = false)
 {
     const char *rel = nullptr;
@@ -519,12 +557,18 @@ static int opsOpenFile(void *, const char *path, const char *mode)
     // 3. Read-only VFS mapped to /private/var/firmware/.../sensors/ (flat or sensors/config/)
     char hostPath[256];
     if (!wantWrite) {
+        const bool isRegCfg = isSnsRegConfigPath(path);
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!mapSensorRoPath(path, hostPath, sizeof(hostPath), attempt == 1))
                 break;
             void *vh = nullptr;
             uint64_t sz = 0;
             if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+                if (isRegCfg && vfsFileIsJsonCache(vh, sz)) {
+                    x1e_adsp_fw_close(vh);
+                    IOLog("[x1e-fastrpc] Ignoring JSON-cache sns_reg_config on disk; serving directive fallback\n");
+                    break;
+                }
                 int fd = allocFdSlot();
                 if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
                 gFrpc.fds[fd].kind = 1u;
@@ -533,6 +577,15 @@ static int opsOpenFile(void *, const char *path, const char *mode)
                 gFrpc.opensOk++;
                 return fd;
             }
+        }
+        if (isRegCfg) {
+            int fd = allocFdSlot();
+            if (fd < 0) return -1;
+            gFrpc.fds[fd].kind = 2u;
+            gFrpc.fds[fd].constPtr = reinterpret_cast<const uint8_t *>(kDefaultSnsRegConfig);
+            gFrpc.fds[fd].size = strlen(kDefaultSnsRegConfig);
+            gFrpc.opensOk++;
+            return fd;
         }
     }
 
@@ -786,18 +839,28 @@ static int opsStatPath(void *, const char *path, X1EFrpcStat *outSt)
         return -1;
     }
     char hostPath[256];
+    const bool isRegCfg = isSnsRegConfigPath(path);
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!mapSensorRoPath(path, hostPath, sizeof(hostPath), attempt == 1))
             break;
         void *vh = nullptr;
         uint64_t sz = 0;
         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+            const bool badJson = isRegCfg && vfsFileIsJsonCache(vh, sz);
             x1e_adsp_fw_close(vh);
+            if (badJson)
+                break;
             outSt->size = sz;
             outSt->mode = 0100444u;
             outSt->ino = 50u;
             return 0;
         }
+    }
+    if (isRegCfg) {
+        outSt->size = strlen(kDefaultSnsRegConfig);
+        outSt->mode = 0100444u;
+        outSt->ino = 51u;
+        return 0;
     }
     return -1;
 }

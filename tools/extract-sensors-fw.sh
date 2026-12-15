@@ -159,14 +159,45 @@ def record_json(p: Path) -> None:
     if prev is None or score_candidate(p) > score_candidate(prev):
         json_by_name[key] = p
 
+DEFAULT_SNS_REG_CONFIG = (
+    "version=1\n"
+    "file=hw_platform=/sys/devices/soc0/hw_platform\n"
+    "file=soc_id=/sys/devices/soc0/soc_id\n"
+    "file=platform_subtype=/sys/devices/soc0/platform_subtype\n"
+    "file=platform_subtype_id=/sys/devices/soc0/platform_subtype_id\n"
+    "file=platform_version=/sys/devices/soc0/platform_version\n"
+    "file=revision=/sys/devices/soc0/revision\n"
+    "file=machine=/sys/devices/soc0/machine\n"
+    "file=family=/sys/devices/soc0/family\n"
+    "file=input=json.lst\n"
+    "dir=config=/vendor/etc/sensors/config\n"
+    "dir=output=/mnt/vendor/persist/sensors/registry/registry\n"
+)
+
+def is_directive_reg_config(p: Path) -> bool:
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return False
+    stripped = raw.lstrip()
+    # Windows persists a JSON cache named sns_reg_config (starts with '{');
+    # ADSP sns_registry_parser.c requires line-oriented directive syntax (version=/file=/dir=).
+    if not stripped or stripped.startswith(b"{"):
+        return False
+    return (b"dir=" in raw or b"file=" in raw) and b"=" in raw
+
 # Pass 1: find sns_reg_config directories first
 for root in roots:
     for dirpath, _dirnames, filenames in os.walk(root):
         dp = Path(dirpath)
         for fn in filenames:
             if fn.lower() == "sns_reg_config":
-                reg_configs.append(dp / fn)
+                cand = dp / fn
                 reg_config_dirs.add(dp)
+                if is_directive_reg_config(cand):
+                    reg_configs.append(cand)
+                else:
+                    print(f"  [SKIP] Ignoring JSON-cache sns_reg_config: {cand}")
 
 # Pass 2: collect all JSONs next to sns_reg_config + Qualcomm sensor JSONs elsewhere
 for root in roots:
@@ -251,9 +282,11 @@ written_jsons: list[str] = []
 if best_reg_cfg is not None:
     raw = best_reg_cfg.read_bytes().replace(b"\r\n", b"\n")
     (out_dir / "sns_reg_config").write_bytes(raw)
-    print(f"\nWrote {out_dir / 'sns_reg_config'} ({len(raw)} bytes)")
+    print(f"\nWrote {out_dir / 'sns_reg_config'} ({len(raw)} bytes, from {best_reg_cfg})")
 else:
-    print("\nWARNING: sns_reg_config was not found; sns_registry may require it.")
+    raw = DEFAULT_SNS_REG_CONFIG.encode("utf-8")
+    (out_dir / "sns_reg_config").write_bytes(raw)
+    print(f"\nGenerated standard directive {out_dir / 'sns_reg_config'} ({len(raw)} bytes)")
 
 for name in sorted(json_by_name):
     src = json_by_name[name]
