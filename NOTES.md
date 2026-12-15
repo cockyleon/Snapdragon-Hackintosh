@@ -21,7 +21,7 @@
 | `4592f78` | UEFI 启动参数（均衡功耗/性能） | `config/unixnu.toml` | `macos` / `macos-dp` 默认启用 `x1e-cpufreq=4`、`x1e-gpu-slumber=1`，移除 `x1e-ddr-bw-floor=1`，设置 `x1e-gpu-dcvs-swap-opp=3`（550 MHz）、`x1e-gpu-anim-opp=4`（687 MHz）；全部启动项 `k27-deny-exec` 补充 `/usr/libexec/PerfPowerServices` | ⏳ **待实机验证**<br>独立配置提交，可先通过 `sysctl` 在线微调再决定是否调整默认值 | `git revert 4592f78` |
 | `e61e2b9` | EC 风扇读数（I2C5 总线自愈） | `tools/stage1-kc/native-display/X1EYogaEC.h`<br>`tools/stage1-kc/native-display/test_yoga_ec.cpp` | 修正 GENI `kCtrlCancel`（bit 0→bit 2）与 `kIrqCmdCancel/Abort/BusProto/ArbLost/Overrun/FIFO` 位定义，新增 `I2C_STOP_ON_BUS`（opcode=7）释放被 `STOP_STRETCH` 锁住的 EC 总线 + 排空 RX FIFO + 瞬态出错自动重试 1 次，根治 `debug.x1e_ec_fan` 卡死在 `-4`（`irq=0x20000002`） | 🧪 **待重编上机**<br>`test_yoga_ec.cpp`（UBSan）`ALL PASSED`；尚未重编 KC 部署实机 | `git revert e61e2b9` |
 | `3985f14` | 自动亮度与原彩显示（TCS3701 / FastRPC / QMI_SNS） | `tools/stage1-kc/native-display/X1EFastRpcCore.{h,c}`<br>`tools/stage1-kc/native-display/X1EFastRpcStd.h`<br>`tools/stage1-kc/native-display/X1ESensors.h`<br>`tools/stage1-kc/native-display/X1EAmbientLight.h`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp`<br>`tools/stage1-kc/native-display/test_fastrpc_sensors.cpp`<br>`tools/extract-sensors-fw.sh`<br>`tools/macos/check-als.sh` | 修正 `apps_std_fgets` 4 字节偏移错位并补齐 `rewind/ferror/clearerr/fsync/rmdir/ftrunc`；双 1 MiB 槽位按 `ctx` 路由回包并修正 FastRPC 反向监听器握手顺序（`init2 → 并发 next2 → open+register` 持久句柄）；分离 ALS/Color QRTR 端口、`register_updates=true`、按 `STREAM_TYPE` 保留 `ON_CHANGE` 并纯整数融合 lux+CCT/xy；ADSP 上线自动拉起 FastRPC+QMI_SNS 且无锁异步投递 HID；新增提取与诊断工具 | 🧪 **待重编上机**<br>`test_fastrpc_sensors.cpp`（UBSan）与模拟 XNU 严格编译检查均通过；待 Linux 重编 KC 并提取 Windows 传感器 JSON 后上机实测 | `git revert 3985f14` |
-| 本地工作区 | 内置摄像头（CAMSS + OV02C10 + CMIOExtension） | `tools/stage1-kc/native-camera/*`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp` | 净室实现 Lenovo Yoga Slim 7x 内置 MIPI CSI-2 摄像头完整驱动栈：内核侧 `X1ECamera` IOService（RPMh VRM PM8010/PMIC 供电、GCC/CAMCC Lucid OLE PLL0 + `TITAN_TOP_GDSC`、TLMM 引脚复用、CCI1 I2C 轮询驱动 OV02C10 1928×1092@30fps 2-lane RAW10、CSIPHY4 + CSID_LITE0 + VFE_LITE0 RDI0 + Apps SMMU 8-SID 上下文页表、4 槽共享环形缓冲、惰性启动不干扰引导）；用户态侧 ARM64 SoftISP（`-O3` 实测单核 **7.79 ms/帧 / 128.3 FPS**，含 OBC、GRBG 去马赛克、Grey-World AWB、AE/AGC、CCM、sRGB Gamma、NV12/BGRA）与 macOS `X1ECamera.systemextension`（universal `arm64+arm64e`）及 `x1e-cam-tool` | 🧪 **待重编 KC 上机验证**<br>`test_camera_engine.cpp`（UBSan）、`X1ECameraEngine.h` 模拟 IOKit `-Wall -Wextra -Werror` 语法检查、`test_soft_isp.cpp`（UBSan + Oryon 实测）与 macOS universal 构建全部通过 | 按文件回退 |
+| `8314728` | 内置摄像头（CAMSS + OV02C10 + CMIOExtension） | `tools/stage1-kc/native-camera/*`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp` | 净室实现 Lenovo Yoga Slim 7x 内置 MIPI CSI-2 摄像头完整驱动栈：内核侧 `X1ECamera` IOService（RPMh VRM PM8010/PMIC 供电、GCC/CAMCC Lucid OLE PLL0 + `TITAN_TOP_GDSC`、TLMM 引脚复用、CCI1 I2C 轮询驱动 OV02C10 1928×1092@30fps 2-lane RAW10、CSIPHY4 + CSID_LITE0 + VFE_LITE0 RDI0 + Apps SMMU 8-SID 上下文页表、4 槽共享环形缓冲、惰性启动不干扰引导）；用户态侧 ARM64 SoftISP（`-O3` 实测单核 **7.79 ms/帧 / 128.3 FPS**，含 OBC、GRBG 去马赛克、Grey-World AWB、AE/AGC、CCM、sRGB Gamma、NV12/BGRA）与 macOS `X1ECamera.systemextension`（universal `arm64+arm64e`）及 `x1e-cam-tool` | 🧪 **未实机验证（待重编 KC 上机）**<br>`test_camera_engine.cpp`（UBSan）、`X1ECameraEngine.h` 模拟 IOKit `-Wall -Wextra -Werror` 语法检查、`test_soft_isp.cpp`（UBSan + Oryon 实测）与 macOS universal 构建全部通过；尚未上机实测 | `git revert 8314728` |
 
 ---
 
@@ -64,7 +64,10 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 
 ---
 
-## 二点五、内置摄像头（OV02C10 + CAMSS）上机分步验收流程
+## 二点五、内置摄像头（OV02C10 + CAMSS）上机分步验收流程（未实机验证）
+
+> [!WARNING]
+> **本特性尚未在实机新 KC 上验证**：目前仅完成了宿主机 UBSan 单测、模拟 IOKit 严格编译检查、Oryon 用户态 SoftISP 基准实测（7.79 ms/帧，128.3 FPS）与 macOS universal 扩展构建。详细架构与文件说明见 `tools/stage1-kc/native-camera/README.md`。
 
 联想 Yoga Slim 7x（83ED）内置摄像头并非 USB UVC，而是挂载在 Qualcomm CAMSS 上的 MIPI CSI-2 传感器（**OmniVision OV02C10**，`cci1_i2c1` 地址 `0x36`，`CSIPHY4` 2-lane 400 MHz，复位 `TLMM GPIO 237`，`MCLK4` 在 `GPIO 100`，电源由 PM8010 `ldom4/ldom7/ldom2` 与 PMIC `ldoc2/ldoc1` 通过 RPMh VRM 控制）。内核侧已设计为**惰性启动**（引导阶段不触碰任何 CAMCC/CAMSS MMIO，可通过 `x1e-cam=0` 完全禁用）。
 

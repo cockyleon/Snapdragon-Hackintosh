@@ -45,6 +45,7 @@
 | `native-bt/` | X1EBluetooth | GENI UART + QCA 藍牙、`/dev/cu.BLTH`、H4 |
 | `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire，以及配套的 CoreAudio HAL 外掛 |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 硬體編解碼 + VideoToolbox 常駐程式 |
+| `native-camera/` | X1ECamera | 實驗性（尚未實機驗證）：CAMSS + CCI1 + OV02C10（MIPI RAW10），以及使用者空間 ARM64 SoftISP + CoreMediaIO Camera Extension |
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 與平台替身 |
 
 GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU/NativeMetal（MIT）與 Mesa 編譯器，修補見 `tools/stage4-native-metal/`。

@@ -66,6 +66,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | 外接顯示器（USB-C DP） | ✅ | 3 個 USB-C 埠都能輸出，最高 2560×1600 144 Hz；鏡像或延伸桌面，60 / 120 / 144 Hz 切換，10 檔 HiDPI |
 | 一線通觸控顯示器 | ✅ | 一條 USB-C 線同時傳輸畫面、觸控與 USB，觸控綁定外接螢幕，最多 10 指（實測 CYS 2560×1600 觸控螢幕） |
 | Thunderbolt / USB4 通道 | 🔧 | 除錯中 |
+| 內建攝影機（OV02C10 / CAMSS） | ⏳ | 實驗性實作（待重編 KC 上機驗證，尚未實機驗證；見 `tools/stage1-kc/native-camera/README.md`） |
 | 睡眠與喚醒 | ⏳ | 待驗證 |
 | iPhone 鏡像輸出 / 並行 / 接力 | ⏳ | 待驗證 |
 

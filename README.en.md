@@ -66,6 +66,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | External display (USB-C DP) | ✅ | All 3 USB-C ports, up to 2560×1600 144 Hz; mirror or extend, 60 / 120 / 144 Hz switching, 10 HiDPI scales |
 | Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
 | Thunderbolt / USB4 tunneling | 🔧 | In progress |
+| Built-in camera (OV02C10 / CAMSS) | ⏳ | Experimental implementation (not yet verified on hardware; see `tools/stage1-kc/native-camera/README.md`) |
 | Sleep and wake | ⏳ | Not yet verified |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 

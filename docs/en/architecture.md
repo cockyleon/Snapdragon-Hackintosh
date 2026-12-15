@@ -45,6 +45,7 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-bt/` | X1EBluetooth | GENI UART + QCA Bluetooth, `/dev/cu.BLTH`, H4 |
 | `native-audio/` | X1EAudio | ADSP AudioReach, SoundWire, and the matching CoreAudio HAL plugin |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 hardware encode/decode + VideoToolbox daemon |
+| `native-camera/` | X1ECamera | Experimental (unverified on hardware): CAMSS + CCI1 + OV02C10 (MIPI RAW10) + userspace ARM64 SoftISP & CoreMediaIO Camera Extension |
 | `native-aes/` | X1ESoftwareAES, X1EEAN | AES and platform stand-ins |
 
 The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/`.
