@@ -25,6 +25,7 @@
 #include <libkern/OSByteOrder.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include "../native-aes/X1EEanStore.h"
 
 extern "C" {
 extern char x1e_klog_early[16384];
@@ -199,6 +200,9 @@ public:
     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override;
     IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
                               IOStorageAttributes *attributes, IOStorageCompletion *completion) override;
+    using IOBlockStorageDevice::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                  void *param1, void *param2, void *param3, void *param4) override;
 
 private:
     Mapping bar_;
@@ -227,6 +231,10 @@ private:
     static void publishAfterBSD(void *arg, wait_result_t);
     static void logTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void panicFlushLog(void);
+    static int eanReadSlotThunk(void *ctx, uint32_t slot, void *buf, uint32_t len);
+    static int eanWriteSlotThunk(void *ctx, uint32_t slot, const void *buf, uint32_t len);
+    int read_ean_slot(uint32_t slot, void *buf, uint32_t len);
+    int write_ean_slot(uint32_t slot, const void *buf, uint32_t len);
     void setup_klog_ring();
     void flush_klog(bool panic_ctx);
     IOWorkLoop *log_wl_ = nullptr;
@@ -268,9 +276,11 @@ X1ENVMeBlock *X1ENVMeBlock::s_instance_ = nullptr;
 
 namespace {
 constexpr uint64_t kLogRingFirstLba = X1E_NVME_LOG_RING_LBA;  // last 1 MiB of the iSC partition (tail slack after the 500 MiB container)
-constexpr uint32_t kLogRingTotalBytes = 512 * 1024;   // 1024 LBAs = 512 KiB
+constexpr uint32_t kLogRingTotalBytes = 512 * 1024;   // 1024 LBAs = 512 KiB (first half)
 constexpr uint32_t kLogRingHdrBytes = 64;
 constexpr uint32_t kLogRingBodyCap = kLogRingTotalBytes - kLogRingHdrBytes;
+constexpr uint64_t kEanFirstLba = kLogRingFirstLba + 1024;    // second half of 1 MiB iSC tail slack: 2 x 256 KiB A/B slots
+constexpr uint32_t kEanSlotLbas = kX1EEanSlotBytes / 512;     // 512 LBAs = 256 KiB per slot
 } // namespace
 
 void
@@ -605,6 +615,7 @@ X1ENVMeBlock::discover_apfs_write_whitelist()
     constexpr uint64_t kSafeGapLast  = X1E_NVME_SAFE_LAST;
     static_assert(kSafeGapFirst < kSafeGapLast, "X1E_NVME_SAFE_FIRST must be below X1E_NVME_SAFE_LAST");
     static_assert(kLogRingFirstLba >= kSafeGapFirst && kLogRingFirstLba + 1024 - 1 <= kSafeGapLast, "log ring must sit inside the safe gap");
+    static_assert(kEanFirstLba >= kSafeGapFirst && kEanFirstLba + kEanSlotLbas * kX1EEanNumSlots - 1 <= kSafeGapLast, "EAN A/B store must sit inside the safe gap");
 
     if (block_size_ != 512) {
         return;
@@ -877,6 +888,7 @@ X1ENVMeBlock::start(IOService *provider)
         return false;
     }
     setup_klog_ring();
+    publishResource("X1ENVMeRaw", this);
 
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
@@ -908,6 +920,111 @@ X1ENVMeBlock::start(IOService *provider)
         registerService();
     }
     return true;
+}
+
+int
+X1ENVMeBlock::eanReadSlotThunk(void *ctx, uint32_t slot, void *buf, uint32_t len)
+{
+    auto *self = static_cast<X1ENVMeBlock *>(ctx);
+    return self ? self->read_ean_slot(slot, buf, len) : -1;
+}
+
+int
+X1ENVMeBlock::eanWriteSlotThunk(void *ctx, uint32_t slot, const void *buf, uint32_t len)
+{
+    auto *self = static_cast<X1ENVMeBlock *>(ctx);
+    return self ? self->write_ean_slot(slot, buf, len) : -1;
+}
+
+int
+X1ENVMeBlock::read_ean_slot(uint32_t slot, void *buf, uint32_t len)
+{
+    if (slot >= kX1EEanNumSlots || !buf || len != kX1EEanSlotBytes || block_size_ != 512 || !io_lock_) {
+        return -1;
+    }
+    const uint64_t base_lba = kEanFirstLba + (uint64_t)slot * kEanSlotLbas;
+    const uint32_t max_chunk_blks = (uint32_t)(kBounceBytes / block_size_);
+    uint8_t *dst = static_cast<uint8_t *>(buf);
+
+    IOLockLock(io_lock_);
+    const uint32_t csts = bar_.r32(kCSTS);
+    if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
+        IOLockUnlock(io_lock_);
+        return -3;
+    }
+    int rc = 0;
+    uint32_t done_blks = 0;
+    while (done_blks < kEanSlotLbas) {
+        const uint32_t chunk = (kEanSlotLbas - done_blks < max_chunk_blks) ? (kEanSlotLbas - done_blks) : max_chunk_blks;
+        const uint32_t bytes = chunk * (uint32_t)block_size_;
+        rc = rw_blocks_locked(false, base_lba + done_blks, chunk);
+        if (rc != 0) {
+            break;
+        }
+        memcpy(dst + (size_t)done_blks * block_size_, bounce_.va, bytes);
+        done_blks += chunk;
+    }
+    IOLockUnlock(io_lock_);
+    return rc;
+}
+
+int
+X1ENVMeBlock::write_ean_slot(uint32_t slot, const void *buf, uint32_t len)
+{
+    if (slot >= kX1EEanNumSlots || !buf || len != kX1EEanSlotBytes || block_size_ != 512 || !io_lock_) {
+        return -1;
+    }
+    const uint64_t base_lba = kEanFirstLba + (uint64_t)slot * kEanSlotLbas;
+    if (!is_write_allowed(base_lba, kEanSlotLbas)) {
+        return -2;
+    }
+    const uint32_t max_chunk_blks = (uint32_t)(kBounceBytes / block_size_);
+    const uint8_t *src = static_cast<const uint8_t *>(buf);
+
+    IOLockLock(io_lock_);
+    const uint32_t csts = bar_.r32(kCSTS);
+    if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
+        IOLockUnlock(io_lock_);
+        return -3;
+    }
+    int rc = 0;
+    uint32_t done_blks = 0;
+    while (done_blks < kEanSlotLbas) {
+        const uint32_t chunk = (kEanSlotLbas - done_blks < max_chunk_blks) ? (kEanSlotLbas - done_blks) : max_chunk_blks;
+        const uint32_t bytes = chunk * (uint32_t)block_size_;
+        memcpy(bounce_.va, src + (size_t)done_blks * block_size_, bytes);
+        rc = rw_blocks_locked(true, base_lba + done_blks, chunk);
+        if (rc != 0) {
+            break;
+        }
+        done_blks += chunk;
+    }
+    if (rc == 0) {
+        SQE fl = {};
+        fl.cdw0 = 0x00; // NVMe Flush
+        fl.nsid = 1;
+        rc = submit(io_, fl, nullptr);
+    }
+    IOLockUnlock(io_lock_);
+    return rc;
+}
+
+IOReturn
+X1ENVMeBlock::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                   void *param1, void *param2, void *param3, void *param4)
+{
+    if (functionName && functionName->isEqualTo(kX1ENvmeEanIoFunction)) {
+        auto *ops = static_cast<X1ENvmeEanOps *>(param1);
+        if (!ops) {
+            return kIOReturnBadArgument;
+        }
+        ops->ctx = this;
+        ops->read_slot = &X1ENVMeBlock::eanReadSlotThunk;
+        ops->write_slot = &X1ENVMeBlock::eanWriteSlotThunk;
+        ops->writable = is_write_allowed(kEanFirstLba, kEanSlotLbas * kX1EEanNumSlots);
+        return kIOReturnSuccess;
+    }
+    return IOBlockStorageDevice::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
 
 void

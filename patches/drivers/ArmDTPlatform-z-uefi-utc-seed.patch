@@ -1,0 +1,23 @@
+--- a/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -164,6 +164,20 @@
+     IOLog ("ArmDTPlatform: /chosen does not supply a usable CHRP NVRAM proxy\n");
+     return false;
+   }
++  if (IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane)) {
++    OSData *utcData = OSDynamicCast (OSData, chosen->getProperty ("darwinboot-utc-time"));
++    if (utcData != nullptr && utcData->getLength () == sizeof (uint64_t)) {
++      uint64_t utc = 0;
++      memcpy (&utc, utcData->getBytesNoCopy (), sizeof (utc));
++      if (utc >= 1767225600ULL && utc < 4102444800ULL) {
++        fClockBaseSecs = static_cast<long> (utc);
++        fClockBaseAbs = mach_absolute_time ();
++        IOLog ("ArmDTPlatform: seeded wall clock from UEFI RTC utc=%llu\n",
++               static_cast<unsigned long long> (utc));
++      }
++    }
++    chosen->release ();
++  }
+   unsigned platformStage = 0;
+   PE_parse_boot_argn ("sheng-platform-stage", &platformStage, sizeof (platformStage));
+   if (platformStage == 1) {

@@ -161,6 +161,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ("dram-vendor", cstr("Samsung")),
         ("darwinboot-memory-size", u64(window_bytes)),
         ("darwinboot-memory-outside", bytes(16 * 16)),
+        ("darwinboot-utc-time", u64(0)),
         *empty_nvram_proxy(),
         ("debug-enabled", u32(1)),
         ("chip-id", u32(0xfe00)),

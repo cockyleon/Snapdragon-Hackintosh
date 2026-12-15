@@ -421,7 +421,7 @@ compile_obj(ean_src, ean_obj)
             "CFBundleIdentifier": "com.x1e.driver.EAN",
             "IOClass": "X1EEAN",
             "IOProviderClass": "IOResources",
-            "IOResourceMatch": "IOKit",
+            "IOResourceMatch": "X1ENVMeRaw",
             "IOMatchCategory": "X1EEAN"
         }
     }

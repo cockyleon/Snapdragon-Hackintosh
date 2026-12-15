@@ -466,6 +466,7 @@ public:
     bool fIsAwdl = false;
 
     const char *getNamePrefix() const override { return fIsAwdl ? "awdl" : "en"; }
+    bool isPrimaryInterface() const override { return !fIsAwdl && getUnitNumber() == 0; }
 
     SInt32 performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1) override
     {
@@ -681,6 +682,7 @@ bool X1EEthernet::start(IOService *provider)
     setProperty(kIOBuiltin, true);
     setProperty("IOClassNameOverride", "IO80211Controller"); // W6: macOS takes en0/awdl0 for its Wi-Fi/P2P ports
     fInterface->setProperty(kIOBuiltin, true);
+    fInterface->setProperty(kIOPrimaryInterface, !fIsAwdl);
     fInterface->setProperty("IOModel", fIsAwdl ? "Qualcomm WCN7850 AWDL" : "Qualcomm WCN7850 Wi-Fi");
     if (fIsAwdl) {
         fInterface->setProperty("IOClassNameOverride", "IO80211P2PInterface");

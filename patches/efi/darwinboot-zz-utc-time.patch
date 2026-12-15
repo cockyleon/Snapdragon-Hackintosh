@@ -1,0 +1,154 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -6,6 +6,7 @@
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+ #include <Guid/HobList.h>
+@@ -286,7 +287,7 @@
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset, UINTN *UtcTimeOffset)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -301,6 +302,7 @@
+   UINTN  ExcludedCandidate;
+   UINTN  ExcludedLength;
+   UINTN  InputsCandidate;
++  UINTN  UtcCandidate;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -314,6 +316,7 @@
+   ExcludedCandidate = MAX_UINTN;
+   ExcludedLength = 0;
+   InputsCandidate = MAX_UINTN;
++  UtcCandidate = MAX_UINTN;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+   Children = U32 (Data + *Offset + 4);
+@@ -368,6 +371,11 @@
+           !IsZeroBuffer (Data + *Offset, Length)) { return FALSE; }
+       InputsCandidate = *Offset;
+     }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-utc-time") == 0) {
++      if ((UtcCandidate != MAX_UINTN) || (Length != 8) ||
++          !IsZeroBuffer (Data + *Offset, Length)) { return FALSE; }
++      UtcCandidate = *Offset;
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -406,14 +414,53 @@
+     if ((Path != 1) || (*InputsOffset != MAX_UINTN)) { return FALSE; }
+     *InputsOffset = InputsCandidate;
+   }
++  if (UtcCandidate != MAX_UINTN) {
++    if ((Path != 1) || (*UtcTimeOffset != MAX_UINTN)) { return FALSE; }
++    *UtcTimeOffset = UtcCandidate;
++  }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset, UtcTimeOffset)) { return FALSE; }
+   }
+   return TRUE;
+ }
+ 
+ STATIC
++UINT64
++EfiTimeToUnixEpoch (CONST EFI_TIME *T)
++{
++  INT64  Y;
++  UINT64 M;
++  INT64  Era;
++  UINT64 Yoe;
++  UINT64 Doy;
++  UINT64 Doe;
++  INT64  Days;
++  INT64  Secs;
++
++  if ((T == NULL) || (T->Year < 2026) || (T->Year >= 2100) ||
++      (T->Month < 1) || (T->Month > 12) || (T->Day < 1) || (T->Day > 31) ||
++      (T->Hour > 23) || (T->Minute > 59) || (T->Second > 59)) {
++    return 0;
++  }
++  Y = (INT64)T->Year - (T->Month <= 2 ? 1 : 0);
++  M = (UINT64)T->Month;
++  Era = (Y >= 0 ? Y : Y - 399) / 400;
++  Yoe = (UINT64)(Y - Era * 400);
++  Doy = (153 * (M > 2 ? M - 3 : M + 9) + 2) / 5 + (UINT64)T->Day - 1;
++  Doe = Yoe * 365 + Yoe / 4 - Yoe / 100 + Doy;
++  Days = Era * 146097 + (INT64)Doe - 719468;
++  Secs = Days * 86400 + (INT64)T->Hour * 3600 + (INT64)T->Minute * 60 + (INT64)T->Second;
++  if ((T->TimeZone >= -1440) && (T->TimeZone <= 1440)) {
++    Secs += (INT64)T->TimeZone * 60;
++  }
++  if (Secs < 1767225600LL) {
++    return 0;
++  }
++  return (UINT64)Secs;
++}
++
++STATIC
+ BOOLEAN
+ ValidTrustCaches (CONST UINT8 *Data, UINTN Size)
+ {
+@@ -860,6 +907,7 @@
+   UINT64                          Allocated;
+   UINT64                          Cursor;
+   UINTN                           InputsOffset;
++  UINTN                           UtcTimeOffset;
+   UINTN                           OutsideOffset;
+   UINTN                           OutsideCapacity;
+   UINTN                           OutsideCount;
+@@ -928,10 +976,11 @@
+   ExcludedOffset = MAX_UINTN;
+   ExcludedCapacity = 0;
+   InputsOffset = MAX_UINTN;
++  UtcTimeOffset = MAX_UINTN;
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset, &UtcTimeOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -1066,6 +1115,20 @@
+   FreePool (TreePath); TreePath = NULL;
+   Root->Close (Root); Root = NULL;
+   // Every file is read; the block device is asked once more, and only for a tree that wants the record.
++  if (UtcTimeOffset != MAX_UINTN) {
++    EFI_TIME Now;
++    UINT64   Epoch;
++    if ((gRT != NULL) && !EFI_ERROR (gRT->GetTime (&Now, NULL))) {
++      Epoch = EfiTimeToUnixEpoch (&Now);
++      if (Epoch != 0) {
++        WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + UtcTimeOffset), Epoch);
++        Print (L"DARWINBOOT: UEFI RTC %04u-%02u-%02u %02u:%02u:%02u tz=%d -> utc=%lu\n",
++               (UINT32)Now.Year, (UINT32)Now.Month, (UINT32)Now.Day,
++               (UINT32)Now.Hour, (UINT32)Now.Minute, (UINT32)Now.Second,
++               (INT32)Now.TimeZone, Epoch);
++      }
++    }
++  }
+   if (InputsOffset != MAX_UINTN) { LocateInputs (Request, Inputs); }
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -28,6 +28,7 @@
+   MemoryAllocationLib
+   PrintLib
+   UefiBootServicesTableLib
++  UefiRuntimeServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
+ 
