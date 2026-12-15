@@ -22,6 +22,7 @@
 | `e61e2b9` | EC 风扇读数（I2C5 总线自愈） | `tools/stage1-kc/native-display/X1EYogaEC.h`<br>`tools/stage1-kc/native-display/test_yoga_ec.cpp` | 修正 GENI `kCtrlCancel`（bit 0→bit 2）与 `kIrqCmdCancel/Abort/BusProto/ArbLost/Overrun/FIFO` 位定义，新增 `I2C_STOP_ON_BUS`（opcode=7）释放被 `STOP_STRETCH` 锁住的 EC 总线 + 排空 RX FIFO + 瞬态出错自动重试 1 次，根治 `debug.x1e_ec_fan` 卡死在 `-4`（`irq=0x20000002`） | 🧪 **待重编上机**<br>`test_yoga_ec.cpp`（UBSan）`ALL PASSED`；尚未重编 KC 部署实机 | `git revert e61e2b9` |
 | `3985f14` | 自动亮度与原彩显示（TCS3701 / FastRPC / QMI_SNS） | `tools/stage1-kc/native-display/X1EFastRpcCore.{h,c}`<br>`tools/stage1-kc/native-display/X1EFastRpcStd.h`<br>`tools/stage1-kc/native-display/X1ESensors.h`<br>`tools/stage1-kc/native-display/X1EAmbientLight.h`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp`<br>`tools/stage1-kc/native-display/test_fastrpc_sensors.cpp`<br>`tools/extract-sensors-fw.sh`<br>`tools/macos/check-als.sh` | 修正 `apps_std_fgets` 4 字节偏移错位并补齐 `rewind/ferror/clearerr/fsync/rmdir/ftrunc`；双 1 MiB 槽位按 `ctx` 路由回包并修正 FastRPC 反向监听器握手顺序（`init2 → 并发 next2 → open+register` 持久句柄）；分离 ALS/Color QRTR 端口、`register_updates=true`、按 `STREAM_TYPE` 保留 `ON_CHANGE` 并纯整数融合 lux+CCT/xy；ADSP 上线自动拉起 FastRPC+QMI_SNS 且无锁异步投递 HID；新增提取与诊断工具 | 🧪 **待重编上机**<br>`test_fastrpc_sensors.cpp`（UBSan）与模拟 XNU 严格编译检查均通过；待 Linux 重编 KC 并提取 Windows 传感器 JSON 后上机实测 | `git revert 3985f14` |
 | `8314728` | 内置摄像头（CAMSS + OV02C10 + CMIOExtension） | `tools/stage1-kc/native-camera/*`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp` | 净室实现 Lenovo Yoga Slim 7x 内置 MIPI CSI-2 摄像头完整驱动栈：内核侧 `X1ECamera` IOService（RPMh VRM PM8010/PMIC 供电、GCC/CAMCC Lucid OLE PLL0 + `TITAN_TOP_GDSC`、TLMM 引脚复用、CCI1 I2C 轮询驱动 OV02C10 1928×1092@30fps 2-lane RAW10、CSIPHY4 + CSID_LITE0 + VFE_LITE0 RDI0 + Apps SMMU 8-SID 上下文页表、4 槽共享环形缓冲、惰性启动不干扰引导）；用户态侧 ARM64 SoftISP（`-O3` 实测单核 **7.79 ms/帧 / 128.3 FPS**，含 OBC、GRBG 去马赛克、Grey-World AWB、AE/AGC、CCM、sRGB Gamma、NV12/BGRA）与 macOS `X1ECamera.systemextension`（universal `arm64+arm64e`）及 `x1e-cam-tool` | 🧪 **未实机验证（待重编 KC 上机）**<br>`test_camera_engine.cpp`（UBSan）、`X1ECameraEngine.h` 模拟 IOKit `-Wall -Wextra -Werror` 语法检查、`test_soft_isp.cpp`（UBSan + Oryon 实测）与 macOS universal 构建全部通过；尚未上机实测 | `git revert 8314728` |
+| `0b98456` | 合盖标准苹果息屏与开盖亮屏（Clamshell / `x1e-lidd`） | `tools/stage1-kc/native-display/X1EClamshellPolicy.h`<br>`tools/stage1-kc/native-display/X1EPlatformShared.h`<br>`tools/stage1-kc/native-display/X1EBacklight.h`<br>`tools/stage1-kc/native-display/X1EGopDisplay.cpp`<br>`tools/stage1-kc/native-display/test_clamshell_policy.cpp`<br>`tools/stage1-kc/native-display/x1e-lidd.c`<br>`tools/stage1-kc/native-display/org.x1e.lidd.plist`<br>`tools/stage1-kc/native-input/SnapI2CHID.cpp`<br>`tools/stage1-kc/native-input/SnapI2CHID/bus.cpp` | 将 `IOPMrootDomain` 合盖上报与实验性 S2Idle（`x1e-sleep`）解耦，新增 `x1e-clamshell` 启动参数与 `debug.x1e_clamshell` sysctl（默认 `1`），在不开启 S2Idle 时由 `powerd` + `WindowServer` 原生驱动标准苹果合盖息屏与外接屏合盖模式，开盖时触发 `kIOPMClamshellOpened\|kIOPMSetValue` + `requestUserActive()` 亮屏；新增 `gX1EDisplayPowerOff` 门控与 `X1EBacklight` 双重检查消除息屏背光竞态；息屏期间 `x1eCpuGovTick` 屏蔽提频并放宽至 100 ms；`SnapI2CHIDBus::deliver` 在 `shared->lidClosed` 时释放按键并屏蔽内置键鼠/触屏防误触唤醒；配套用户态守护进程 `x1e-lidd` 在旧 KC 上立即实现标准苹果合盖息屏/开盖亮屏，检测到原生 `AppleClamshellState` 后自动让权 | ✅ / 🧪 **用户态已实测，内核待重编上机**<br>`test_clamshell_policy.cpp`（UBSan）`ALL PASS`；本机 macOS 27.3 实测 `x1e-lidd` 触发完整 `powerd`/`WindowServer`/`IOMFB` 标准息屏（9 ms，`brightness 24→0`）与唤醒（57 ms，`brightness 0→24`）；内核原生 `AppleClamshellState` 与 `SnapI2CHID` 屏蔽待重编 KC 验收 | `git revert 0b98456` |
 
 ---
 
@@ -157,6 +158,48 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
    tools/macos/check-als.sh --watch 15
    ```
    - 预期通过标准：`debug.x1e_fastrpc_status` 显示 `st=5 run=1 open=1 reg=1 ok>0`；`debug.x1e_sns_status` 显示 `als=1 color=1 alsEv>0`；`debug.x1e_als_status` 显示 `src=tcs3701_hw reports>0` 且遮挡/强光下 `lux`、`AggregatedLux` 与 `X1EBacklight` `Level` 联动变化。
+
+---
+
+## 二点七、合盖标准苹果息屏与开盖亮屏（Clamshell / `x1e-lidd`）
+
+### 实机诊断与根因（2026-12-15，macOS 27.3 `26C60`，旧内核 `2026-12-14 03:06`）
+
+1. **为什么之前合盖无响应（已实测）**：
+   - Lenovo Yoga Slim 7x 霍尔盖子开关位于 `TLMM GPIO 92`（`0x0F15C000`，低有效：`1=开盖，0=合盖`），内核已有只读 `debug.x1e_lid_open` 可实时读出状态；
+   - 但原版 `X1EGopDisplay.cpp` 的 `x1eLidPollTick()` 将 `IOPMrootDomain::receivePowerNotification(kIOPMEnableClamshell | ...)` 限制在 `if (x1e_sleep_enabled())` 内部，而默认 `unixnu.toml` 未启用实验性 S2Idle（`x1e-sleep=0`），导致 `IOPMrootDomain` 缺失 `AppleClamshellState`，`powerd` / `WindowServer` 完全收不到合盖与开盖事件。
+2. **标准苹果息屏链路确认（已实测）**：
+   - 通过 `powerd` → `WindowServer`（`SkyLight`）→ `IOMobileFramebuffer` → `XnuDisplay::do_power_state_change_gated()` 实测：息屏耗时 **9 ms**，依次完成 `Broadcast: Will Sleep`、`Display 1 commitBrightness sdr: 0`、`Display 1 setEnabled:0`、`set power state 0`（OLED eDP DPCD `0x0722=0` 纯黑 0 nit、DPU VBL/IRQ 暂停、`shared->displayOff=1` 触发 GPU Slumber）、`powerd` 切入 `PerfMode: Restricted` 与 `AppleVPKeyStore` 锁屏宽限期；唤醒耗时 **57 ms**，恢复原亮度并触发 CoreBrightness 淡入及锁屏界面。
+3. **两个配套隐患与修复**：
+   - **背光 WorkLoop 并发竞态**：息屏瞬间 `X1EBacklight::apply()` 若正在执行可能把旧亮度写回 DPCD `0x0722` 导致复亮 → 新增 `gX1EDisplayPowerOff` 门控与 `X1EBacklight::apply()` 双重检查彻底阻断；
+   - **合盖内置键鼠/触屏误触唤醒**：合盖后 Goodix 触摸屏或键盘误触会发送 `UserIsActive` 立刻唤醒屏幕 → `X1EPlatformShared` 新增零初始化 fail-open 字段 `lidClosed`，`SnapI2CHIDBus::deliver()` 在确认合盖后释放已按按键并丢弃内置 I2C-HID 上报（同时保持硬件 FIFO 排空不产生 IRQ 风暴，且不影响外接 USB/蓝牙外设）。
+
+### 两层方案：旧 KC 立即生效 + 新 KC 原生接管
+
+1. **当前旧 KC 立即使用（用户态守护进程 `x1e-lidd`，已实测）**：
+   ```bash
+   # 在 macOS 上编译（无需 sudo）
+   mkdir -p build/stage1-lid
+   clang -O2 -Wall -Wextra -Werror tools/stage1-kc/native-display/x1e-lidd.c \
+       -framework CoreFoundation -framework IOKit -o build/stage1-lid/x1e-lidd
+
+   # 查看当前状态（lid_open / kernel_clamshell / internal_display_on / brightness）
+   ./build/stage1-lid/x1e-lidd --status
+
+   # 单次测试标准苹果息屏与亮屏
+   ./build/stage1-lid/x1e-lidd --once-sleep && sleep 2 && ./build/stage1-lid/x1e-lidd --once-wake
+   ```
+   - 后台常驻方式：可按用户级 LaunchAgent 安装到 `~/Library/Application Support/x1e/x1e-lidd` + `~/Library/LaunchAgents/org.x1e.lidd.plist`，或按系统级 LaunchDaemon 安装到 `/usr/local/libexec/x1e-lidd` + `/Library/LaunchDaemons/org.x1e.lidd.plist`（仓库内已提供模板 `tools/stage1-kc/native-display/org.x1e.lidd.plist`）。
+   - `x1e-lidd` 默认在检测到外接显示器在线时跳过全局息屏（如需合盖同熄外屏可传 `--sleep-with-external`）；并在检测到新内核发布原生 `AppleClamshellState` 或开启 `debug.x1e_sleep_enable=1` 时**自动静默让权**，无需手动卸载。
+2. **新 KC 内核原生方案（Linux 重编部署后自动生效，待实机验证）**：
+   - 在 Linux 构建环境执行 `KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh && sudo bash tools/deploy-esp.sh` 并重启进入新 KC；
+   - 默认 `x1e-clamshell=1`（可通过启动参数 `x1e-clamshell=0` 或在线 `sysctl -w debug.x1e_clamshell=0` 动态关闭）；
+   - 验收命令：
+     ```bash
+     ioreg -r -c IOPMrootDomain -d 1 | grep -E "AppleClamshell|SleepDisabled"
+     sysctl debug.x1e_clamshell debug.x1e_lid_open debug.x1e_brightness
+     ```
+   - 预期结果：`IOPMrootDomain` 出现 `"AppleClamshellState" = No`，合盖时切为 `Yes` 并由 `powerd`/`WindowServer` 原生关闭内置 OLED（外接 USB-C 显示器+供电时自动进入标准苹果合盖模式），内置键盘/触控板/触屏被 `SnapI2CHID` 屏蔽不再误唤醒，掀盖立即亮屏。
 
 ---
 

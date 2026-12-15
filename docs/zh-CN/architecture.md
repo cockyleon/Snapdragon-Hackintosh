@@ -37,9 +37,9 @@
 | 目录 | 驱动 | 功能 |
 | --- | --- | --- |
 | `native-nvme/` | X1ENVMeBlock | NVMe 块设备、GPT 写入白名单、内核日志环、APFS 在线扩容 |
-| `native-display/` | X1EGopDisplay | DPU 扫描输出、90 Hz、HiDPI、PCC 色彩、10 bit、背光、环境光、电池、CPU 调频（含 `gov=3` 阶梯与 `gov=4` `schedutil`）、内存调频、Type-C DP |
+| `native-display/` | X1EGopDisplay | DPU 扫描输出、90 Hz、HiDPI、PCC 色彩、10 bit、背光、环境光、电池、合盖监测与标准苹果息屏（含用户态兜底 `x1e-lidd`）、CPU 调频（含 `gov=3` 阶梯与 `gov=4` `schedutil`）、内存调频、Type-C DP |
 | `native-gpu/` | X1EAdreno* | Adreno X1-85：GMU、CP 环、页表、抢占、DCVS、GMU Slumber、UBWC 扫描输出 |
-| `native-input/` | X1EI2CHID | GENI I²C + HID：键盘、精确式触控板、Goodix 触摸屏（基于 Snapintosh SnapI2CHID，MIT） |
+| `native-input/` | X1EI2CHID | GENI I²C + HID：键盘、精确式触控板、Goodix 触摸屏与合盖防误触屏蔽（基于 Snapintosh SnapI2CHID，MIT） |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
 | `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（独立构建的 GPL Ath12k 组件）、Apple80211 接口、AWDL（隔空投送） |
 | `native-bt/` | X1EBluetooth | GENI UART + QCA 蓝牙、`/dev/cu.BLTH`、H4 |
