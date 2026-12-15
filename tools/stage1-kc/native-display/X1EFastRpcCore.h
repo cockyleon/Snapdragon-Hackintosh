@@ -136,6 +136,7 @@ typedef struct {
     int (*stat_path)(void *ctx, const char *path, X1EFrpcStat *out_st);
     int (*remove_path)(void *ctx, const char *path);
     int (*rename_path)(void *ctx, const char *old_path, const char *new_path);
+    int (*trunc_file)(void *ctx, int fd, int32_t pos);
     void (*log_call)(void *ctx, uint32_t handle, uint32_t method, uint32_t sc, const char *info, uint32_t aee_rc);
 } X1EAppsStdOps;
 

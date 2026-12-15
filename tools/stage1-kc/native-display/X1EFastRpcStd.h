@@ -41,6 +41,9 @@ static constexpr uint64_t kAppsSmmuBytes  = 0x00100000ULL;
 static constexpr uint32_t kFrpcSidPosVal  = 3u;            // compute-cb@3 reg = 3
 static constexpr uint64_t kFrpcIovaBase32 = 0x10000000ULL; // 2 MiB aligned in 32-bit IOVA
 static constexpr uint32_t kFrpcDmaBytes   = 2u * 1024u * 1024u;
+static constexpr uint32_t kFrpcSlotBytes  = 1024u * 1024u; // 2 independent 1 MiB slots (0=next2, 1=control)
+static constexpr uint32_t kSlotListener   = 0u;
+static constexpr uint32_t kSlotControl    = 1u;
 static constexpr uint32_t kFrpcInWireCap  = 16384u;
 static constexpr uint32_t kFrpcOutWireCap = 65536u;
 
@@ -104,11 +107,21 @@ struct State {
     uint64_t dmaPa = 0;
     uint64_t dmaIova = 0;
 
-    // Pending GLINK response handshake
-    volatile bool rspReady = false;
-    X1EFrpcRsp lastRsp = {};
-    uint32_t seq = 1u;
+    // Pending GLINK response handshake (2 independent slots: 0=reverse next2, 1=control)
+    struct InvokeSlot {
+        uint64_t expectedCtx;
+        volatile bool pending;
+        volatile bool rspReady;
+        X1EFrpcRsp lastRsp;
+    };
+    InvokeSlot slots[2] = {};
+    volatile uint32_t seq = 1u;
     uint32_t pd = X1E_FRPC_PD_SENSORS;
+    volatile bool reverseThreadRunning = false;
+    volatile bool next2Armed = false;
+    bool defListenerValid = false;
+    uint32_t defListenerHandle = 0u;
+    int32_t defRegOk = 0;
 
     // Buffers for reverse RPC (heap-allocated once when started)
     uint8_t *inWire = nullptr;
@@ -398,7 +411,7 @@ static const char *lookupSoc0Virtual(const char *path)
     return nullptr;
 }
 
-static bool mapSensorRoPath(const char *path, char *hostOut, size_t cap)
+static bool mapSensorRoPath(const char *path, char *hostOut, size_t cap, bool useConfigSubdir = false)
 {
     const char *rel = nullptr;
     if (startsWith(path, "/vendor/etc/sensors/config/")) rel = path + 27;
@@ -410,7 +423,10 @@ static bool mapSensorRoPath(const char *path, char *hostOut, size_t cap)
     else return false;
     while (*rel == '/') ++rel;
     if (!*rel || containsSub(rel, "..")) return false;
-    snprintf(hostOut, cap, "%s/%s", kSensorFwRoot, rel);
+    if (useConfigSubdir)
+        snprintf(hostOut, cap, "%s/config/%s", kSensorFwRoot, rel);
+    else
+        snprintf(hostOut, cap, "%s/%s", kSensorFwRoot, rel);
     return true;
 }
 
@@ -500,19 +516,23 @@ static int opsOpenFile(void *, const char *path, const char *mode)
         return fd;
     }
 
-    // 3. Read-only VFS mapped to /private/var/firmware/.../sensors/
+    // 3. Read-only VFS mapped to /private/var/firmware/.../sensors/ (flat or sensors/config/)
     char hostPath[256];
-    if (!wantWrite && mapSensorRoPath(path, hostPath, sizeof(hostPath))) {
-        void *vh = nullptr;
-        uint64_t sz = 0;
-        if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
-            int fd = allocFdSlot();
-            if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
-            gFrpc.fds[fd].kind = 1u;
-            gFrpc.fds[fd].vfsHandle = vh;
-            gFrpc.fds[fd].size = sz;
-            gFrpc.opensOk++;
-            return fd;
+    if (!wantWrite) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!mapSensorRoPath(path, hostPath, sizeof(hostPath), attempt == 1))
+                break;
+            void *vh = nullptr;
+            uint64_t sz = 0;
+            if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+                int fd = allocFdSlot();
+                if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
+                gFrpc.fds[fd].kind = 1u;
+                gFrpc.fds[fd].vfsHandle = vh;
+                gFrpc.fds[fd].size = sz;
+                gFrpc.opensOk++;
+                return fd;
+            }
         }
     }
 
@@ -641,10 +661,14 @@ static int opsOpenDir(void *, const char *path)
     // Case 1: /vendor/etc/sensors/config or /odm/etc/sensors/config -> read entries from json.lst
     if (containsSub(path, "/sensors/config")) {
         char lstPath[256];
-        snprintf(lstPath, sizeof(lstPath), "%s/json.lst", kSensorFwRoot);
         void *vh = nullptr;
         uint64_t sz = 0;
-        if (x1e_adsp_fw_open(lstPath, &vh, &sz) == 0 && vh && sz > 0 && sz < 32768u) {
+        snprintf(lstPath, sizeof(lstPath), "%s/json.lst", kSensorFwRoot);
+        if (x1e_adsp_fw_open(lstPath, &vh, &sz) != 0 || !vh) {
+            snprintf(lstPath, sizeof(lstPath), "%s/config/json.lst", kSensorFwRoot);
+            (void)x1e_adsp_fw_open(lstPath, &vh, &sz);
+        }
+        if (vh && sz > 0 && sz < 32768u) {
             char *buf = static_cast<char *>(IOMallocZero(static_cast<size_t>(sz) + 1u));
             if (buf) {
                 if (x1e_adsp_fw_read(vh, 0, buf, static_cast<size_t>(sz)) == 0) {
@@ -762,7 +786,9 @@ static int opsStatPath(void *, const char *path, X1EFrpcStat *outSt)
         return -1;
     }
     char hostPath[256];
-    if (mapSensorRoPath(path, hostPath, sizeof(hostPath))) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!mapSensorRoPath(path, hostPath, sizeof(hostPath), attempt == 1))
+            break;
         void *vh = nullptr;
         uint64_t sz = 0;
         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
@@ -806,6 +832,18 @@ static int opsRenamePath(void *, const char *oldPath, const char *newPath)
     return 0;
 }
 
+static int opsTruncFile(void *, int fd, int32_t pos)
+{
+    if (fd <= 0 || fd >= static_cast<int>(kMaxFds) || !gFrpc.fds[fd].used) return -1;
+    OpenFd &f = gFrpc.fds[fd];
+    if (f.kind != 3u || !f.writable) return 0;
+    RamFile &rf = gFrpc.ramFiles[f.ramIdx];
+    const uint32_t newSz = (pos > 0) ? static_cast<uint32_t>(pos) : 0u;
+    if (newSz < rf.size) rf.size = newSz;
+    if (f.pos > rf.size) f.pos = rf.size;
+    return 0;
+}
+
 static void opsLogCall(void *, uint32_t handle, uint32_t method, uint32_t sc, const char *info, uint32_t rc)
 {
     if (gFrpc.calls <= 32u || rc != 0u) {
@@ -827,49 +865,68 @@ static void glinkRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint32_
     gFrpc.rxCount++;
     X1EFrpcRsp rsp = {};
     if (x1e_frpc_parse_rsp(data, len, &rsp) == 0) {
-        gFrpc.lastRsp = rsp;
-        __atomic_store_n(&gFrpc.rspReady, true, __ATOMIC_RELEASE);
+        for (uint32_t s = 0; s < 2u; ++s) {
+            if (__atomic_load_n(&gFrpc.slots[s].pending, __ATOMIC_ACQUIRE) &&
+                gFrpc.slots[s].expectedCtx == rsp.ctx) {
+                gFrpc.slots[s].lastRsp = rsp;
+                __atomic_store_n(&gFrpc.slots[s].rspReady, true, __ATOMIC_RELEASE);
+                return;
+            }
+        }
     }
 }
 
-// ---- Synchronous SMQ v2 invoke ----
+// ---- Synchronous SMQ v2 invoke (per-slot DMA region & ctx dispatch) ----
 
-static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
-                      const X1EFrpcArg *args, uint32_t timeoutMs, int32_t *outDspRet)
+static int invokeSyncSlot(uint32_t slotIdx, int32_t clientId, int32_t tid,
+                          uint32_t handle, uint32_t sc,
+                          const X1EFrpcArg *args, uint32_t timeoutMs, int32_t *outDspRet,
+                          volatile bool *onSentFlag = nullptr, bool allowWhileStopping = false)
 {
-    if (!gFrpc.ch || !gFrpc.chOpen || !gFrpc.dmaVa) return -19;
+    if (slotIdx >= 2u || !gFrpc.ch || !gFrpc.chOpen || !gFrpc.dmaVa) return -19;
 
-    const uint64_t ctx = (static_cast<uint64_t>(gFrpc.seq++) << 4) | (gFrpc.pd & 0xFu);
+    uint8_t *slotVa = gFrpc.dmaVa + static_cast<size_t>(slotIdx) * kFrpcSlotBytes;
+    const uint64_t slotIova = gFrpc.dmaIova + static_cast<uint64_t>(slotIdx) * kFrpcSlotBytes;
+    const uint32_t seq = __atomic_fetch_add(&gFrpc.seq, 1u, __ATOMIC_ACQ_REL);
+    const uint64_t ctx = (static_cast<uint64_t>(seq) << 4) | (gFrpc.pd & 0xFu);
     X1EFrpcLayout layout = {};
     X1EFrpcMsg msg = {};
-    int rc = x1e_frpc_pack_invoke(gFrpc.dmaVa, gFrpc.dmaIova, kFrpcDmaBytes,
-                                  clientId, 1001, ctx, handle, sc, args, &layout, &msg);
+    int rc = x1e_frpc_pack_invoke(slotVa, slotIova, kFrpcSlotBytes,
+                                  clientId, tid, ctx, handle, sc, args, &layout, &msg);
     if (rc != 0) return rc;
 
-    cleanCache(gFrpc.dmaVa, layout.aligned_size);
-    __atomic_store_n(&gFrpc.rspReady, false, __ATOMIC_RELEASE);
+    cleanCache(slotVa, layout.aligned_size);
+
+    State::InvokeSlot &slot = gFrpc.slots[slotIdx];
+    slot.expectedCtx = ctx;
+    __atomic_store_n(&slot.rspReady, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot.pending, true, __ATOMIC_RELEASE);
 
     // Send 40-byte X1EFrpcMsg over GLINK
     if (gFrpc.glinkLock) IOLockLock(gFrpc.glinkLock);
     int grc = qcom_glink_send(gFrpc.glink, gFrpc.ch, reinterpret_cast<const uint8_t *>(&msg), sizeof(msg));
     if (gFrpc.pumpGlinkLocked) gFrpc.pumpGlinkLocked(gFrpc.pumpCtx);
     if (gFrpc.glinkLock) IOLockUnlock(gFrpc.glinkLock);
-    if (grc != QcomGlinkOk) return -5;
-    gFrpc.txCount++;
+    if (grc != QcomGlinkOk) {
+        __atomic_store_n(&slot.pending, false, __ATOMIC_RELEASE);
+        return -5;
+    }
+    __atomic_fetch_add(&gFrpc.txCount, 1u, __ATOMIC_RELAXED);
+    if (onSentFlag)
+        __atomic_store_n(onSentFlag, true, __ATOMIC_RELEASE);
 
     const uint32_t t0 = nowMs();
     uint32_t fastSpins = 0u;
-    while (gFrpc.running && gFrpc.chOpen) {
-        if (__atomic_load_n(&gFrpc.rspReady, __ATOMIC_ACQUIRE)) {
-            if (gFrpc.lastRsp.ctx == ctx) {
-                cleanCache(gFrpc.dmaVa, layout.aligned_size);
-                x1e_frpc_unpack_outputs(gFrpc.dmaVa, &layout, args);
-                if (outDspRet) *outDspRet = gFrpc.lastRsp.retval;
-                return 0;
-            }
-            __atomic_store_n(&gFrpc.rspReady, false, __ATOMIC_RELEASE);
+    while ((gFrpc.running || allowWhileStopping) && gFrpc.chOpen) {
+        if (__atomic_load_n(&slot.rspReady, __ATOMIC_ACQUIRE)) {
+            cleanCache(slotVa, layout.aligned_size);
+            x1e_frpc_unpack_outputs(slotVa, &layout, args);
+            if (outDspRet) *outDspRet = slot.lastRsp.retval;
+            __atomic_store_n(&slot.pending, false, __ATOMIC_RELEASE);
+            return 0;
         }
         if (timeoutMs > 0u && (nowMs() - t0) >= timeoutMs) {
+            __atomic_store_n(&slot.pending, false, __ATOMIC_RELEASE);
             return -60;
         }
         if (gFrpc.glinkLock) {
@@ -884,7 +941,78 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
             IOSleep(1);
         }
     }
+    __atomic_store_n(&slot.pending, false, __ATOMIC_RELEASE);
     return -4;
+}
+
+static void reverseLoopThreadEntry(void *, wait_result_t)
+{
+    constexpr int32_t kClientId = 1;
+    constexpr int32_t kListenerTid = 1001;
+
+    X1EAppsStdOps ops = {};
+    ops.open_file   = opsOpenFile;
+    ops.close_file  = opsCloseFile;
+    ops.read_file   = opsReadFile;
+    ops.write_file  = opsWriteFile;
+    ops.seek_file   = opsSeekFile;
+    ops.tell_file   = opsTellFile;
+    ops.len_file    = opsLenFile;
+    ops.eof_file    = opsEofFile;
+    ops.open_dir    = opsOpenDir;
+    ops.close_dir   = opsCloseDir;
+    ops.read_dir    = opsReadDir;
+    ops.stat_path   = opsStatPath;
+    ops.remove_path = opsRemovePath;
+    ops.rename_path = opsRenamePath;
+    ops.trunc_file  = opsTruncFile;
+    ops.log_call    = opsLogCall;
+
+    uint32_t retRctx = 0u;
+    uint32_t retRes = 0xFFFFFFFFu;
+    uint32_t retOutLen = 0u;
+    IOLog("[x1e-fastrpc] *** REVERSE LISTENER LOOP ACTIVE (apps_std ready) ***\n");
+
+    while (gFrpc.running && gFrpc.chOpen) {
+        uint32_t nextIn0[4] = {retRctx, retRes, retOutLen, kFrpcInWireCap};
+        uint32_t nextOut0[4] = {0u, 0u, 0u, 0u};
+        X1EFrpcArg nextArgs[4] = {
+            {nextIn0, sizeof(nextIn0)},
+            {gFrpc.outWire, retOutLen},
+            {nextOut0, sizeof(nextOut0)},
+            {gFrpc.inWire, kFrpcInWireCap},
+        };
+        int32_t dspRet = -1;
+        int rc = invokeSyncSlot(kSlotListener, kClientId, kListenerTid,
+                                X1E_FRPC_HANDLE_LISTENER,
+                                x1e_frpc_scalars(X1E_FRPC_LISTENER_NEXT2, 2u, 2u),
+                                nextArgs, 0u, &dspRet, &gFrpc.next2Armed);
+        if (rc != 0 || dspRet != 0) {
+            if (gFrpc.running)
+                gFrpc.lastErr = rc ? rc : dspRet;
+            IOLog("[x1e-fastrpc] adsp_listener_next2 exited rc=%d dsp=%d\n", rc, dspRet);
+            break;
+        }
+        const uint32_t rctx    = nextOut0[0];
+        const uint32_t rhandle = nextOut0[1];
+        const uint32_t rsc     = nextOut0[2];
+        const uint32_t rinLen  = nextOut0[3];
+        __atomic_fetch_add(&gFrpc.calls, 1u, __ATOMIC_RELAXED);
+
+        uint32_t outLen = 0u;
+        if (rinLen <= kFrpcInWireCap) {
+            retRes = x1e_frpc_dispatch_reverse(&ops, rhandle, rsc,
+                                               gFrpc.inWire, rinLen,
+                                               gFrpc.outWire, kFrpcOutWireCap, &outLen);
+        } else {
+            IOLog("[x1e-fastrpc] reverse call oversized rinLen=%u (h=%u sc=0x%x)\n", rinLen, rhandle, rsc);
+            retRes = X1E_FRPC_AEE_ENOMEMORY;
+        }
+        retRctx = rctx;
+        retOutLen = outLen;
+    }
+
+    __atomic_store_n(&gFrpc.reverseThreadRunning, false, __ATOMIC_RELEASE);
 }
 
 static void listenerThreadEntry(void *, wait_result_t)
@@ -917,17 +1045,21 @@ static void listenerThreadEntry(void *, wait_result_t)
     }
 
     constexpr int32_t kClientId = 1;
+    constexpr int32_t kCtrlTid  = 1002;
     int32_t dspRet = -1;
     gFrpc.pd = X1E_FRPC_PD_SENSORS;
+    gFrpc.defListenerValid = false;
+    gFrpc.defListenerHandle = 0u;
+    gFrpc.defRegOk = 0;
 
     // Step 1: INIT_ATTACH(SENSORS_PD=2)
     int32_t cidArg = kClientId;
     X1EFrpcArg attachArgs[1] = { {&cidArg, sizeof(cidArg)} };
     for (unsigned attempt = 0; attempt < 12u && gFrpc.running; ++attempt) {
         dspRet = -1;
-        rc = invokeSync(0, X1E_FRPC_HANDLE_INIT,
-                        x1e_frpc_scalars(X1E_FRPC_RMID_INIT_ATTACH, 1u, 0u),
-                        attachArgs, 3000u, &dspRet);
+        rc = invokeSyncSlot(kSlotControl, 0, kCtrlTid, X1E_FRPC_HANDLE_INIT,
+                            x1e_frpc_scalars(X1E_FRPC_RMID_INIT_ATTACH, 1u, 0u),
+                            attachArgs, 3000u, &dspRet);
         if (rc == 0 && dspRet == 0) {
             IOLog("[x1e-fastrpc] INIT_ATTACH(SENSORS_PD) OK (attempt %u)\n", attempt + 1u);
             break;
@@ -944,42 +1076,11 @@ static void listenerThreadEntry(void *, wait_result_t)
     }
     gFrpc.stage = 2;
 
-    // Step 2: remotectl_open("adsp_default_listener") -> register() -> close()
-    const char kDefMod[] = "adsp_default_listener";
-    uint32_t openIn0[2] = {static_cast<uint32_t>(sizeof(kDefMod)), 128u};
-    uint32_t openOut0[2] = {0u, 0u};
-    char dlErr[128] = {};
-    X1EFrpcArg openArgs[4] = {
-        {openIn0, sizeof(openIn0)},
-        {const_cast<char *>(kDefMod), static_cast<uint32_t>(sizeof(kDefMod))},
-        {openOut0, sizeof(openOut0)},
-        {dlErr, sizeof(dlErr)},
-    };
-    rc = invokeSync(kClientId, X1E_FRPC_HANDLE_REMOTECTL,
-                    x1e_frpc_scalars(0u, 2u, 2u), openArgs, 3000u, &dspRet);
-    IOLog("[x1e-fastrpc] remotectl_open(default_listener) rc=%d dsp=%d h=%u dl=%d\n",
-          rc, dspRet, openOut0[0], static_cast<int32_t>(openOut0[1]));
-    if (rc == 0 && dspRet == 0 && openOut0[1] == 0u) {
-        const uint32_t regHandle = openOut0[0];
-        rc = invokeSync(kClientId, regHandle,
-                        x1e_frpc_scalars(0u, 0u, 0u), nullptr, 3000u, &dspRet);
-        IOLog("[x1e-fastrpc] adsp_default_listener_register rc=%d dsp=%d\n", rc, dspRet);
-        uint32_t clsIn0[2] = {regHandle, 128u};
-        uint32_t clsOut0[1] = {0u};
-        X1EFrpcArg clsArgs[3] = {
-            {clsIn0, sizeof(clsIn0)},
-            {clsOut0, sizeof(clsOut0)},
-            {dlErr, sizeof(dlErr)},
-        };
-        (void)invokeSync(kClientId, X1E_FRPC_HANDLE_REMOTECTL,
-                         x1e_frpc_scalars(1u, 1u, 2u), clsArgs, 2000u, &dspRet);
-    }
-    gFrpc.stage = 3;
-
-    // Step 3: adsp_listener_init2 (handle=3, method=3)
-    rc = invokeSync(kClientId, X1E_FRPC_HANDLE_LISTENER,
-                    x1e_frpc_scalars(X1E_FRPC_LISTENER_INIT2, 0u, 0u),
-                    nullptr, 3000u, &dspRet);
+    // Step 2: adsp_listener_init2 (handle=3, method=3) BEFORE adsp_default_listener_register,
+    // matching Qualcomm fastrpc_apps_user.c -> listener_android_domain_init() -> adsp_default_listener_start().
+    rc = invokeSyncSlot(kSlotControl, kClientId, kCtrlTid, X1E_FRPC_HANDLE_LISTENER,
+                        x1e_frpc_scalars(X1E_FRPC_LISTENER_INIT2, 0u, 0u),
+                        nullptr, 3000u, &dspRet);
     IOLog("[x1e-fastrpc] adsp_listener_init2 rc=%d dsp=%d\n", rc, dspRet);
     if (rc != 0 || dspRet != 0) {
         gFrpc.lastErr = rc ? rc : dspRet;
@@ -987,78 +1088,115 @@ static void listenerThreadEntry(void *, wait_result_t)
         gFrpc.threadStarted = false;
         return;
     }
+    gFrpc.stage = 3;
+
+    // Step 3: Start reverse RPC loop thread on Slot 0 so apps_std calls triggered during
+    // adsp_default_listener registration (oemconfig.so, sns_reg_config) are serviced live without deadlock.
+    __atomic_store_n(&gFrpc.next2Armed, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFrpc.reverseThreadRunning, true, __ATOMIC_RELEASE);
+    thread_t rth = nullptr;
+    if (kernel_thread_start(reverseLoopThreadEntry, nullptr, &rth) != KERN_SUCCESS) {
+        __atomic_store_n(&gFrpc.reverseThreadRunning, false, __ATOMIC_RELEASE);
+        gFrpc.lastErr = -12;
+        gFrpc.running = false;
+        gFrpc.threadStarted = false;
+        return;
+    }
+    thread_deallocate(rth);
+
+    const uint32_t tArm = nowMs();
+    while (gFrpc.running && gFrpc.reverseThreadRunning &&
+           !__atomic_load_n(&gFrpc.next2Armed, __ATOMIC_ACQUIRE) &&
+           (nowMs() - tArm) < 500u) {
+        IOSleep(5);
+    }
+    IOSleep(15);
     gFrpc.stage = 4;
 
-    // Step 4: Reverse RPC main loop (adsp_listener_next2)
-    X1EAppsStdOps ops = {};
-    ops.open_file   = opsOpenFile;
-    ops.close_file  = opsCloseFile;
-    ops.read_file   = opsReadFile;
-    ops.write_file  = opsWriteFile;
-    ops.seek_file   = opsSeekFile;
-    ops.tell_file   = opsTellFile;
-    ops.len_file    = opsLenFile;
-    ops.eof_file    = opsEofFile;
-    ops.open_dir    = opsOpenDir;
-    ops.close_dir   = opsCloseDir;
-    ops.read_dir    = opsReadDir;
-    ops.stat_path   = opsStatPath;
-    ops.remove_path = opsRemovePath;
-    ops.rename_path = opsRenamePath;
-    ops.log_call    = opsLogCall;
+    // Step 4: remotectl_open("adsp_default_listener") -> adsp_default_listener_register()
+    // Keep regHandle open until listener shutdown (closing immediately would signal SSCRPCD DN).
+    const char kDefMod[] = "adsp_default_listener";
+    const char kDefMod1[] = "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0";
+    char dlErr[128] = {};
+    uint32_t openOut0[2] = {0u, 0u};
 
-    uint32_t retRctx = 0u;
-    uint32_t retRes = 0xFFFFFFFFu;
-    uint32_t retOutLen = 0u;
-    gFrpc.stage = 5;
-    IOLog("[x1e-fastrpc] *** REVERSE LISTENER LOOP ACTIVE (apps_std ready) ***\n");
-
-    while (gFrpc.running && gFrpc.chOpen) {
-        uint32_t nextIn0[4] = {retRctx, retRes, retOutLen, kFrpcInWireCap};
-        uint32_t nextOut0[4] = {0u, 0u, 0u, 0u};
-        X1EFrpcArg nextArgs[4] = {
-            {nextIn0, sizeof(nextIn0)},
-            {gFrpc.outWire, retOutLen},
-            {nextOut0, sizeof(nextOut0)},
-            {gFrpc.inWire, kFrpcInWireCap},
+    auto tryRegister = [&](const char *uri, uint32_t uriBytes, uint32_t regMethod) -> bool {
+        uint32_t openIn0[2] = {uriBytes, static_cast<uint32_t>(sizeof(dlErr))};
+        openOut0[0] = 0u;
+        openOut0[1] = 0u;
+        bzero(dlErr, sizeof(dlErr));
+        X1EFrpcArg openArgs[4] = {
+            {openIn0, sizeof(openIn0)},
+            {const_cast<char *>(uri), uriBytes},
+            {openOut0, sizeof(openOut0)},
+            {dlErr, sizeof(dlErr)},
         };
-        rc = invokeSync(kClientId, X1E_FRPC_HANDLE_LISTENER,
-                        x1e_frpc_scalars(X1E_FRPC_LISTENER_NEXT2, 2u, 2u),
-                        nextArgs, 0u, &dspRet);
-        if (rc != 0 || dspRet != 0) {
-            gFrpc.lastErr = rc ? rc : dspRet;
-            IOLog("[x1e-fastrpc] adsp_listener_next2 exited rc=%d dsp=%d\n", rc, dspRet);
-            break;
+        int orc = invokeSyncSlot(kSlotControl, kClientId, kCtrlTid, X1E_FRPC_HANDLE_REMOTECTL,
+                                 x1e_frpc_scalars(0u, 2u, 2u), openArgs, 5000u, &dspRet);
+        IOLog("[x1e-fastrpc] remotectl_open(%s) rc=%d dsp=%d h=%u dl=%d\n",
+              (regMethod == 0u) ? "default_listener" : "default_listener1",
+              orc, dspRet, openOut0[0], static_cast<int32_t>(openOut0[1]));
+        if (orc != 0 || dspRet != 0 || openOut0[1] != 0u)
+            return false;
+        const uint32_t regHandle = openOut0[0];
+        int rrc = invokeSyncSlot(kSlotControl, kClientId, kCtrlTid, regHandle,
+                                 x1e_frpc_scalars(regMethod, 0u, 0u), nullptr, 5000u, &dspRet);
+        IOLog("[x1e-fastrpc] adsp_default_listener_register(m=%u) rc=%d dsp=%d\n", regMethod, rrc, dspRet);
+        if (rrc == 0 && dspRet == 0) {
+            gFrpc.defListenerHandle = regHandle;
+            gFrpc.defListenerValid = true;
+            gFrpc.defRegOk = (regMethod == 0u) ? 1 : 2;
+            return true;
         }
-        const uint32_t rctx    = nextOut0[0];
-        const uint32_t rhandle = nextOut0[1];
-        const uint32_t rsc     = nextOut0[2];
-        const uint32_t rinLen  = nextOut0[3];
-        gFrpc.calls++;
+        uint32_t clsIn0[2] = {regHandle, static_cast<uint32_t>(sizeof(dlErr))};
+        uint32_t clsOut0[1] = {0u};
+        X1EFrpcArg clsArgs[3] = { {clsIn0, sizeof(clsIn0)}, {clsOut0, sizeof(clsOut0)}, {dlErr, sizeof(dlErr)} };
+        (void)invokeSyncSlot(kSlotControl, kClientId, kCtrlTid, X1E_FRPC_HANDLE_REMOTECTL,
+                             x1e_frpc_scalars(1u, 1u, 2u), clsArgs, 2000u, &dspRet);
+        return false;
+    };
 
-        uint32_t outLen = 0u;
-        if (rinLen <= kFrpcInWireCap) {
-            retRes = x1e_frpc_dispatch_reverse(&ops, rhandle, rsc,
-                                               gFrpc.inWire, rinLen,
-                                               gFrpc.outWire, kFrpcOutWireCap, &outLen);
-        } else {
-            IOLog("[x1e-fastrpc] reverse call oversized rinLen=%u (h=%u sc=0x%x)\n", rinLen, rhandle, rsc);
-            retRes = X1E_FRPC_AEE_ENOMEMORY;
-        }
-        retRctx = rctx;
-        retOutLen = outLen;
+    if (!tryRegister(kDefMod, static_cast<uint32_t>(sizeof(kDefMod)), 0u)) {
+        (void)tryRegister(kDefMod1, static_cast<uint32_t>(sizeof(kDefMod1)), 2u);
+    }
+    gFrpc.stage = 5;
+
+    // Hold default listener handle open while reverse loop serves sensor_pd
+    while (gFrpc.running && gFrpc.chOpen && __atomic_load_n(&gFrpc.reverseThreadRunning, __ATOMIC_ACQUIRE)) {
+        IOSleep(50);
+    }
+
+    // Clean teardown (keep gFrpc.running=false so reverseLoopThreadEntry exits immediately)
+    if (gFrpc.defListenerValid && gFrpc.chOpen) {
+        uint32_t clsIn0[2] = {gFrpc.defListenerHandle, static_cast<uint32_t>(sizeof(dlErr))};
+        uint32_t clsOut0[1] = {0u};
+        X1EFrpcArg clsArgs[3] = { {clsIn0, sizeof(clsIn0)}, {clsOut0, sizeof(clsOut0)}, {dlErr, sizeof(dlErr)} };
+        (void)invokeSyncSlot(kSlotControl, kClientId, kCtrlTid, X1E_FRPC_HANDLE_REMOTECTL,
+                             x1e_frpc_scalars(1u, 1u, 2u), clsArgs, 500u, &dspRet, nullptr, true);
+    }
+    gFrpc.defListenerValid = false;
+    gFrpc.defListenerHandle = 0u;
+
+    const uint32_t tEnd = nowMs();
+    while (__atomic_load_n(&gFrpc.reverseThreadRunning, __ATOMIC_ACQUIRE) && (nowMs() - tEnd) < 500u) {
+        IOSleep(10);
     }
 
     gFrpc.running = false;
     gFrpc.threadStarted = false;
-    IOLog("[x1e-fastrpc] listener thread exited (calls=%u ok=%u miss=%u wr=%u)\n",
-          gFrpc.calls, gFrpc.opensOk, gFrpc.opensMiss, gFrpc.writesOk);
+    IOLog("[x1e-fastrpc] listener thread exited (reg=%d calls=%u ok=%u miss=%u wr=%u)\n",
+          gFrpc.defRegOk, gFrpc.calls, gFrpc.opensOk, gFrpc.opensMiss, gFrpc.writesOk);
 }
 
 static inline void resetChannelOnGlinkRebuild()
 {
+    gFrpc.running = false;
     gFrpc.ch = nullptr;
     gFrpc.chOpen = false;
+    gFrpc.defListenerValid = false;
+    gFrpc.defListenerHandle = 0u;
+    gFrpc.defRegOk = 0;
+    gFrpc.stage = 0;
 }
 
 static inline int attachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
@@ -1098,10 +1236,22 @@ static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
     if (glinkLock) IOLockUnlock(glinkLock);
     if (rc != 0) return rc;
 
+    // If a previous listener thread is currently winding down after stop/ADSP reload, wait briefly for exit
+    if (!gFrpc.running && gFrpc.threadStarted) {
+        const uint32_t tw = nowMs();
+        while (gFrpc.threadStarted && (nowMs() - tw) < 600u) IOSleep(10);
+    }
     if (gFrpc.threadStarted) return 0;
     gFrpc.running = true;
     gFrpc.threadStarted = true;
     gFrpc.lastErr = 0;
+    gFrpc.defRegOk = 0;
+    gFrpc.calls = 0u;
+    gFrpc.opensOk = 0u;
+    gFrpc.opensMiss = 0u;
+    gFrpc.writesOk = 0u;
+    gFrpc.lastPath[0] = '\0';
+    gFrpc.firstMiss[0] = '\0';
     thread_t th = nullptr;
     kern_return_t kr = kernel_thread_start(listenerThreadEntry, nullptr, &th);
     if (kr != KERN_SUCCESS) {
@@ -1122,8 +1272,9 @@ static inline size_t formatStatus(char *buf, size_t cap)
 {
     if (!buf || cap == 0u) return 0u;
     int n = snprintf(buf, cap,
-                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
+                     "st=%d run=%d open=%d reg=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
                      (int)gFrpc.stage, gFrpc.running ? 1 : 0, gFrpc.chOpen ? 1 : 0,
+                     (int)gFrpc.defRegOk,
                      gFrpc.smmuReady ? 1 : 0, gFrpc.smmuBank,
                      gFrpc.txCount, gFrpc.rxCount, gFrpc.calls,
                      gFrpc.opensOk, gFrpc.opensMiss, gFrpc.writesOk, gFrpc.ramFileCount,

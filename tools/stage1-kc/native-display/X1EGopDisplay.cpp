@@ -2557,6 +2557,12 @@ static QcomGlinkChannel *gX1EQrtrChan = nullptr;
 static uint8_t *gX1EQrtrRxStorage = nullptr;
 static x1e_qrtr::State gX1EQrtrState = {};
 static x1e_sns::State gX1ESnsState = {};
+static volatile int32_t gX1EAlsAuto = 1;
+static uint32_t gX1ESnsAutoProbes = 0u;
+static uint32_t gX1ESnsPollTick = 0u;
+static uint32_t gX1ESnsLastFrpcCalls = 0u;
+static uint32_t gX1ESnsFrpcQuietTicks = 0u;
+static void x1eFrpcPumpGlinkCb(void *);
 static bool gX1EBattRunning = false;
 static bool gX1EQrtrInited = false;
 static bool gX1EQrtrEnabled = false;
@@ -3063,6 +3069,33 @@ static void x1eBattPollStepLocked()
         for (int i = 0; i < 16; ++i) {
             if (qcom_glink_poll(&gX1EGlink) <= 0) break;
         }
+        // Auto-bringup QMI_SNS (0x190) ALS/Color once full ADSP (stage 12) is up.
+        if (x1e_adsp_pas::gPas.stage >= 12 &&
+            __atomic_load_n(&gX1EAlsAuto, __ATOMIC_ACQUIRE) != 0 &&
+            x1e_qrtr::findRemote(&gX1EQrtrState, x1e_qrtr::kSvcQmiSnsClient) >= 0) {
+            gX1ESnsPollTick++;
+            const uint32_t curCalls = __atomic_load_n(&x1e_frpc::gFrpc.calls, __ATOMIC_RELAXED);
+            if (curCalls >= 20u && curCalls == gX1ESnsLastFrpcCalls) {
+                if (gX1ESnsFrpcQuietTicks < 100u) gX1ESnsFrpcQuietTicks++;
+            } else {
+                gX1ESnsFrpcQuietTicks = 0u;
+                gX1ESnsLastFrpcCalls = curCalls;
+            }
+            if (gX1ESnsState.alsFound == 0u && gX1ESnsState.colorFound == 0u) {
+                const bool firstProbe = (gX1ESnsAutoProbes == 0u);
+                const bool frpcSettled = (gX1ESnsFrpcQuietTicks == 5u);
+                const bool retryDue = (gX1ESnsAutoProbes < 15u) && ((gX1ESnsPollTick % 10u) == 0u);
+                if (firstProbe || frpcSettled || retryDue) {
+                    if (x1e_sns::runProbe(&gX1EQrtrState, &gX1ESnsState) == 0) {
+                        gX1ESnsAutoProbes++;
+                        if (gX1ESnsAutoProbes <= 3u || frpcSettled) {
+                            IOLog("[x1e-sns] auto-probe #%u (frpcCalls=%u quiet=%u)\n",
+                                  gX1ESnsAutoProbes, curCalls, gX1ESnsFrpcQuietTicks);
+                        }
+                    }
+                }
+            }
+        }
     }
     x1eBattPublishIoreg();
 }
@@ -3218,6 +3251,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_services, CTLTYPE_STRING | CTLFLAG_
 
 static void x1eAdspPauseGlinkCb(void *)
 {
+    x1e_frpc::stopListener();
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     IOLockLock(gX1EBattLock);
     gX1EBattRunning = false;
@@ -3244,6 +3278,17 @@ static int x1eAdspResumeGlinkCb(void *, bool reinit)
         gX1EQrtrEnabled = true;
         gX1EQrtrFastTicks = 0u;
         gX1EBattRunning = false;
+        gX1ESnsAutoProbes = 0u;
+        gX1ESnsPollTick = 0u;
+        gX1ESnsLastFrpcCalls = 0u;
+        gX1ESnsFrpcQuietTicks = 0u;
+        {
+            auto savedCb = gX1ESnsState.onAlsSample;
+            void *savedCtx = gX1ESnsState.alsCtx;
+            memset(&gX1ESnsState, 0, sizeof(gX1ESnsState));
+            gX1ESnsState.onAlsSample = savedCb;
+            gX1ESnsState.alsCtx = savedCtx;
+        }
         memset(&gX1EGlink, 0, sizeof(gX1EGlink));
     }
     int rc = x1eBattStartLocked();
@@ -3258,6 +3303,10 @@ static int x1eAdspResumeGlinkCb(void *, bool reinit)
     }
     IOLockUnlock(gX1EBattLock);
     IOLog("[x1e-adsp-pas] Resumed GLINK (reinit=%d rc=%d)\n", reinit ? 1 : 0, rc);
+    if (reinit && rc == 0 && __atomic_load_n(&gX1EAlsAuto, __ATOMIC_ACQUIRE) != 0) {
+        int frc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
+        IOLog("[x1e-als] auto-started FastRPC sensor_pd listener (rc=%d)\n", frc);
+    }
     return rc;
 }
 
@@ -3359,20 +3408,59 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sns_status, CTLTYPE_STRING | CTLFLAG_RD 
             "X1E 5.15: QMI_SNS_CLIENT_SVC (0x190) probe & sensor telemetry");
 
 static X1EAmbientLightDevice *gX1EAlsDev = nullptr;
+static IOLock *gX1EAlsPendLock = nullptr;
+static thread_call_t gX1EAlsDeliverCall = nullptr;
+static struct {
+    bool pending;
+    uint32_t luxCentis;
+    uint16_t cctKelvin;
+    uint16_t chromX10k;
+    uint16_t chromY10k;
+} gX1EAlsPending = {};
 
+static void x1eAlsDeliverTick(thread_call_param_t, thread_call_param_t)
+{
+    if (!gX1EAlsDev || !gX1EAlsPendLock)
+        return;
+    IOLockLock(gX1EAlsPendLock);
+    const bool has = gX1EAlsPending.pending;
+    const uint32_t lux = gX1EAlsPending.luxCentis;
+    const uint16_t cct = gX1EAlsPending.cctKelvin;
+    const uint16_t cx  = gX1EAlsPending.chromX10k;
+    const uint16_t cy  = gX1EAlsPending.chromY10k;
+    gX1EAlsPending.pending = false;
+    IOLockUnlock(gX1EAlsPendLock);
+    if (has) {
+        (void)gX1EAlsDev->deliverSample(lux, cct, cx, cy, 1u);
+    }
+}
+
+// Invoked from QRTR RX path (while gX1EBattLock is held): hand off asynchronously
+// so handleReportWithTime() never runs under gX1EBattLock.
 static void x1eSnsAlsSampleCb(void *ctx, uint32_t luxCentis, uint16_t cctKelvin,
                               uint16_t chromX10k, uint16_t chromY10k)
 {
     (void)ctx;
-    if (gX1EAlsDev) {
-        (void)gX1EAlsDev->deliverSample(luxCentis, cctKelvin, chromX10k, chromY10k, 1u);
-    }
+    if (!gX1EAlsDev || !gX1EAlsPendLock || !gX1EAlsDeliverCall)
+        return;
+    IOLockLock(gX1EAlsPendLock);
+    gX1EAlsPending.luxCentis = luxCentis;
+    gX1EAlsPending.cctKelvin = cctKelvin;
+    gX1EAlsPending.chromX10k = chromX10k;
+    gX1EAlsPending.chromY10k = chromY10k;
+    gX1EAlsPending.pending = true;
+    IOLockUnlock(gX1EAlsPendLock);
+    thread_call_enter(gX1EAlsDeliverCall);
 }
 
 static void x1eAlsPublishStart()
 {
     if (gX1EAlsDev || !gX1EDisplay)
         return;
+    if (!gX1EAlsPendLock)
+        gX1EAlsPendLock = IOLockAlloc();
+    if (!gX1EAlsDeliverCall)
+        gX1EAlsDeliverCall = thread_call_allocate(x1eAlsDeliverTick, nullptr);
     X1EAmbientLightDevice *dev = OSTypeAlloc(X1EAmbientLightDevice);
     if (!dev)
         return;
@@ -3389,6 +3477,20 @@ static void x1eAlsPublishStart()
     }
     dev->release();
 }
+
+static int x1eAlsAutoSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1EAlsAuto, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gX1EAlsAuto, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAlsAutoSysctl, "I",
+            "X1E auto-start FastRPC sensor_pd + QMI_SNS ALS/Color on ADSP up (0=off, 1=on)");
 
 static int x1eAlsStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4125,6 +4227,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_sns_status);
     sysctl_register_oid(&sysctl__debug_x1e_als_status);
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
+    sysctl_register_oid(&sysctl__debug_x1e_als_auto);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
     x1e_audio::startIfEnabled();
@@ -4178,10 +4281,13 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         uint32_t qrtrProbe = 0;
         uint32_t qrtrServloc = 1;
         uint32_t adspPas = 0;
+        uint32_t alsAuto = 1;
         PE_parse_boot_argn("x1e-batt", &battMode, sizeof(battMode));
         PE_parse_boot_argn("x1e-qrtr-probe", &qrtrProbe, sizeof(qrtrProbe));
         PE_parse_boot_argn("x1e-qrtr-servloc", &qrtrServloc, sizeof(qrtrServloc));
         PE_parse_boot_argn("x1e-adsp-pas", &adspPas, sizeof(adspPas));
+        PE_parse_boot_argn("x1e-als-auto", &alsAuto, sizeof(alsAuto));
+        __atomic_store_n(&gX1EAlsAuto, alsAuto ? 1 : 0, __ATOMIC_RELEASE);
         __atomic_store_n(&gX1EQrtrServloc, qrtrServloc ? 1 : 0, __ATOMIC_RELEASE);
         x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
         if (qrtrProbe >= 1u) {

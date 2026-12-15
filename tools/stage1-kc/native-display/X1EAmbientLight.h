@@ -159,7 +159,8 @@ public:
         if (!fReport)
             return false;
         fLock = IOLockAlloc();
-        if (!fLock)
+        fSendLock = IOLockAlloc();
+        if (!fLock || !fSendLock)
             return false;
 
         // Default feature report (9 B, no Report ID):
@@ -193,6 +194,10 @@ public:
     void free() override
     {
         OSSafeReleaseNULL(fReport);
+        if (fSendLock) {
+            IOLockFree(fSendLock);
+            fSendLock = nullptr;
+        }
         if (fLock) {
             IOLockFree(fLock);
             fLock = nullptr;
@@ -287,7 +292,7 @@ public:
     IOReturn deliverSample(uint32_t luxCentis, uint16_t cctKelvin,
                            uint16_t chromX10k, uint16_t chromY10k, uint32_t source)
     {
-        if (!fReport || !fLock)
+        if (!fReport || !fLock || !fSendLock)
             return kIOReturnNotReady;
         if (luxCentis > 10000000u) luxCentis = 10000000u;
         if (cctKelvin > 25000u) cctKelvin = 25000u;
@@ -312,11 +317,14 @@ public:
         fReports++;
         IOLockUnlock(fLock);
 
+        IOLockLock(fSendLock);
         fReport->setLength(sizeof(rep));
         fReport->writeBytes(0, rep, sizeof(rep));
         AbsoluteTime now;
         clock_get_uptime(&now);
-        return handleReportWithTime(now, fReport, kIOHIDReportTypeInput, 0);
+        IOReturn kr = handleReportWithTime(now, fReport, kIOHIDReportTypeInput, 0);
+        IOLockUnlock(fSendLock);
+        return kr;
     }
 
     size_t formatStatus(char *buf, size_t cap) const
@@ -347,6 +355,7 @@ public:
 private:
     IOBufferMemoryDescriptor *fReport = nullptr;
     IOLock *fLock = nullptr;
+    IOLock *fSendLock = nullptr;
     uint8_t fFeature[9] = {};
     uint8_t fLastInput[12] = {};
     uint32_t fLastLuxCentis = 0u;

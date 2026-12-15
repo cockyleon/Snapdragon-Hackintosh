@@ -414,6 +414,16 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         X1EFrpcOutBuf ob[1] = { {out0, 8u} };
         return pack_reply(out_wire, out_wire_cap, 1u, ob, out_wire_len);
     }
+    case 11u: { /* apps_std_rewind(fd) */
+        if (n_in < 1u || ib[0].len < 4u) return X1E_FRPC_AEE_EBADPARM;
+        const int fd = (int)fr_rd32(ib[0].ptr + 0u);
+        if (ops->seek_file) {
+            return ops->seek_file(ops->ctx, fd, 0, 0u) == 0
+                       ? X1E_FRPC_AEE_SUCCESS
+                       : X1E_FRPC_AEE_EFAILED;
+        }
+        return X1E_FRPC_AEE_SUCCESS;
+    }
     case 12u: { /* apps_std_feof(fd -> u32 eof) or legacy flen if out size expects 8 */
         if (n_in < 1u || ib[0].len < 4u) return X1E_FRPC_AEE_EBADPARM;
         const int fd = (int)fr_rd32(ib[0].ptr + 0u);
@@ -425,6 +435,15 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             return pack_reply(out_wire, out_wire_cap, 1u, ob, out_wire_len);
         }
         return X1E_FRPC_AEE_EFAILED;
+    }
+    case 13u: { /* apps_std_ferror(fd -> u32 err) */
+        if (n_in < 1u || ib[0].len < 4u) return X1E_FRPC_AEE_EBADPARM;
+        uint8_t out0[4] = {0, 0, 0, 0};
+        X1EFrpcOutBuf ob[1] = { {out0, 4u} };
+        return pack_reply(out_wire, out_wire_cap, 1u, ob, out_wire_len);
+    }
+    case 14u: { /* apps_std_clearerr(fd) */
+        return X1E_FRPC_AEE_SUCCESS;
     }
     case 15u: { /* apps_std_print_string(str) */
         const char *str = (n_in >= 2u && cstr_valid(&ib[1])) ? (const char *)ib[1].ptr : "";
@@ -478,7 +497,8 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         const int fd = (int)fr_rd32(ib[0].ptr + 0u);
         const uint32_t want = fr_rd32(ib[0].ptr + 4u);
         if (want == 0u) return X1E_FRPC_AEE_EBADPARM;
-        const uint32_t data_off = 20u; /* [u32 4][pad 4][u32 eof](12) + [u32 want](16) + [pad 4](20) */
+        /* OutBuf 0: [u32 4][pad 4][u32 eof] (12 B); OutBuf 1: [u32 want] (16 B, already 8-byte aligned!) + line[want] */
+        const uint32_t data_off = 16u;
         if (want > out_wire_cap || data_off > out_wire_cap - want) return X1E_FRPC_AEE_ENOMEMORY;
         uint8_t *dst = out_wire + data_off;
         memset(dst, 0, want);
@@ -497,7 +517,6 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         fr_wr32(out_wire + 4u, 0u);
         fr_wr32(out_wire + 8u, (pos == 0u && eof) ? 1u : 0u);
         fr_wr32(out_wire + 12u, want);
-        fr_wr32(out_wire + 16u, 0u);
         *out_wire_len = data_off + want;
         return X1E_FRPC_AEE_SUCCESS;
     }
@@ -510,6 +529,9 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         uint8_t out0[4] = {exists, 0, 0, 0};
         X1EFrpcOutBuf ob[1] = { {out0, 1u} };
         return pack_reply(out_wire, out_wire_cap, 1u, ob, out_wire_len);
+    }
+    case 23u: { /* apps_std_fsync(fd) */
+        return X1E_FRPC_AEE_SUCCESS;
     }
     case 24u:
     case 25u: { /* apps_std_fremove(path) */
@@ -556,6 +578,11 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, path, 0u);
         return X1E_FRPC_AEE_SUCCESS;
     }
+    case 30u: { /* apps_std_rmdir(path) */
+        const char *path = (n_in >= 2u && cstr_valid(&ib[1])) ? (const char *)ib[1].ptr : "rmdir";
+        if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, path, 0u);
+        return X1E_FRPC_AEE_SUCCESS;
+    }
     case 31u: {
         /* Hexagon QAIC escape: method == 31 encodes real method ID in ib[0][0..3]:
          *   31 = apps_std_stat(path -> 96 B STAT)
@@ -573,8 +600,15 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             return handle_stat(ops, handle, 31u, sc, (const char *)ib[1].ptr,
                                out_wire, out_wire_cap, out_wire_len);
         }
-        if (sub == 32u) { /* apps_std_ftrunc */
+        if (sub == 32u) { /* apps_std_ftrunc(fd, pos) */
             if (ops->log_call) ops->log_call(ops->ctx, handle, 32u, sc, "ftrunc", 0u);
+            if (ops->trunc_file && n_in >= 1u && ib[0].len >= 12u) {
+                const int fd = (int)fr_rd32(ib[0].ptr + 4u);
+                const int32_t pos = (int32_t)fr_rd32(ib[0].ptr + 8u);
+                return ops->trunc_file(ops->ctx, fd, pos) == 0
+                           ? X1E_FRPC_AEE_SUCCESS
+                           : X1E_FRPC_AEE_EFAILED;
+            }
             return X1E_FRPC_AEE_SUCCESS;
         }
         if (sub == 33u) { /* apps_std_frename(old, new) */

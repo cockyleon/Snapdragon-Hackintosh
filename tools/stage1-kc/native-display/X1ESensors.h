@@ -9,7 +9,7 @@
  *   - QMI_SNS_CLIENT_RESP_V01 = 0x0020 (TLV 0x02 result, 0x10 client_id, 0x11 err)
  *   - QMI_SNS_CLIENT_REPORT_IND_V01 = 0x0021 / 0x0022 (TLV 0x02: u16 count + Protobuf event)
  *   - SUID Lookup sensor well-known SUID: {0xabababababababab, 0xabababababababab}, msg_id=512
- *   - On-change sensor config: msg_id=514; sensor data event: msg_id=1025
+ *   - On-change sensor config: msg_id=514; streaming config: msg_id=513; sensor data event: msg_id=1025
  *
  * Verified live against Yoga Slim 7x (X1E80100) ADSP QMI_SNS_CLIENT_SVC (node 5).
  */
@@ -29,7 +29,8 @@
 
 namespace x1e_sns {
 
-static constexpr uint32_t kLocalPort       = 19u;
+static constexpr uint32_t kLocalPort       = 19u; // SUID lookup + ambient_light client
+static constexpr uint32_t kLocalPortColor  = 20u; // color / rgb client (isolated from ALS)
 static constexpr uint16_t kQmiClientReq    = 0x0020u;
 static constexpr uint16_t kQmiReportInd1   = 0x0021u;
 static constexpr uint16_t kQmiReportInd2   = 0x0022u;
@@ -42,13 +43,34 @@ static constexpr uint32_t kMsgSuidEvent    = 768u;
 static constexpr uint32_t kMsgSensorEvent  = 1025u;
 static constexpr uint64_t kSuidLookupWord  = 0xABABABABABABABABULL;
 
+// SNS_STD_SENSOR_ATTRID_STREAM_TYPE values
+static constexpr uint8_t kStreamUnknown   = 0xFFu;
+static constexpr uint8_t kStreamStreaming = 0u;
+static constexpr uint8_t kStreamOnChange  = 1u;
+
 struct Suid {
     uint64_t lo;
     uint64_t hi;
 };
 
+static inline bool suidEq(const Suid &a, const Suid &b)
+{
+    return a.lo == b.lo && a.hi == b.hi;
+}
+
+static inline bool suidNonZero(const Suid &s)
+{
+    return s.lo != 0u || s.hi != 0u;
+}
+
 struct State {
     uint8_t  active;
+    uint8_t  alsSubscribed;
+    uint8_t  colorSubscribed;
+    uint8_t  alsStreamType;
+    uint8_t  colorStreamType;
+    uint8_t  hasLux;
+    uint8_t  hasColor;
     uint16_t nextTxn;
     uint32_t reqSent;
     uint32_t respOk;
@@ -65,9 +87,16 @@ struct State {
     Suid     colorSuid;
     Suid     rgbSuid;
     uint32_t alsEvents;
+    uint32_t colorEvents;
     uint32_t attrEvents;
     uint32_t lastNData;
     uint32_t lastCentis[6];
+    uint32_t lastColorNData;
+    uint32_t lastColorCentis[6];
+    uint32_t cachedLuxCentis;
+    uint16_t cachedCctK;
+    uint16_t cachedChromX;
+    uint16_t cachedChromY;
     int32_t  lastLuxMilli;
     char     colorName[48];
     char     colorVendor[32];
@@ -85,12 +114,23 @@ static inline uint32_t f32BitsToScaled(uint32_t bits, uint64_t scale, uint32_t m
     const uint32_t frac = bits & 0x7FFFFFu;
     if (expField == 0u || expField == 0xFFu) return 0u;
     const int32_t exp = static_cast<int32_t>(expField) - 127;
-    if (exp < -16) return 0u;
+    if (exp < -20) return 0u;
     if (exp > 20) return maxVal;
     const uint64_t mant = (1ULL << 23) | frac;
     const uint64_t scaled = mant * scale;
     const int32_t shift = 23 - exp;
-    uint64_t val = (shift >= 0) ? (scaled >> shift) : (scaled << (-shift));
+    uint64_t val = 0u;
+    if (shift >= 63) {
+        val = 0u;
+    } else if (shift > 0) {
+        val = (scaled + (1ULL << (shift - 1))) >> shift;
+    } else if (shift == 0) {
+        val = scaled;
+    } else {
+        const int32_t lsh = -shift;
+        if (lsh >= 24) return maxVal;
+        val = scaled << lsh;
+    }
     if (val > maxVal) val = maxVal;
     return static_cast<uint32_t>(val);
 }
@@ -98,6 +138,26 @@ static inline uint32_t f32BitsToScaled(uint32_t bits, uint64_t scale, uint32_t m
 static inline uint32_t f32BitsToCentis(uint32_t bits)
 {
     return f32BitsToScaled(bits, 100ULL, 10000000u);
+}
+
+// Pure-integer McCamy CCT approximation from CIE 1931 (x, y) in 1e-4 units.
+// Valid for daylight/blackbody loci (1500..25000 K); falls back to 6500 K outside range.
+static inline uint16_t chromXyToCctKelvin(uint16_t x10k, uint16_t y10k)
+{
+    const int64_t denom = 1858LL - static_cast<int64_t>(y10k);
+    if (denom > -100LL && denom < 100LL) return 6500u;
+    // n in Q16: n = (x - 0.3320) / (0.1858 - y)
+    const int64_t num = (static_cast<int64_t>(x10k) - 3320LL) * 65536LL;
+    int64_t n = num / denom;
+    if (n < -4LL * 65536LL) n = -4LL * 65536LL;
+    if (n >  4LL * 65536LL) n =  4LL * 65536LL;
+    const int64_t n2 = (n * n) / 65536LL;
+    const int64_t n3 = (n2 * n) / 65536LL;
+    // CCT = 437*n^3 + 3601*n^2 + 6861*n + 5517
+    const int64_t cct = (437LL * n3) / 65536LL + (3601LL * n2) / 65536LL + (6861LL * n) / 65536LL + 5517LL;
+    if (cct < 1500LL) return 1500u;
+    if (cct > 25000LL) return 25000u;
+    return static_cast<uint16_t>(cct);
 }
 
 static inline uint32_t pbPutVarint(uint8_t *out, uint32_t pos, uint32_t cap, uint64_t v)
@@ -170,7 +230,8 @@ static inline uint32_t buildClientReqPb(uint8_t *out, uint32_t cap, Suid suid, u
     return p;
 }
 
-static inline int sendSnsPb(x1e_qrtr::State *qrtr, State *s, const uint8_t *pb, uint32_t pbLen)
+static inline int sendSnsPbPort(x1e_qrtr::State *qrtr, State *s, uint32_t localPort,
+                                const uint8_t *pb, uint32_t pbLen)
 {
     if (!qrtr || !s || !pb || pbLen == 0u || pbLen > 400u) return -1;
     const int idx = x1e_qrtr::findRemote(qrtr, x1e_qrtr::kSvcQmiSnsClient);
@@ -195,14 +256,19 @@ static inline int sendSnsPb(x1e_qrtr::State *qrtr, State *s, const uint8_t *pb, 
     qmi[11] = static_cast<uint8_t>(pbLen >> 8);
     memcpy(qmi + 12u, pb, pbLen);
 
-    if (x1e_qrtr::sendData(qrtr, kLocalPort, svc.node, svc.port, qmi, 12u + pbLen) == 0) {
+    if (x1e_qrtr::sendData(qrtr, localPort, svc.node, svc.port, qmi, 12u + pbLen) == 0) {
         s->reqSent++;
         return 0;
     }
     return -3;
 }
 
-static inline int sendSuidLookup(x1e_qrtr::State *qrtr, State *s, const char *dtype)
+static inline int sendSnsPb(x1e_qrtr::State *qrtr, State *s, const uint8_t *pb, uint32_t pbLen)
+{
+    return sendSnsPbPort(qrtr, s, kLocalPort, pb, pbLen);
+}
+
+static inline int sendSuidLookup(x1e_qrtr::State *qrtr, State *s, const char *dtype, bool registerUpdates = false)
 {
     if (!dtype || !dtype[0]) return -1;
     const uint32_t slen = static_cast<uint32_t>(strlen(dtype));
@@ -210,14 +276,24 @@ static inline int sendSuidLookup(x1e_qrtr::State *qrtr, State *s, const char *dt
     uint8_t inner[64];
     uint32_t ip = pbPutBytes(inner, 0u, sizeof(inner), 1u, dtype, slen);
     if (!ip || ip + 2u > sizeof(inner)) return -1;
-    inner[ip++] = 0x10u; // field 2: register_updates = false
-    inner[ip++] = 0x00u;
+    inner[ip++] = 0x10u; // field 2: register_updates
+    inner[ip++] = registerUpdates ? 0x01u : 0x00u;
 
     uint8_t pb[256];
     const uint32_t pbLen = buildClientReqPb(pb, sizeof(pb), { kSuidLookupWord, kSuidLookupWord },
                                             kMsgSuidReq, inner, ip);
     if (!pbLen) return -1;
-    return sendSnsPb(qrtr, s, pb, pbLen);
+    return sendSnsPbPort(qrtr, s, kLocalPort, pb, pbLen);
+}
+
+static inline void sendStreamCfg(x1e_qrtr::State *qrtr, State *s, uint32_t localPort, Suid suid, uint32_t rateBitsF32)
+{
+    uint8_t rateInner[8];
+    const uint32_t rp = pbPutFixed32(rateInner, 0u, sizeof(rateInner), 1u, rateBitsF32);
+    if (!rp) return;
+    uint8_t pb[128];
+    const uint32_t slen = buildClientReqPb(pb, sizeof(pb), suid, kMsgStreamCfg, rateInner, rp);
+    if (slen) (void)sendSnsPbPort(qrtr, s, localPort, pb, slen);
 }
 
 static inline bool pbReadVarint(const uint8_t *buf, uint32_t len, uint32_t *pos, uint64_t *out)
@@ -263,11 +339,38 @@ static inline uint32_t rdLe32(const uint8_t *p)
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+static inline bool decodeSuidMsg(const uint8_t *sb, uint32_t bl, Suid *out)
+{
+    if (!sb || !out || bl < 18u) return false;
+    Suid res = { 0u, 0u };
+    uint32_t sp = 0;
+    while (sp < bl) {
+        uint64_t st = 0;
+        if (!pbReadVarint(sb, bl, &sp, &st)) break;
+        const uint32_t sf = static_cast<uint32_t>(st >> 3), sw = static_cast<uint32_t>(st & 7u);
+        if (sf == 1u && sw == 1u && sp + 8u <= bl) { res.lo = rdLe64(sb + sp); sp += 8u; }
+        else if (sf == 2u && sw == 1u && sp + 8u <= bl) { res.hi = rdLe64(sb + sp); sp += 8u; }
+        else if (!pbSkip(sb, bl, &sp, sw)) break;
+    }
+    *out = res;
+    return suidNonZero(res);
+}
+
 static inline void noteSeenType(State *s, const char *name, uint32_t count)
 {
     size_t cur = strlen(s->seenTypes);
     if (cur + 24u >= sizeof(s->seenTypes)) return;
     snprintf(s->seenTypes + cur, sizeof(s->seenTypes) - cur, "%s%s:%u", cur ? "," : "", name, count);
+}
+
+static inline void ensureDefaults(State *s)
+{
+    if (s->cachedCctK == 0u) s->cachedCctK = 6500u;
+    if (s->cachedChromX == 0u) s->cachedChromX = 3127u;
+    if (s->cachedChromY == 0u) s->cachedChromY = 3290u;
+    if (!s->hasLux && s->cachedLuxCentis == 0u) s->cachedLuxCentis = 20000u;
+    if (s->alsStreamType == 0u && !s->alsSubscribed) s->alsStreamType = kStreamUnknown;
+    if (s->colorStreamType == 0u && !s->colorSubscribed) s->colorStreamType = kStreamUnknown;
 }
 
 static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_t *pb, uint32_t len)
@@ -291,18 +394,7 @@ static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_
         } else if (field == 2u && wt == 2u) {
             uint64_t bl = 0;
             if (!pbReadVarint(pb, len, &pos, &bl) || bl > len - pos) break;
-            if (suidCnt == 0u && bl >= 18u) {
-                uint32_t sp = 0;
-                const uint8_t *sb = pb + pos;
-                while (sp < bl) {
-                    uint64_t st = 0;
-                    if (!pbReadVarint(sb, static_cast<uint32_t>(bl), &sp, &st)) break;
-                    uint32_t sf = static_cast<uint32_t>(st >> 3), sw = static_cast<uint32_t>(st & 7u);
-                    if (sf == 1u && sw == 1u && sp + 8u <= bl) { firstSuid.lo = rdLe64(sb + sp); sp += 8u; }
-                    else if (sf == 2u && sw == 1u && sp + 8u <= bl) { firstSuid.hi = rdLe64(sb + sp); sp += 8u; }
-                    else if (!pbSkip(sb, static_cast<uint32_t>(bl), &sp, sw)) break;
-                }
-            }
+            if (suidCnt == 0u) (void)decodeSuidMsg(pb + pos, static_cast<uint32_t>(bl), &firstSuid);
             suidCnt++;
             pos += static_cast<uint32_t>(bl);
         } else {
@@ -313,40 +405,63 @@ static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_
     s->suidEvents++;
     noteSeenType(s, dtype, suidCnt);
     if (!strcmp(dtype, "suid") && suidCnt) s->suidSelfFound = suidCnt;
-    if (!strcmp(dtype, "ambient_light") && suidCnt) {
+    if (!strcmp(dtype, "ambient_light") && suidCnt && suidNonZero(firstSuid)) {
+        const bool already = s->alsSubscribed && suidEq(s->alsSuid, firstSuid);
         s->alsFound = suidCnt;
         s->alsSuid = firstSuid;
-        uint8_t cfgPb[128];
-        uint32_t clen = buildClientReqPb(cfgPb, sizeof(cfgPb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
-        if (clen) (void)sendSnsPb(qrtr, s, cfgPb, clen);
-    }
-    if (!strcmp(dtype, "color") && suidCnt) {
-        s->colorFound = suidCnt;
-        s->colorSuid = firstSuid;
-        uint8_t pb[128];
-        // 1. Query attributes (NAME / VENDOR)
-        uint32_t alen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgAttrReq, nullptr, 0u);
-        if (alen) (void)sendSnsPb(qrtr, s, pb, alen);
-        // 2. Subscribe ON_CHANGE_CFG(514)
-        uint32_t clen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
-        if (clen) (void)sendSnsPb(qrtr, s, pb, clen);
-        // 3. Also request STREAM_CFG(513) at 2.0 Hz (0x40000000) in case sensor is streaming-type
-        uint8_t rateInner[8];
-        uint32_t rp = pbPutFixed32(rateInner, 0u, sizeof(rateInner), 1u, 0x40000000u); // 2.0f
-        if (rp) {
-            uint32_t slen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgStreamCfg, rateInner, rp);
-            if (slen) (void)sendSnsPb(qrtr, s, pb, slen);
+        if (!already) {
+            s->alsSubscribed = 1u;
+            s->alsStreamType = kStreamUnknown;
+            uint8_t reqPb[128];
+            const uint32_t alen = buildClientReqPb(reqPb, sizeof(reqPb), firstSuid, kMsgAttrReq, nullptr, 0u);
+            if (alen) (void)sendSnsPbPort(qrtr, s, kLocalPort, reqPb, alen);
+            // Subscribe ON_CHANGE_CFG(514) on kLocalPort; if attr later reports STREAMING, we upgrade to STREAM_CFG.
+            const uint32_t clen = buildClientReqPb(reqPb, sizeof(reqPb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
+            if (clen) (void)sendSnsPbPort(qrtr, s, kLocalPort, reqPb, clen);
         }
     }
-    if (!strcmp(dtype, "rgb") && suidCnt) { s->rgbFound = suidCnt; s->rgbSuid = firstSuid; }
+    if (!strcmp(dtype, "color") && suidCnt && suidNonZero(firstSuid)) {
+        const bool already = s->colorSubscribed && suidEq(s->colorSuid, firstSuid);
+        s->colorFound = suidCnt;
+        s->colorSuid = firstSuid;
+        if (!already) {
+            s->colorSubscribed = 1u;
+            s->colorStreamType = kStreamUnknown;
+            uint8_t reqPb[128];
+            const uint32_t alen = buildClientReqPb(reqPb, sizeof(reqPb), firstSuid, kMsgAttrReq, nullptr, 0u);
+            if (alen) (void)sendSnsPbPort(qrtr, s, kLocalPortColor, reqPb, alen);
+            // Subscribe ON_CHANGE_CFG(514) on isolated kLocalPortColor (do NOT blindly overwrite with STREAM_CFG!).
+            const uint32_t clen = buildClientReqPb(reqPb, sizeof(reqPb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
+            if (clen) (void)sendSnsPbPort(qrtr, s, kLocalPortColor, reqPb, clen);
+        }
+    }
+    if (!strcmp(dtype, "rgb") && suidCnt && suidNonZero(firstSuid)) {
+        s->rgbFound = suidCnt;
+        s->rgbSuid = firstSuid;
+        // Fallback: if no dedicated "color" sensor was found yet, subscribe to "rgb" on kLocalPortColor
+        if (!s->colorFound && !s->colorSubscribed) {
+            s->colorSubscribed = 1u;
+            s->colorStreamType = kStreamUnknown;
+            uint8_t reqPb[128];
+            const uint32_t alen = buildClientReqPb(reqPb, sizeof(reqPb), firstSuid, kMsgAttrReq, nullptr, 0u);
+            if (alen) (void)sendSnsPbPort(qrtr, s, kLocalPortColor, reqPb, alen);
+            const uint32_t clen = buildClientReqPb(reqPb, sizeof(reqPb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
+            if (clen) (void)sendSnsPbPort(qrtr, s, kLocalPortColor, reqPb, clen);
+        }
+    }
     if (!strcmp(dtype, "proximity") && suidCnt) s->proxFound = suidCnt;
     if (!strcmp(dtype, "registry") && suidCnt) s->regFound = suidCnt;
 }
 
-static inline void decodeAttrEvent(State *s, const uint8_t *pb, uint32_t len)
+static inline void decodeAttrEvent(x1e_qrtr::State *qrtr, State *s, const Suid &evSuid,
+                                   const uint8_t *pb, uint32_t len)
 {
     s->attrEvents++;
-    // sns_std_attr_event: repeated field 1 (sns_std_attr: field 1=attr_id varint, field 2=value msg -> field 1 values -> field 1 str)
+    const bool isAls = s->alsFound && suidEq(evSuid, s->alsSuid);
+    const bool isColor = (s->colorFound && suidEq(evSuid, s->colorSuid)) ||
+                         (s->rgbFound && suidEq(evSuid, s->rgbSuid));
+    // sns_std_attr_event: repeated field 1 (sns_std_attr: field 1=attr_id varint,
+    // field 2=value msg -> field 1 values -> field 2=str, field 4=sint (zigzag varint))
     uint32_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -371,8 +486,7 @@ static inline void decodeAttrEvent(State *s, const uint8_t *pb, uint32_t len)
                     valMsg = ab + ap; valLen = static_cast<uint32_t>(vl); ap += valLen;
                 } else if (!pbSkip(ab, static_cast<uint32_t>(alen), &ap, aw)) break;
             }
-            if ((attrId == 0u || attrId == 1u) && valMsg && valLen > 0u) {
-                // valMsg = sns_std_attr_value: field 1 = repeated data (sns_std_attr_value_data: field 2 = str)
+            if ((attrId == 0u || attrId == 1u || attrId == 2u) && valMsg && valLen > 0u) {
                 uint32_t vp = 0;
                 while (vp < valLen) {
                     uint64_t vt = 0;
@@ -387,15 +501,35 @@ static inline void decodeAttrEvent(State *s, const uint8_t *pb, uint32_t len)
                             uint64_t dt = 0;
                             if (!pbReadVarint(db, static_cast<uint32_t>(dl), &dp, &dt)) break;
                             uint32_t df = static_cast<uint32_t>(dt >> 3), dw = static_cast<uint32_t>(dt & 7u);
-                            if (df == 2u && dw == 2u) {
+                            if ((attrId == 0u || attrId == 1u) && df == 2u && dw == 2u) {
                                 uint64_t sl = 0;
                                 if (!pbReadVarint(db, static_cast<uint32_t>(dl), &dp, &sl) || sl > dl - dp) break;
-                                char *dst = (attrId == 0u) ? s->colorName : s->colorVendor;
-                                size_t cap = (attrId == 0u) ? sizeof(s->colorName) : sizeof(s->colorVendor);
-                                size_t c = (sl < cap - 1u) ? static_cast<size_t>(sl) : cap - 1u;
-                                memcpy(dst, db + dp, c);
-                                dst[c] = '\0';
+                                // Prefer populating colorName/colorVendor from color sensor (or ALS if empty)
+                                if (isColor || !s->colorName[0]) {
+                                    char *dst = (attrId == 0u) ? s->colorName : s->colorVendor;
+                                    size_t cap = (attrId == 0u) ? sizeof(s->colorName) : sizeof(s->colorVendor);
+                                    size_t c = (sl < cap - 1u) ? static_cast<size_t>(sl) : cap - 1u;
+                                    memcpy(dst, db + dp, c);
+                                    dst[c] = '\0';
+                                }
                                 dp += static_cast<uint32_t>(sl);
+                            } else if (attrId == 2u && df == 4u && dw == 0u) {
+                                // sns_std_attr_value_data.sint (sfixed/sint64 zigzag-encoded stream_type)
+                                uint64_t zz = 0;
+                                if (!pbReadVarint(db, static_cast<uint32_t>(dl), &dp, &zz)) break;
+                                const int64_t stVal = static_cast<int64_t>((zz >> 1) ^ (0ULL - (zz & 1ULL)));
+                                if (stVal >= 0 && stVal <= 3) {
+                                    const uint8_t st = static_cast<uint8_t>(stVal);
+                                    if (isAls && s->alsStreamType != st) {
+                                        s->alsStreamType = st;
+                                        if (st == kStreamStreaming)
+                                            sendStreamCfg(qrtr, s, kLocalPort, s->alsSuid, 0x40000000u); // 2.0 Hz
+                                    } else if (isColor && s->colorStreamType != st) {
+                                        s->colorStreamType = st;
+                                        if (st == kStreamStreaming)
+                                            sendStreamCfg(qrtr, s, kLocalPortColor, evSuid, 0x40000000u); // 2.0 Hz
+                                    }
+                                }
                             } else if (!pbSkip(db, static_cast<uint32_t>(dl), &dp, dw)) break;
                         }
                         vp += static_cast<uint32_t>(dl);
@@ -407,10 +541,137 @@ static inline void decodeAttrEvent(State *s, const uint8_t *pb, uint32_t len)
     }
 }
 
+static inline void handleSensorDataEvent(State *s, const Suid &evSuid, uint32_t dstPort,
+                                         const uint8_t *epl, uint32_t eplLen)
+{
+    ensureDefaults(s);
+    // sns_std_sensor_event: field 1 = packed or unpacked repeated float32 data
+    uint32_t sp = 0;
+    uint32_t dataBits[6] = {};
+    uint32_t nData = 0;
+    while (sp < eplLen && nData < 6u) {
+        uint64_t st = 0;
+        if (!pbReadVarint(epl, eplLen, &sp, &st)) break;
+        const uint32_t sf = static_cast<uint32_t>(st >> 3), sw = static_cast<uint32_t>(st & 7u);
+        if (sf == 1u && sw == 5u && sp + 4u <= eplLen) {
+            dataBits[nData++] = rdLe32(epl + sp);
+            sp += 4u;
+        } else if (sf == 1u && sw == 2u) {
+            uint64_t plen = 0;
+            if (!pbReadVarint(epl, eplLen, &sp, &plen) || plen > eplLen - sp) break;
+            const uint32_t endP = sp + static_cast<uint32_t>(plen);
+            while (sp + 4u <= endP && nData < 6u) {
+                dataBits[nData++] = rdLe32(epl + sp);
+                sp += 4u;
+            }
+            sp = endP;
+        } else if (!pbSkip(epl, eplLen, &sp, sw)) break;
+    }
+    if (nData == 0u) return;
+
+    const bool matchAls = (s->alsFound && suidNonZero(evSuid) && suidEq(evSuid, s->alsSuid));
+    const bool matchColor = (s->colorFound && suidNonZero(evSuid) && suidEq(evSuid, s->colorSuid)) ||
+                            (s->rgbFound && suidNonZero(evSuid) && suidEq(evSuid, s->rgbSuid)) ||
+                            (!matchAls && dstPort == kLocalPortColor);
+
+    if (matchColor && !matchAls) {
+        s->colorEvents++;
+        s->lastColorNData = nData;
+        for (uint32_t i = 0; i < nData && i < 6u; ++i)
+            s->lastColorCentis[i] = f32BitsToCentis(dataBits[i]);
+
+        bool updatedColor = false;
+        // Format A: [lux, cct_K, chrom_x, chrom_y] (standard Qualcomm color / TCS3701 color)
+        if (nData >= 4u) {
+            const uint32_t c1 = s->lastColorCentis[1] / 100u;
+            const uint32_t x10k = f32BitsToScaled(dataBits[2], 10000ULL, 10000u);
+            const uint32_t y10k = f32BitsToScaled(dataBits[3], 10000ULL, 10000u);
+            if (c1 >= 1500u && c1 <= 25000u &&
+                x10k >= 1000u && x10k <= 8000u && y10k >= 1000u && y10k <= 8000u) {
+                s->cachedCctK = static_cast<uint16_t>(c1);
+                s->cachedChromX = static_cast<uint16_t>(x10k);
+                s->cachedChromY = static_cast<uint16_t>(y10k);
+                s->hasColor = 1u;
+                updatedColor = true;
+                if (!s->hasLux) {
+                    s->cachedLuxCentis = s->lastColorCentis[0];
+                    s->lastLuxMilli = static_cast<int32_t>(s->cachedLuxCentis * 10u);
+                }
+            }
+        }
+        // Format B: CIE XYZ [X, Y, Z, (optional cct or clear)] -> derive chromaticity (x, y) & CCT
+        if (!updatedColor && nData >= 3u) {
+            const uint64_t xScaled = f32BitsToScaled(dataBits[0], 1000ULL, 100000000u);
+            const uint64_t yScaled = f32BitsToScaled(dataBits[1], 1000ULL, 100000000u);
+            const uint64_t zScaled = f32BitsToScaled(dataBits[2], 1000ULL, 100000000u);
+            const uint64_t sum = xScaled + yScaled + zScaled;
+            if (sum > 0u) {
+                const uint32_t x10k = static_cast<uint32_t>((xScaled * 10000ULL + sum / 2u) / sum);
+                const uint32_t y10k = static_cast<uint32_t>((yScaled * 10000ULL + sum / 2u) / sum);
+                if (x10k >= 1000u && x10k <= 8000u && y10k >= 1000u && y10k <= 8000u) {
+                    s->cachedChromX = static_cast<uint16_t>(x10k);
+                    s->cachedChromY = static_cast<uint16_t>(y10k);
+                    uint16_t cct = chromXyToCctKelvin(s->cachedChromX, s->cachedChromY);
+                    if (nData >= 4u) {
+                        const uint32_t c3 = s->lastColorCentis[3] / 100u;
+                        if (c3 >= 1500u && c3 <= 25000u) cct = static_cast<uint16_t>(c3);
+                    }
+                    s->cachedCctK = cct;
+                    s->hasColor = 1u;
+                    updatedColor = true;
+                }
+            }
+        }
+        // Format C: [lux, cct] (2-field lux+CCT without xy)
+        if (!updatedColor && nData >= 2u) {
+            const uint32_t c1 = s->lastColorCentis[1] / 100u;
+            if (c1 >= 1500u && c1 <= 25000u) {
+                s->cachedCctK = static_cast<uint16_t>(c1);
+                s->hasColor = 1u;
+                updatedColor = true;
+                if (!s->hasLux) {
+                    s->cachedLuxCentis = s->lastColorCentis[0];
+                    s->lastLuxMilli = static_cast<int32_t>(s->cachedLuxCentis * 10u);
+                }
+            }
+        }
+        if (updatedColor && s->onAlsSample && (s->hasLux || !s->alsFound)) {
+            s->onAlsSample(s->alsCtx, s->cachedLuxCentis, s->cachedCctK, s->cachedChromX, s->cachedChromY);
+        }
+        return;
+    }
+
+    // ambient_light (sns_ambient_light.proto: data[0]=lux, data[1]=raw_adc)
+    // Preserve cached CCT / chromaticity from color sensor (never overwrite CCT with raw_adc!).
+    s->alsEvents++;
+    s->lastNData = nData;
+    for (uint32_t i = 0; i < nData && i < 6u; ++i)
+        s->lastCentis[i] = f32BitsToCentis(dataBits[i]);
+    s->cachedLuxCentis = s->lastCentis[0];
+    s->hasLux = 1u;
+    s->lastLuxMilli = static_cast<int32_t>(s->cachedLuxCentis * 10u);
+
+    // If no separate color sensor exists and a 4-field [lux, cct, x, y] arrives on ALS, accept color too
+    if (!s->colorFound && !s->rgbFound && nData >= 4u) {
+        const uint32_t c1 = s->lastCentis[1] / 100u;
+        const uint32_t x10k = f32BitsToScaled(dataBits[2], 10000ULL, 10000u);
+        const uint32_t y10k = f32BitsToScaled(dataBits[3], 10000ULL, 10000u);
+        if (c1 >= 1500u && c1 <= 25000u &&
+            x10k >= 1000u && x10k <= 8000u && y10k >= 1000u && y10k <= 8000u) {
+            s->cachedCctK = static_cast<uint16_t>(c1);
+            s->cachedChromX = static_cast<uint16_t>(x10k);
+            s->cachedChromY = static_cast<uint16_t>(y10k);
+            s->hasColor = 1u;
+        }
+    }
+    if (s->onAlsSample)
+        s->onAlsSample(s->alsCtx, s->cachedLuxCentis, s->cachedCctK, s->cachedChromX, s->cachedChromY);
+}
+
 static inline void onQrtrData(x1e_qrtr::State *qrtr, State *s, uint32_t dstPort,
                               const uint8_t *payload, uint32_t payloadLen)
 {
-    if (!s || dstPort != kLocalPort) return;
+    if (!s || (dstPort != kLocalPort && dstPort != kLocalPortColor)) return;
     QcomQmiMessage qm{};
     if (qcom_qmi_parse(payload, payloadLen, &qm) != 0) return;
 
@@ -429,7 +690,27 @@ static inline void onQrtrData(x1e_qrtr::State *qrtr, State *s, uint32_t dstPort,
         const uint16_t pbLen = static_cast<uint16_t>(ptlv[0] | (static_cast<uint16_t>(ptlv[1]) << 8));
         if (static_cast<uint32_t>(pbLen) + 2u > psz) return;
         const uint8_t *pb = ptlv + 2u;
-        // Parse sns_client_event_msg: field 1=suid, field 2=events (repeated)
+
+        // First pass: extract field 1 = source SUID of sns_client_event_msg
+        Suid evSuid = { 0u, 0u };
+        {
+            uint32_t p1 = 0;
+            while (p1 < pbLen) {
+                uint64_t tag = 0;
+                if (!pbReadVarint(pb, pbLen, &p1, &tag)) break;
+                const uint32_t field = static_cast<uint32_t>(tag >> 3);
+                const uint32_t wt = static_cast<uint32_t>(tag & 7u);
+                if (field == 1u && wt == 2u) {
+                    uint64_t sl = 0;
+                    if (!pbReadVarint(pb, pbLen, &p1, &sl) || sl > pbLen - p1) break;
+                    (void)decodeSuidMsg(pb + p1, static_cast<uint32_t>(sl), &evSuid);
+                    break;
+                }
+                if (!pbSkip(pb, pbLen, &p1, wt)) break;
+            }
+        }
+
+        // Second pass: dispatch field 2 = events (repeated)
         uint32_t pos = 0;
         while (pos < pbLen) {
             uint64_t tag = 0;
@@ -459,54 +740,9 @@ static inline void onQrtrData(x1e_qrtr::State *qrtr, State *s, uint32_t dstPort,
                 if (msgId == kMsgSuidEvent && epl) {
                     decodeSuidEvent(qrtr, s, epl, eplLen);
                 } else if (msgId == kMsgAttrEvent && epl) {
-                    decodeAttrEvent(s, epl, eplLen);
+                    decodeAttrEvent(qrtr, s, evSuid, epl, eplLen);
                 } else if (msgId == kMsgSensorEvent && epl) {
-                    s->alsEvents++;
-                    // sns_std_sensor_event: field 1 = packed or unpacked repeated float32 data
-                    uint32_t sp = 0;
-                    uint32_t dataBits[6] = {};
-                    uint32_t nData = 0;
-                    while (sp < eplLen && nData < 6u) {
-                        uint64_t st = 0;
-                        if (!pbReadVarint(epl, eplLen, &sp, &st)) break;
-                        uint32_t sf = static_cast<uint32_t>(st >> 3), sw = static_cast<uint32_t>(st & 7u);
-                        if (sf == 1u && sw == 5u && sp + 4u <= eplLen) {
-                            dataBits[nData++] = rdLe32(epl + sp);
-                            sp += 4u;
-                        } else if (sf == 1u && sw == 2u) {
-                            uint64_t plen = 0;
-                            if (!pbReadVarint(epl, eplLen, &sp, &plen) || plen > eplLen - sp) break;
-                            uint32_t endP = sp + static_cast<uint32_t>(plen);
-                            while (sp + 4u <= endP && nData < 6u) {
-                                dataBits[nData++] = rdLe32(epl + sp);
-                                sp += 4u;
-                            }
-                            sp = endP;
-                        } else if (!pbSkip(epl, eplLen, &sp, sw)) break;
-                    }
-                    s->lastNData = nData;
-                    for (uint32_t i = 0; i < nData && i < 6u; ++i)
-                        s->lastCentis[i] = f32BitsToCentis(dataBits[i]);
-                    if (nData >= 1u) {
-                        const uint32_t luxC = s->lastCentis[0];
-                        uint16_t cctK = 6500u;
-                        if (nData >= 2u) {
-                            uint32_t c1 = s->lastCentis[1] / 100u;
-                            if (c1 >= 1500u && c1 <= 25000u) cctK = static_cast<uint16_t>(c1);
-                        }
-                        uint16_t cx = 3127u, cy = 3290u;
-                        if (nData >= 4u) {
-                            uint32_t x10k = f32BitsToScaled(dataBits[2], 10000ULL, 10000u);
-                            uint32_t y10k = f32BitsToScaled(dataBits[3], 10000ULL, 10000u);
-                            if (x10k >= 1000u && x10k <= 8000u && y10k >= 1000u && y10k <= 8000u) {
-                                cx = static_cast<uint16_t>(x10k);
-                                cy = static_cast<uint16_t>(y10k);
-                            }
-                        }
-                        s->lastLuxMilli = static_cast<int32_t>(luxC * 10u);
-                        if (s->onAlsSample)
-                            s->onAlsSample(s->alsCtx, luxC, cctK, cx, cy);
-                    }
+                    handleSensorDataEvent(s, evSuid, dstPort, epl, eplLen);
                 }
                 pos += static_cast<uint32_t>(elen);
             } else {
@@ -521,12 +757,23 @@ static inline int runProbe(x1e_qrtr::State *qrtr, State *s)
     if (!qrtr || !s) return -1;
     if (x1e_qrtr::findRemote(qrtr, x1e_qrtr::kSvcQmiSnsClient) < 0)
         return -2; // QMI_SNS (0x190) not online yet
+    ensureDefaults(s);
     s->active = 1u;
     s->seenTypes[0] = '\0';
-    static const char *const kQueries[] = { "registry", "ambient_light", "color", "rgb", "proximity", "accel", "hall", "suid" };
+    struct QuerySpec { const char *name; bool watch; };
+    static const QuerySpec kQueries[] = {
+        { "registry",      true  },
+        { "ambient_light", true  },
+        { "color",         true  },
+        { "rgb",           true  },
+        { "proximity",     false },
+        { "accel",         false },
+        { "hall",          false },
+        { "suid",          false },
+    };
     int sent = 0;
     for (unsigned i = 0; i < sizeof(kQueries) / sizeof(kQueries[0]); ++i) {
-        if (sendSuidLookup(qrtr, s, kQueries[i]) == 0)
+        if (sendSuidLookup(qrtr, s, kQueries[i].name, kQueries[i].watch) == 0)
             sent++;
     }
     return sent > 0 ? 0 : -3;
@@ -538,7 +785,8 @@ static inline size_t formatStatus(const State *s, char *buf, size_t cap)
     int n = snprintf(
         buf, cap,
         "act=%u req=%u respOk=%u respErr=%u ind=%u suidEv=%u attrEv=%u self=%u als=%u color=%u rgb=%u prox=%u reg=%u "
-        "alsEv=%u n=%u v=[%u.%02u,%u.%02u,%u.%02u,%u.%02u] cname=\"%s\" cvend=\"%s\" seen=[%s]",
+        "alsEv=%u colEv=%u n=%u v=[%u.%02u,%u.%02u,%u.%02u,%u.%02u] cn=%u cv=[%u.%02u,%u.%02u,%u.%02u,%u.%02u] "
+        "cname=\"%s\" cvend=\"%s\" seen=[%s]",
         s ? (unsigned)s->active : 0u,
         s ? s->reqSent : 0u,
         s ? s->respOk : 0u,
@@ -553,11 +801,17 @@ static inline size_t formatStatus(const State *s, char *buf, size_t cap)
         s ? s->proxFound : 0u,
         s ? s->regFound : 0u,
         s ? s->alsEvents : 0u,
+        s ? s->colorEvents : 0u,
         s ? s->lastNData : 0u,
         s ? s->lastCentis[0] / 100u : 0u, s ? s->lastCentis[0] % 100u : 0u,
         s ? s->lastCentis[1] / 100u : 0u, s ? s->lastCentis[1] % 100u : 0u,
         s ? s->lastCentis[2] / 100u : 0u, s ? s->lastCentis[2] % 100u : 0u,
         s ? s->lastCentis[3] / 100u : 0u, s ? s->lastCentis[3] % 100u : 0u,
+        s ? s->lastColorNData : 0u,
+        s ? s->lastColorCentis[0] / 100u : 0u, s ? s->lastColorCentis[0] % 100u : 0u,
+        s ? s->lastColorCentis[1] / 100u : 0u, s ? s->lastColorCentis[1] % 100u : 0u,
+        s ? s->lastColorCentis[2] / 100u : 0u, s ? s->lastColorCentis[2] % 100u : 0u,
+        s ? s->lastColorCentis[3] / 100u : 0u, s ? s->lastColorCentis[3] % 100u : 0u,
         (s && s->colorName[0]) ? s->colorName : "",
         (s && s->colorVendor[0]) ? s->colorVendor : "",
         (s && s->seenTypes[0]) ? s->seenTypes : "");
