@@ -209,6 +209,39 @@ static void testFastRpcCoreAppsStd()
                                          inWire, inLen, outWire, sizeof(outWire), &outLen) == X1E_FRPC_AEE_SUCCESS);
     }
 
+    // 3b. apps_std_fread (method 4): exact-size read must return is_eof=0 (POSIX / SensorsRpc.c semantics),
+    // respect trailing requested out_lens, and only report is_eof=1 on a subsequent short read!
+    {
+        vfs.pos = 0u;
+        uint32_t req[2] = { 3u, vfs.size };
+        X1EFrpcOutBuf ib[1] = { { reinterpret_cast<uint8_t *>(req), sizeof(req) } };
+        uint32_t inLen = x1e_frpc_encode_outbufs(1u, ib, inWire, sizeof(inWire));
+        // Append DSP's trailing n_out=2 requested output buffer lengths: out0=8, out1=vfs.size+4
+        wrLe32(inWire + inLen + 0u, 8u);
+        wrLe32(inWire + inLen + 4u, vfs.size + 4u);
+        inLen += 8u;
+
+        uint32_t rc = x1e_frpc_dispatch_reverse(&ops, 1u, x1e_frpc_scalars(4u, 1u, 2u),
+                                                inWire, inLen, outWire, sizeof(outWire), &outLen);
+        assert(rc == X1E_FRPC_AEE_SUCCESS);
+        X1EFrpcInBuf dec[2] = {};
+        assert(x1e_frpc_decode_inbufs(2u, outWire, outLen, dec, 2u) == 0);
+        assert(dec[0].len == 8u);
+        assert(rdLe32(dec[0].ptr + 0u) == vfs.size); // got == want
+        assert(rdLe32(dec[0].ptr + 4u) == 0u);       // exact-size read MUST NOT set is_eof=1!
+        assert(dec[1].len == vfs.size + 4u);         // respects trailing out_lens[1]
+        assert(memcmp(dec[1].ptr, sample, vfs.size) == 0);
+
+        // Next fread at EOF returns got=0, is_eof=1
+        rc = x1e_frpc_dispatch_reverse(&ops, 1u, x1e_frpc_scalars(4u, 1u, 2u),
+                                       inWire, inLen, outWire, sizeof(outWire), &outLen);
+        assert(rc == X1E_FRPC_AEE_SUCCESS);
+        assert(x1e_frpc_decode_inbufs(2u, outWire, outLen, dec, 2u) == 0);
+        assert(rdLe32(dec[0].ptr + 0u) == 0u);
+        assert(rdLe32(dec[0].ptr + 4u) == 1u);
+        vfs.pos = 0u;
+    }
+
     // 4. apps_std_ftrunc (method 31, sub 32)
     {
         uint32_t req[3] = { 32u, 3u, 9u };

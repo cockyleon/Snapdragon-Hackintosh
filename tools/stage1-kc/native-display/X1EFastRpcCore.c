@@ -143,11 +143,14 @@ int x1e_frpc_parse_rsp(const uint8_t *buf, uint32_t len, X1EFrpcRsp *out) {
 
 /* ==================== Reverse-RPC 8-byte iobuffer codec ==================== */
 
-int x1e_frpc_decode_inbufs(uint32_t n_inbufs, const uint8_t *wire, uint32_t wire_len,
-                           X1EFrpcInBuf *out_bufs, uint32_t max_bufs) {
-    if (n_inbufs > max_bufs) return -22;
-    if (n_inbufs == 0u) return 0;
-    if (!wire || !out_bufs) return -22;
+static int decode_inbufs_and_outlens(uint32_t n_inbufs, uint32_t n_outbufs,
+                                     const uint8_t *wire, uint32_t wire_len,
+                                     X1EFrpcInBuf *out_bufs, uint32_t max_bufs,
+                                     uint32_t *out_lens, uint32_t *have_out_lens) {
+    if (have_out_lens) *have_out_lens = 0u;
+    if (n_inbufs > max_bufs || n_outbufs > max_bufs) return -22;
+    if (n_inbufs == 0u && n_outbufs == 0u) return 0;
+    if (!wire || (n_inbufs > 0u && !out_bufs)) return -22;
 
     uint32_t pos = 0u;
     for (uint32_t i = 0; i < n_inbufs; ++i) {
@@ -166,7 +169,19 @@ int x1e_frpc_decode_inbufs(uint32_t n_inbufs, const uint8_t *wire, uint32_t wire
             out_bufs[i].len = 0u;
         }
     }
+    if (out_lens && n_outbufs > 0u && pos <= wire_len && wire_len - pos >= n_outbufs * 4u) {
+        for (uint32_t i = 0; i < n_outbufs; ++i) {
+            out_lens[i] = fr_rd32(wire + pos);
+            pos += 4u;
+        }
+        if (have_out_lens) *have_out_lens = 1u;
+    }
     return 0;
+}
+
+int x1e_frpc_decode_inbufs(uint32_t n_inbufs, const uint8_t *wire, uint32_t wire_len,
+                           X1EFrpcInBuf *out_bufs, uint32_t max_bufs) {
+    return decode_inbufs_and_outlens(n_inbufs, 0u, wire, wire_len, out_bufs, max_bufs, NULL, NULL);
 }
 
 uint32_t x1e_frpc_encode_outbufs(uint32_t n_outbufs, const X1EFrpcOutBuf *out_bufs,
@@ -254,9 +269,13 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
     const uint32_t n_in    = x1e_frpc_sc_inbufs(sc);
     const uint32_t n_out   = x1e_frpc_sc_outbufs(sc);
     X1EFrpcInBuf ib[X1E_FRPC_MAX_ARGS];
+    uint32_t out_lens[X1E_FRPC_MAX_ARGS];
+    uint32_t have_out_lens = 0u;
     memset(ib, 0, sizeof(ib));
-    if (n_in > X1E_FRPC_MAX_ARGS ||
-        x1e_frpc_decode_inbufs(n_in, in_wire, in_wire_len, ib, X1E_FRPC_MAX_ARGS) != 0) {
+    memset(out_lens, 0, sizeof(out_lens));
+    if (n_in > X1E_FRPC_MAX_ARGS || n_out > X1E_FRPC_MAX_ARGS ||
+        decode_inbufs_and_outlens(n_in, n_out, in_wire, in_wire_len,
+                                  ib, X1E_FRPC_MAX_ARGS, out_lens, &have_out_lens) != 0) {
         return X1E_FRPC_AEE_EBADPARM;
     }
 
@@ -355,21 +374,27 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
         if (n_in < 1u || ib[0].len < 8u || !ops->read_file) return X1E_FRPC_AEE_EBADPARM;
         const int fd = (int)fr_rd32(ib[0].ptr + 0u);
         const uint32_t want = fr_rd32(ib[0].ptr + 4u);
+        const uint32_t out1_len = (have_out_lens && n_out >= 2u && out_lens[1] >= want) ? out_lens[1] : want;
         const uint32_t data_off = 24u;
-        if (want > out_wire_cap || data_off > out_wire_cap - want) return X1E_FRPC_AEE_ENOMEMORY;
+        if (out1_len > out_wire_cap || data_off > out_wire_cap - out1_len) return X1E_FRPC_AEE_ENOMEMORY;
         uint32_t got = 0u;
         int eof = 0;
         if (ops->read_file(ops->ctx, fd, out_wire + data_off, want, &got, &eof) != 0) {
             return X1E_FRPC_AEE_EFAILED;
         }
-        if (got < want) memset(out_wire + data_off + got, 0, want - got);
+        if (got > want) got = want;
+        if (got < out1_len) memset(out_wire + data_off + got, 0, out1_len - got);
+        /* POSIX / Qualcomm apps_std_fread semantics (verified against PianoSensors/SensorsRpc.c):
+         * is_eof is 1 ONLY on a short read (got < want), NEVER when an exact-size read reaches file end! */
+        const uint32_t is_eof = (got < want) ? 1u : 0u;
         fr_wr32(out_wire + 0u,  8u);
         fr_wr32(out_wire + 4u,  0u);
         fr_wr32(out_wire + 8u,  got);
-        fr_wr32(out_wire + 12u, eof ? 1u : 0u);
-        fr_wr32(out_wire + 16u, want);
+        fr_wr32(out_wire + 12u, is_eof);
+        fr_wr32(out_wire + 16u, out1_len);
         fr_wr32(out_wire + 20u, 0u);
-        *out_wire_len = data_off + want;
+        *out_wire_len = data_off + out1_len;
+        if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, is_eof ? "fread_eof" : "fread_ok", X1E_FRPC_AEE_SUCCESS);
         return X1E_FRPC_AEE_SUCCESS;
     }
     case 5u: { /* apps_std_fwrite(fd, data -> {written, is_eof}) */

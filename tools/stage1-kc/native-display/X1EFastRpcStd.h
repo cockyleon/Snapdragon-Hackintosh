@@ -407,12 +407,14 @@ static const char *lookupSoc0Virtual(const char *path)
     if (strcmp(f, "platform_subtype") == 0)     return "0\n";
     if (strcmp(f, "platform_subtype_id") == 0)  return "0\n";
     if (strcmp(f, "platform_version") == 0)     return "65536\n";
-    if (strcmp(f, "revision") == 0)             return "1.0\n";
+    if (strcmp(f, "revision") == 0)             return "2.1\n";
     return nullptr;
 }
 
+/* Qualcomm ADSP sns_registry_parser.c directive syntax (verified against qcadsp8380.mbn & sns_reg.conf):
+ * MUST use file=config=... and file=output=... (NEVER dir=config= / dir=output=). */
 static constexpr const char *kDefaultSnsRegConfig =
-    "version=1\n"
+    "version=2\n"
     "file=hw_platform=/sys/devices/soc0/hw_platform\n"
     "file=soc_id=/sys/devices/soc0/soc_id\n"
     "file=platform_subtype=/sys/devices/soc0/platform_subtype\n"
@@ -422,8 +424,8 @@ static constexpr const char *kDefaultSnsRegConfig =
     "file=machine=/sys/devices/soc0/machine\n"
     "file=family=/sys/devices/soc0/family\n"
     "file=input=json.lst\n"
-    "dir=config=/vendor/etc/sensors/config\n"
-    "dir=output=/mnt/vendor/persist/sensors/registry/registry\n";
+    "file=config=/vendor/etc/sensors/config\n"
+    "file=output=/mnt/vendor/persist/sensors/registry/registry\n";
 
 static bool isSnsRegConfigPath(const char *path)
 {
@@ -433,20 +435,25 @@ static bool isSnsRegConfigPath(const char *path)
            strcmp(path, "sns_reg_config") == 0;
 }
 
-static bool vfsFileIsJsonCache(void *vh, uint64_t sz)
+/* Reject both Windows JSON-cache sns_reg_config ('{') and legacy invalid dir=config=/dir=output= files. */
+static bool vfsSnsRegConfigInvalid(void *vh, uint64_t sz)
 {
     if (!vh || sz == 0u) return true;
-    uint8_t head[16] = {};
-    const size_t n = (sz < sizeof(head)) ? static_cast<size_t>(sz) : sizeof(head);
+    char head[512] = {};
+    const size_t n = (sz < sizeof(head) - 1u) ? static_cast<size_t>(sz) : (sizeof(head) - 1u);
     if (x1e_adsp_fw_read(vh, 0u, head, n) != 0)
         return true;
-    for (size_t i = 0; i < n; ++i) {
-        const uint8_t c = head[i];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
-            continue;
-        return c == '{';
-    }
-    return true;
+    head[n] = '\0';
+    size_t i = 0;
+    while (i < n && (head[i] == ' ' || head[i] == '\t' || head[i] == '\r' || head[i] == '\n'))
+        ++i;
+    if (i >= n || head[i] == '{')
+        return true;
+    if (containsSub(head, "dir=config=") || containsSub(head, "dir=output="))
+        return true;
+    if (!containsSub(head, "file=config=") || !containsSub(head, "file=output="))
+        return true;
+    return false;
 }
 
 static bool mapSensorRoPath(const char *path, char *hostOut, size_t cap, bool useConfigSubdir = false)
@@ -564,9 +571,9 @@ static int opsOpenFile(void *, const char *path, const char *mode)
             void *vh = nullptr;
             uint64_t sz = 0;
             if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
-                if (isRegCfg && vfsFileIsJsonCache(vh, sz)) {
+                if (isRegCfg && vfsSnsRegConfigInvalid(vh, sz)) {
                     x1e_adsp_fw_close(vh);
-                    IOLog("[x1e-fastrpc] Ignoring JSON-cache sns_reg_config on disk; serving directive fallback\n");
+                    IOLog("[x1e-fastrpc] Ignoring invalid/legacy sns_reg_config on disk; serving file=config/output fallback\n");
                     break;
                 }
                 int fd = allocFdSlot();
@@ -627,7 +634,8 @@ static int opsReadFile(void *, int fd, uint8_t *dst, uint32_t cap, uint32_t *out
         f.pos += want;
     }
     *outRead = want;
-    *outEof = (f.pos >= fsz) ? 1 : 0;
+    /* POSIX fread semantics: EOF only on short read (want < cap), not on exact-size read reaching end. */
+    *outEof = (want < cap) ? 1 : 0;
     return 0;
 }
 
@@ -846,9 +854,9 @@ static int opsStatPath(void *, const char *path, X1EFrpcStat *outSt)
         void *vh = nullptr;
         uint64_t sz = 0;
         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
-            const bool badJson = isRegCfg && vfsFileIsJsonCache(vh, sz);
+            const bool badCfg = isRegCfg && vfsSnsRegConfigInvalid(vh, sz);
             x1e_adsp_fw_close(vh);
-            if (badJson)
+            if (badCfg)
                 break;
             outSt->size = sz;
             outSt->mode = 0100444u;
