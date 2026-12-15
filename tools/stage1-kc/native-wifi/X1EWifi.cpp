@@ -1463,6 +1463,12 @@ void worker(void *, wait_result_t)
             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
             lastState = st.state;
         }
+        if (!radioOn && st.state != NW_STA_OFF && st.state != 0xffffffffu) {
+            // Firmware/radio is already online (e.g. brought up by initial nw_wifi_power(1) or airportd);
+            // notify Apple80211 and awdl0 immediately so early-boot wifip2pd does not cache "no Wi-Fi".
+            radioOn = true;
+            x1e_a80211_driver_available();
+        }
         if (gEthAttached && !gEthAddressSet && (st.mac[0] | st.mac[1] | st.mac[2] | st.mac[3] | st.mac[4] | st.mac[5])) {
             gEth.address(st.mac);
             gEthAddressSet = true;

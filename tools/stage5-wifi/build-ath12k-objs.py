@@ -143,6 +143,26 @@ def patched_bridge(source):
     if old_fail not in text:
         raise ValueError("nw_awdl_bridge.c: expected hwdp sync_vdev fail block not found")
     text = text.replace(old_fail, new_fail, 1)
+
+    # Fix 5 GHz false-positive coex2g=1 under dp_mode=0 (and any other dp_mode):
+    # When en0 is associated on 5 GHz (>= 5180 MHz), only assert 2.4 GHz BT coex while
+    # the hardware ROC is actively dwelling on a 2.4 GHz channel (< 4000 MHz), never just
+    # because the AWDL idle channel sequence mentions ch 6.
+    old_bt_coex = (
+        "  int bt_coex_flag = ch6_active;\n"
+        "  if (dp_mode == 4u && coex.connected && coex.home_freq_mhz >= 5180u) {\n"
+        "    bt_coex_flag = (rt->hw_roc_active && rt->hw_roc_freq_mhz > 0u && rt->hw_roc_freq_mhz < 4000u) ? 1 : 0;\n"
+        "  }"
+    )
+    new_bt_coex = (
+        "  int bt_coex_flag = ch6_active;\n"
+        "  if (coex.connected && coex.home_freq_mhz >= 5180u) {\n"
+        "    bt_coex_flag = (rt->hw_roc_active && rt->hw_roc_freq_mhz > 0u && rt->hw_roc_freq_mhz < 4000u) ? 1 : 0;\n"
+        "  }"
+    )
+    if old_bt_coex not in text:
+        raise ValueError("nw_awdl_bridge.c: expected bt_coex_flag block not found")
+    text = text.replace(old_bt_coex, new_bt_coex, 1)
     return text
 
 

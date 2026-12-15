@@ -78,12 +78,13 @@ uint32_t gAwdlStateLogCount = 0;
 uint32_t gAwdlTxCount = 0, gAwdlTxDrop = 0, gAwdlRxCount = 0, gAwdlRxDrop = 0;
 uint32_t gAwdlAfRxCount = 0, gAwdlAfRxDrop = 0;
 volatile uint32_t gAwdlCoex2g = 0;
-// 硬件高速数据面（dp_mode >= 1）直连 3-Ring TCL 支持标准 1500 B MTU；仅回退 offchan (dp_mode=0) 时降为 1452 B。
-uint32_t gAwdlTargetMtu = 1500u;
+// 默认回退 offchan (dp_mode=0) 使用 1452 B MTU（2.4 GHz / 5 GHz CH 153 均已实机验证稳定）；
+// 硬件高速数据面（dp_mode >= 1）可通过 x1e-awdl-dp=1..4 或 sysctl 启用，自动切换 1500 B MTU。
+uint32_t gAwdlTargetMtu = 1452u;
 volatile uint32_t gAwdlMtuUserOverride = 0u;
 uint32_t gAwdlTxp0 = 0u;
 uint32_t gAwdlTxp1 = 0u;
-uint32_t gAwdlDpMode = 1u;
+uint32_t gAwdlDpMode = 0u;
 uint32_t gLastDataPackets = 0;
 uint64_t gLastDataMoveMs = 0;
 
@@ -891,15 +892,14 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
     if (gAwdlEthOps.mac(ethMac))
         memcpy(gAwdlState->mac, ethMac, 6);
 
-    uint32_t dpMode = 4u;
+    uint32_t dpMode = 0u;
     if (PE_parse_boot_argn("x1e-awdl-dp", &dpMode, sizeof(dpMode))) {
         if (dpMode > 4u)
             dpMode = 4u;
     }
     __atomic_store_n(&gAwdlDpMode, dpMode, __ATOMIC_RELAXED);
     nw_awdl_set_dp_mode(dpMode);
-    if (dpMode == 0u)
-        __atomic_store_n(&gAwdlTargetMtu, 1452u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gAwdlTargetMtu, (dpMode == 0u) ? 1452u : 1500u, __ATOMIC_RELAXED);
 
     if (ifnet_t ifp = awdlIfnet()) {
         const uint32_t targetMtu = __atomic_load_n(&gAwdlTargetMtu, __ATOMIC_RELAXED);
