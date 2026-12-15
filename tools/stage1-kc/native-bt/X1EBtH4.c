@@ -22,18 +22,33 @@
 #define H4_IBS_WAKE_IND  0xFDu
 #define H4_IBS_SLEEP_IND 0xFEu
 
+#define HCI_OP_ENH_SETUP_SYNC_CONN       0x043Du
+#define HCI_OP_ENH_ACCEPT_SYNC_CONN      0x043Eu
 #define HCI_OP_RESET                     0x0C03u
+#define HCI_OP_READ_DEF_ERR_DATA_REPORT  0x0C5Au
 #define HCI_OP_WRITE_DEF_ERR_DATA_REPORT 0x0C5Bu
 #define HCI_OP_READ_LOCAL_SUPP_CMDS      0x1002u
 #define HCI_OP_LE_SET_EVENT_MASK         0x2001u
+#define HCI_OP_LE_READ_LOCAL_SUPP_FEAT   0x2003u
 #define HCI_OP_LE_SET_RANDOM_ADDR        0x2005u
 #define HCI_OP_LE_SET_ADV_PARAMS         0x2006u
 #define HCI_OP_LE_SET_SCAN_PARAMS        0x200Bu
 #define HCI_OP_LE_SET_SCAN_ENABLE        0x200Cu
 #define HCI_OP_LE_CREATE_CONN            0x200Du
+#define HCI_OP_LE_SET_ADV_SET_RAND_ADDR  0x2035u
+#define HCI_OP_LE_SET_EXT_ADV_PARAMS     0x2036u
+#define HCI_OP_LE_REMOVE_ADV_SET         0x203Cu
+#define HCI_OP_LE_CLEAR_ADV_SETS         0x203Du
 #define HCI_OP_LE_SET_EXT_SCAN_PARAMS    0x2041u
 #define HCI_OP_LE_SET_EXT_SCAN_ENABLE    0x2042u
+#define HCI_OP_LE_EXT_CREATE_CONN        0x2043u
 #define QCA_OP_EDL_PATCH                 0xFC00u
+#define BCM_OP_WRITE_BD_ADDR             0xFC01u
+#define BCM_OP_WRITE_SCO_PCM_INT         0xFC1Cu
+#define BCM_OP_WRITE_PCM_DATA_FMT        0xFC1Eu
+#define BCM_OP_READ_EXT_CONFIG           0xFC5Au
+#define BCM_OP_READ_VERBOSE_CONFIG       0xFC79u
+#define BCM_OP_ENABLE_WBS                0xFC7Eu
 #define BCM_OP_CREATE_MULTI_ADV_INST     0xFD48u
 
 // Bluetooth Core Spec v5.4 Vol 4 Part E §7.8.10/§7.8.64:
@@ -209,13 +224,24 @@ static void load_default_vsc_rules_locked(struct x1e_bt_h4 *h4)
     // Unknown vendor-specific commands return status=0x01 (Unknown HCI Command) so Apple's
     // Broadcom parsers skip payload reads cleanly and fall back to standard HCI commands.
     h4->vsc_default_status = 0x01u;
-    // BCM VSC Read Verbose Config Version Info (0xFC79): chip_id=0x49 -> BCM_20702B0 (chipset=3),
-    // target_id=0x00, build_base=0x0001 (LE), build_num=0x0001 (LE).
-    static const uint8_t kFc79Payload[6] = {0x49u, 0x00u, 0x01u, 0x00u, 0x01u, 0x00u};
-    (void)set_vsc_rule_locked(h4, 0xFC79u, X1E_BT_VSC_ACT_SYNTH, 0x00u, kFc79Payload, sizeof(kFc79Payload));
-    // WCN7850 does not advertise Write Default Erroneous Data Reporting (0x0C5B) in 0x1002[18]:3;
+    // BCM VSC Read Verbose Config Version Info (0xFC79) & Read Extended Config (0xFC5A):
+    // chip_id=0x85 -> BCM4355 (verified on macOS 27.3 Mac17,11 with WCN7850/7860; avoids
+    // BCM_20702B0's broken 0xFD48 multi-adv VSC path while keeping debug.x1e_bt_vsc_rule
+    // hot-overridable at runtime).
+    static const uint8_t kFc79Payload[6] = {0x85u, 0x01u, 0x00u, 0x01u, 0x01u, 0x00u};
+    static const uint8_t kFc5aPayload[8] = {0x85u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+    static const uint8_t kErrDataDisabled[1] = {0x00u};
+    (void)set_vsc_rule_locked(h4, BCM_OP_READ_VERBOSE_CONFIG, X1E_BT_VSC_ACT_SYNTH, 0x00u, kFc79Payload, sizeof(kFc79Payload));
+    (void)set_vsc_rule_locked(h4, BCM_OP_READ_EXT_CONFIG, X1E_BT_VSC_ACT_SYNTH, 0x00u, kFc5aPayload, sizeof(kFc5aPayload));
+    // WCN7850 does not advertise Read/Write Default Erroneous Data Reporting (0x0C5A/0x0C5B) in 0x1002[18]:2..3;
     // return synthetic Command Complete (status=0x00) to avoid bluetoothd aborting HCI init (reason=108).
+    (void)set_vsc_rule_locked(h4, HCI_OP_READ_DEF_ERR_DATA_REPORT, X1E_BT_VSC_ACT_SYNTH, 0x00u, kErrDataDisabled, sizeof(kErrDataDisabled));
     (void)set_vsc_rule_locked(h4, HCI_OP_WRITE_DEF_ERR_DATA_REPORT, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
+    // Broadcom BD_ADDR & SCO/PCM/WBS setup VSCs: acknowledge so HFP proceeds to standard HCI SCO.
+    (void)set_vsc_rule_locked(h4, BCM_OP_WRITE_BD_ADDR, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
+    (void)set_vsc_rule_locked(h4, BCM_OP_WRITE_SCO_PCM_INT, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
+    (void)set_vsc_rule_locked(h4, BCM_OP_WRITE_PCM_DATA_FMT, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
+    (void)set_vsc_rule_locked(h4, BCM_OP_ENABLE_WBS, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
 }
 
 static void send_frame_to_uart(struct x1e_bt_h4 *h4, const uint8_t *frame, size_t len)
@@ -231,15 +257,47 @@ static void send_frame_to_uart(struct x1e_bt_h4 *h4, const uint8_t *frame, size_
     (void)h4->ops.emit_to_uart(h4->ops.ctx, frame, len);
 }
 
-static bool cmd_requires_random_addr(uint16_t opcode, uint8_t plen, const uint8_t *frame)
+static void force_hci_sco_path(uint8_t *params, size_t base)
 {
-    if (opcode == HCI_OP_LE_SET_SCAN_PARAMS && plen == 7u && frame[9] == 0x01u)
+    const size_t in_path = base + 50u, out_path = base + 51u;
+    const size_t in_unit = base + 52u, out_unit = base + 53u;
+    const size_t in_fmt  = base + 46u, out_fmt  = base + 47u;
+    const size_t in_msb  = base + 48u, out_msb  = base + 49u;
+    if (params[in_path] != 0x00u && params[in_path] != 0xFFu) {
+        params[in_path] = 0x00u;
+        params[in_unit] = 0x00u;
+        params[in_fmt]  = 0x00u;
+        params[in_msb]  = 0x00u;
+    } else if (params[in_path] == 0x00u && params[in_unit] != 0x00u) {
+        params[in_unit] = 0x00u;
+    }
+    if (params[out_path] != 0x00u && params[out_path] != 0xFFu) {
+        params[out_path] = 0x00u;
+        params[out_unit] = 0x00u;
+        params[out_fmt]  = 0x00u;
+        params[out_msb]  = 0x00u;
+    } else if (params[out_path] == 0x00u && params[out_unit] != 0x00u) {
+        params[out_unit] = 0x00u;
+    }
+}
+
+static bool cmd_requires_random_addr(const struct x1e_bt_h4 *h4, uint16_t opcode, uint8_t plen, const uint8_t *frame)
+{
+    if (opcode == HCI_OP_LE_SET_SCAN_PARAMS && plen == 7u && (frame[9] == 0x01u || frame[9] == 0x03u))
         return true;
-    if (opcode == HCI_OP_LE_SET_ADV_PARAMS && plen == 15u && frame[9] == 0x01u)
+    if (opcode == HCI_OP_LE_SET_ADV_PARAMS && plen == 15u && (frame[9] == 0x01u || frame[9] == 0x03u))
         return true;
-    if (opcode == HCI_OP_LE_CREATE_CONN && plen == 25u && frame[16] == 0x01u)
+    if (opcode == HCI_OP_LE_CREATE_CONN && plen == 25u && (frame[16] == 0x01u || frame[16] == 0x03u))
         return true;
-    if (opcode == HCI_OP_LE_SET_EXT_SCAN_PARAMS && plen >= 3u && frame[4] == 0x01u)
+    if (opcode == HCI_OP_LE_SET_EXT_ADV_PARAMS && plen == 25u && (frame[14] == 0x01u || frame[14] == 0x03u)) {
+        const uint8_t handle = frame[4];
+        if (handle < 64u && ((h4->adv_set_rand_mask & (1ULL << handle)) != 0ULL))
+            return false;
+        return true;
+    }
+    if (opcode == HCI_OP_LE_SET_EXT_SCAN_PARAMS && plen >= 3u && (frame[4] == 0x01u || frame[4] == 0x03u))
+        return true;
+    if (opcode == HCI_OP_LE_EXT_CREATE_CONN && plen >= 10u && (frame[5] == 0x01u || frame[5] == 0x03u))
         return true;
     return false;
 }
@@ -417,6 +475,9 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
         if (opcode == HCI_OP_RESET) {
             h4->random_addr_set = false;
             h4->suppress_next_2005_cc = false;
+            h4->has_le_features = false;
+            memset(h4->le_features, 0, sizeof(h4->le_features));
+            h4->adv_set_rand_mask = 0ULL;
             h4->deferred_tx_len = 0u;
             h4->scan_active = false;
             h4->have_legacy_scan_cmd = false;
@@ -425,8 +486,20 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4->coex_fsm = COEX_FSM_IDLE;
             h4->coex_wait_opcode = 0u;
             h4->coex_hold_tx_len = 0u;
+        } else if (opcode == HCI_OP_ENH_SETUP_SYNC_CONN && plen == 59u) {
+            force_hci_sco_path(frame + 4u, 0u);
+        } else if (opcode == HCI_OP_ENH_ACCEPT_SYNC_CONN && plen == 63u) {
+            force_hci_sco_path(frame + 4u, 4u);
         } else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
             h4->random_addr_set = true;
+        } else if (opcode == HCI_OP_LE_SET_ADV_SET_RAND_ADDR && plen == 7u) {
+            if (frame[4] < 64u)
+                h4->adv_set_rand_mask |= (1ULL << frame[4]);
+        } else if (opcode == HCI_OP_LE_REMOVE_ADV_SET && plen == 1u) {
+            if (frame[4] < 64u)
+                h4->adv_set_rand_mask &= ~(1ULL << frame[4]);
+        } else if (opcode == HCI_OP_LE_CLEAR_ADV_SETS && plen == 0u) {
+            h4->adv_set_rand_mask = 0ULL;
         } else if (opcode == BCM_OP_CREATE_MULTI_ADV_INST && plen >= 7u) {
             memcpy(h4->fallback_rand_addr, frame + 5u, 6u);
             h4->fallback_rand_addr[5] = (uint8_t)((h4->fallback_rand_addr[5] & 0x3Fu) | 0xC0u);
@@ -455,6 +528,8 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 }
             }
         } else if (opcode == HCI_OP_LE_SET_SCAN_ENABLE && plen == 2u && len == 6u) {
+            if (frame[4] > 1u) frame[4] = 1u;
+            if (frame[5] > 1u) frame[5] = 1u;
             h4->scan_active = (frame[4] != 0u);
             h4->scan_is_ext = false;
             if (h4->scan_active)
@@ -470,13 +545,24 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 h4->coex_reconfig_pending = false;
         }
 
-        // Ensure LE Data Length Change (bit 6) and LE PHY Update Complete (bit 11) are unmasked.
-        if (h4->patch_le_mask && opcode == HCI_OP_LE_SET_EVENT_MASK && plen == 8u && (frame[4] & 0x01u)) {
-            if ((frame[4] & 0x40u) == 0u || (frame[5] & 0x08u) == 0u) {
+        // Sanitize LE_Set_Event_Mask (0x2001):
+        //  1) Clear bit 40 (LE Enhanced Connection Complete [v2], BT 5.4 PAwR) unless 0x2003
+        //     reported PAwR support (le_features[5] & 0x18), preventing silent LE ACL RX drops on WCN7850/7860.
+        //  2) Ensure LE Data Length Change (bit 6) and LE PHY Update Complete (bit 11) are unmasked.
+        if (h4->patch_le_mask && opcode == HCI_OP_LE_SET_EVENT_MASK && plen == 8u) {
+            const bool need_clear_pawr = (!h4->has_le_features || (h4->le_features[5] & 0x18u) == 0u) &&
+                                         ((frame[4u + 5u] & 0x01u) != 0u);
+            const bool need_le_ready = ((frame[4] & 0x01u) != 0u) &&
+                                       (((frame[4] & 0x40u) == 0u) || ((frame[5] & 0x08u) == 0u));
+            if (need_clear_pawr || need_le_ready) {
                 char before[32];
                 format_hex(frame + 4, 8u, 8u, before, sizeof(before));
-                frame[4] |= 0x40u;
-                frame[5] |= 0x08u;
+                if (need_clear_pawr)
+                    frame[4u + 5u] &= (uint8_t)~0x01u;
+                if (need_le_ready) {
+                    frame[4] |= 0x40u;
+                    frame[5] |= 0x08u;
+                }
                 h4->stats.lemask_patched++;
                 char after[32];
                 format_hex(frame + 4, 8u, 8u, after, sizeof(after));
@@ -526,7 +612,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
         }
 
         if (h4->vsc_shim && !h4->random_addr_set && !h4->suppress_next_2005_cc &&
-            len <= sizeof(h4->deferred_tx_cmd) && cmd_requires_random_addr(opcode, plen, frame)) {
+            len <= sizeof(h4->deferred_tx_cmd) && cmd_requires_random_addr(h4, opcode, plen, frame)) {
             memcpy(h4->deferred_tx_cmd, frame, len);
             h4->deferred_tx_len = len;
             uint8_t cmd_2005[10] = {
@@ -669,11 +755,16 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4->host_cmd_inflight = false;
             h4->host_inflight_opcode = 0u;
         }
+        if (evt == 0x0Eu && plen == 0x0Cu &&
+            get_le16(frame + 4) == HCI_OP_LE_READ_LOCAL_SUPP_FEAT && frame[6] == 0x00u) {
+            memcpy(h4->le_features, frame + 7u, 8u);
+            h4->has_le_features = true;
+        }
         if (h4->vsc_shim && evt == 0x0Eu && plen == 0x44u &&
             get_le16(frame + 4) == HCI_OP_READ_LOCAL_SUPP_CMDS && frame[6] == 0x00u) {
-            if ((frame[7u + 18u] & 0x08u) == 0u) {
-                frame[7u + 18u] |= 0x08u;
-                h4_trace(h4, "RX EVT 0x0e (0x1002) PATCHED cmd_mask[18] |= 0x08\n");
+            if ((frame[7u + 18u] & 0x0Cu) != 0x0Cu) {
+                frame[7u + 18u] |= 0x0Cu;
+                h4_trace(h4, "RX EVT 0x0e (0x1002) PATCHED cmd_mask[18] |= 0x0c\n");
             }
         }
         char hex[64];
@@ -768,6 +859,9 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     // Preserve peer_asleep and coex_enabled/coex_2g_active across TTY reopen.
     h4->random_addr_set = false;
     h4->suppress_next_2005_cc = false;
+    h4->has_le_features = false;
+    memset(h4->le_features, 0, sizeof(h4->le_features));
+    h4->adv_set_rand_mask = 0ULL;
     h4->deferred_tx_len = 0u;
     h4->scan_active = false;
     h4->have_legacy_scan_cmd = false;

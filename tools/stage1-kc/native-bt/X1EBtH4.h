@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 #define X1E_BT_H4_FRAME_MAX       2048u
-#define X1E_BT_H4_VSC_RULES_MAX   16u
+#define X1E_BT_H4_VSC_RULES_MAX   24u
 #define X1E_BT_H4_VSC_PAYLOAD_MAX 32u
 
 enum x1e_bt_h4_vsc_action {
@@ -79,6 +79,9 @@ struct x1e_bt_h4 {
     bool peer_asleep;
     bool random_addr_set;
     bool suppress_next_2005_cc;
+    bool has_le_features;
+    uint8_t le_features[8];
+    uint64_t adv_set_rand_mask;
     uint8_t fallback_rand_addr[6];
     uint8_t deferred_tx_cmd[64];
     size_t deferred_tx_len;

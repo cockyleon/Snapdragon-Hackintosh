@@ -264,6 +264,189 @@ static void test_case5_reset_and_bypass(void)
     CHECK(!h4.scan_active && !h4.have_legacy_scan_cmd && !h4.have_ext_scan_cmd);
 }
 
+// Case 6: Default BCM4355 VSC shim rules (0xFC79/0xFC5A=0x85, 0x0C5A/0x0C5B, SCO/WBS VSCs)
+static void test_case6_default_vsc_rules_and_1002(void)
+{
+    struct x1e_bt_h4 h4;
+    struct mock_ctx ctx;
+    init_fixture(&h4, &ctx);
+
+    const uint8_t fc79[4] = {0x01u, 0x79u, 0xFCu, 0x00u};
+    x1e_bt_h4_feed_tx(&h4, fc79, sizeof(fc79));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 1u);
+    CHECK(ctx.host_rx.lens[0] == 13u);
+    CHECK(rd_le16(ctx.host_rx.data[0] + 4u) == 0xFC79u);
+    CHECK(ctx.host_rx.data[0][6] == 0x00u);
+    CHECK(ctx.host_rx.data[0][7] == 0x85u); // BCM4355
+
+    const uint8_t fc5a[4] = {0x01u, 0x5Au, 0xFCu, 0x00u};
+    x1e_bt_h4_feed_tx(&h4, fc5a, sizeof(fc5a));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 2u);
+    CHECK(ctx.host_rx.lens[1] == 15u);
+    CHECK(rd_le16(ctx.host_rx.data[1] + 4u) == 0xFC5Au);
+    CHECK(ctx.host_rx.data[1][6] == 0x00u && ctx.host_rx.data[1][7] == 0x85u);
+
+    const uint8_t c5a[4] = {0x01u, 0x5Au, 0x0Cu, 0x00u};
+    const uint8_t c5b[5] = {0x01u, 0x5Bu, 0x0Cu, 0x01u, 0x01u};
+    const uint8_t fc01[10] = {0x01u, 0x01u, 0xFCu, 0x06u, 1, 2, 3, 4, 5, 6};
+    const uint8_t fc1c[9] = {0x01u, 0x1Cu, 0xFCu, 0x05u, 0, 0, 0, 0, 0};
+    const uint8_t fc1e[9] = {0x01u, 0x1Eu, 0xFCu, 0x05u, 0, 0, 0, 0, 0};
+    const uint8_t fc7e[7] = {0x01u, 0x7Eu, 0xFCu, 0x03u, 1, 2, 0};
+    const uint8_t unk_vsc[4] = {0x01u, 0x99u, 0xFDu, 0x00u};
+
+    x1e_bt_h4_feed_tx(&h4, c5a, sizeof(c5a));
+    x1e_bt_h4_feed_tx(&h4, c5b, sizeof(c5b));
+    x1e_bt_h4_feed_tx(&h4, fc01, sizeof(fc01));
+    x1e_bt_h4_feed_tx(&h4, fc1c, sizeof(fc1c));
+    x1e_bt_h4_feed_tx(&h4, fc1e, sizeof(fc1e));
+    x1e_bt_h4_feed_tx(&h4, fc7e, sizeof(fc7e));
+    x1e_bt_h4_feed_tx(&h4, unk_vsc, sizeof(unk_vsc));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 9u);
+    CHECK(ctx.host_rx.lens[2] == 8u && ctx.host_rx.data[2][6] == 0x00u && ctx.host_rx.data[2][7] == 0x00u);
+    CHECK(ctx.host_rx.lens[3] == 7u && ctx.host_rx.data[3][6] == 0x00u);
+    CHECK(ctx.host_rx.data[4][6] == 0x00u && ctx.host_rx.data[5][6] == 0x00u);
+    CHECK(ctx.host_rx.data[6][6] == 0x00u && ctx.host_rx.data[7][6] == 0x00u);
+    CHECK(rd_le16(ctx.host_rx.data[8] + 4u) == 0xFD99u && ctx.host_rx.data[8][6] == 0x01u);
+
+    // 0x1002 RX patching: cmd_mask[18] |= 0x0C (both 0x0C5A & 0x0C5B)
+    uint8_t cc_1002[71];
+    memset(cc_1002, 0, sizeof(cc_1002));
+    cc_1002[0] = 0x04u;
+    cc_1002[1] = 0x0Eu;
+    cc_1002[2] = 0x44u;
+    cc_1002[3] = 0x01u;
+    cc_1002[4] = 0x02u;
+    cc_1002[5] = 0x10u;
+    cc_1002[6] = 0x00u;
+    x1e_bt_h4_feed_rx(&h4, cc_1002, sizeof(cc_1002));
+    CHECK(ctx.host_rx.count == 10u);
+    CHECK((ctx.host_rx.data[9][7u + 18u] & 0x0Cu) == 0x0Cu);
+}
+
+// Case 7: 0x2003 LE features + 0x2001 PAwR bit 40 stripping & preservation
+static void test_case7_le_event_mask_pawr(void)
+{
+    struct x1e_bt_h4 h4;
+    struct mock_ctx ctx;
+    init_fixture(&h4, &ctx);
+
+    // WCN7850 real capture: le_features[5] = 0x00 (no PAwR)
+    uint8_t cc_2003_no_pawr[15] = {
+        0x04u, 0x0Eu, 0x0Cu, 0x01u, 0x03u, 0x20u, 0x00u,
+        0xFFu, 0x7Fu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    x1e_bt_h4_feed_rx(&h4, cc_2003_no_pawr, sizeof(cc_2003_no_pawr));
+    CHECK(h4.has_le_features && h4.le_features[5] == 0x00u);
+
+    // macOS bluetoothd sends 0x2001 with params[5]=0xFB (bit 40 set)
+    const uint8_t cmd_2001[12] = {
+        0x01u, 0x01u, 0x20u, 0x08u,
+        0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u, 0xFBu, 0x00u, 0x00u
+    };
+    x1e_bt_h4_feed_tx(&h4, cmd_2001, sizeof(cmd_2001));
+    CHECK(ctx.uart_tx.count == 1u);
+    CHECK(ctx.uart_tx.data[0][4u + 5u] == 0xFAu); // bit 40 cleared
+    CHECK(h4.stats.lemask_patched == 1u);
+
+    // If controller reports PAwR support (le_features[5] & 0x18 != 0), keep bit 40 untouched
+    uint8_t cc_2003_pawr[15] = {
+        0x04u, 0x0Eu, 0x0Cu, 0x01u, 0x03u, 0x20u, 0x00u,
+        0xFFu, 0x7Fu, 0x00u, 0x00u, 0x00u, 0x18u, 0x00u, 0x00u
+    };
+    x1e_bt_h4_feed_rx(&h4, cc_2003_pawr, sizeof(cc_2003_pawr));
+    x1e_bt_h4_feed_tx(&h4, cmd_2001, sizeof(cmd_2001));
+    CHECK(ctx.uart_tx.count == 2u);
+    CHECK(ctx.uart_tx.data[1][4u + 5u] == 0xFBu); // bit 40 preserved
+    CHECK(h4.stats.lemask_patched == 1u);
+}
+
+// Case 8: Enhanced Setup/Accept Sync Conn (0x043D/0x043E) SCO PCM->HCI normalization & 0x200C bool clamp
+static void test_case8_sco_path_and_scan_bool_clamp(void)
+{
+    struct x1e_bt_h4 h4;
+    struct mock_ctx ctx;
+    init_fixture(&h4, &ctx);
+
+    uint8_t cmd_043d[4u + 59u];
+    memset(cmd_043d, 0, sizeof(cmd_043d));
+    cmd_043d[0] = 0x01u; cmd_043d[1] = 0x3Du; cmd_043d[2] = 0x04u; cmd_043d[3] = 59u;
+    cmd_043d[4u + 46u] = 0x02u; // in_fmt
+    cmd_043d[4u + 47u] = 0x02u; // out_fmt
+    cmd_043d[4u + 48u] = 0x01u; // in_msb
+    cmd_043d[4u + 49u] = 0x01u; // out_msb
+    cmd_043d[4u + 50u] = 0x01u; // in_path = PCM
+    cmd_043d[4u + 51u] = 0x01u; // out_path = PCM
+    cmd_043d[4u + 52u] = 0x10u; // in_unit
+    cmd_043d[4u + 53u] = 0x10u; // out_unit
+    x1e_bt_h4_feed_tx(&h4, cmd_043d, sizeof(cmd_043d));
+    CHECK(ctx.uart_tx.count == 1u);
+    for (size_t off = 46u; off <= 53u; off++)
+        CHECK(ctx.uart_tx.data[0][4u + off] == 0x00u);
+
+    uint8_t cmd_043e[4u + 63u];
+    memset(cmd_043e, 0, sizeof(cmd_043e));
+    cmd_043e[0] = 0x01u; cmd_043e[1] = 0x3Eu; cmd_043e[2] = 0x04u; cmd_043e[3] = 63u;
+    cmd_043e[4u + 54u] = 0x01u; // in_path = PCM (base=4 + 50)
+    cmd_043e[4u + 55u] = 0x00u; // out_path = HCI
+    cmd_043e[4u + 57u] = 0x08u; // out_unit non-zero -> must clear
+    x1e_bt_h4_feed_tx(&h4, cmd_043e, sizeof(cmd_043e));
+    CHECK(ctx.uart_tx.count == 2u);
+    CHECK(ctx.uart_tx.data[1][4u + 54u] == 0x00u);
+    CHECK(ctx.uart_tx.data[1][4u + 57u] == 0x00u);
+
+    const uint8_t bad_200c[6] = {0x01u, 0x0Cu, 0x20u, 0x02u, 0x02u, 0x03u};
+    x1e_bt_h4_feed_tx(&h4, bad_200c, sizeof(bad_200c));
+    CHECK(ctx.uart_tx.count == 3u);
+    CHECK(ctx.uart_tx.data[2][4] == 0x01u && ctx.uart_tx.data[2][5] == 0x01u);
+}
+
+// Case 9: BT 5.0 Extended Advertising set random-address tracking (0x2035/0x2036/0x203C/0x203D)
+static void test_case9_ext_adv_random_addr_tracking(void)
+{
+    struct x1e_bt_h4 h4;
+    struct mock_ctx ctx;
+    init_fixture(&h4, &ctx);
+
+    // Register random address for adv set handle 3
+    const uint8_t cmd_2035[11] = {
+        0x01u, 0x35u, 0x20u, 0x07u, 0x03u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0xC6u
+    };
+    x1e_bt_h4_feed_tx(&h4, cmd_2035, sizeof(cmd_2035));
+    CHECK(ctx.uart_tx.count == 1u);
+    CHECK((h4.adv_set_rand_mask & (1ULL << 3u)) != 0ULL);
+
+    // 0x2036 on handle 3 with Own_Address_Type=0x01 -> no 0x2005 injection needed
+    uint8_t cmd_2036[4u + 25u];
+    memset(cmd_2036, 0, sizeof(cmd_2036));
+    cmd_2036[0] = 0x01u; cmd_2036[1] = 0x36u; cmd_2036[2] = 0x20u; cmd_2036[3] = 25u;
+    cmd_2036[4] = 0x03u;  // handle 3
+    cmd_2036[14] = 0x01u; // Own_Address_Type = Random
+    x1e_bt_h4_feed_tx(&h4, cmd_2036, sizeof(cmd_2036));
+    CHECK(ctx.uart_tx.count == 2u);
+    CHECK(rd_le16(ctx.uart_tx.data[1] + 1u) == 0x2036u);
+
+    // Remove handle 3 -> subsequent 0x2036 on handle 3 triggers 0x2005 injection
+    const uint8_t cmd_203c[5] = {0x01u, 0x3Cu, 0x20u, 0x01u, 0x03u};
+    x1e_bt_h4_feed_tx(&h4, cmd_203c, sizeof(cmd_203c));
+    CHECK((h4.adv_set_rand_mask & (1ULL << 3u)) == 0ULL);
+    x1e_bt_h4_feed_tx(&h4, cmd_2036, sizeof(cmd_2036));
+    CHECK(ctx.uart_tx.count == 4u);
+    CHECK(rd_le16(ctx.uart_tx.data[3] + 1u) == 0x2005u);
+    feed_cc(&h4, 0x2005u, 0x00u);
+    CHECK(ctx.uart_tx.count == 5u);
+    CHECK(rd_le16(ctx.uart_tx.data[4] + 1u) == 0x2036u);
+
+    // Clear all adv sets
+    x1e_bt_h4_feed_tx(&h4, cmd_2035, sizeof(cmd_2035));
+    CHECK(h4.adv_set_rand_mask != 0ULL);
+    const uint8_t cmd_203d[4] = {0x01u, 0x3Du, 0x20u, 0x00u};
+    x1e_bt_h4_feed_tx(&h4, cmd_203d, sizeof(cmd_203d));
+    CHECK(h4.adv_set_rand_mask == 0ULL);
+}
+
 int main(void)
 {
     test_case1_a0_passive_clamp_and_2005();
@@ -271,6 +454,10 @@ int main(void)
     test_case3_ext_scan_dual_phy();
     test_case4_online_reconfig_and_interleave();
     test_case5_reset_and_bypass();
+    test_case6_default_vsc_rules_and_1002();
+    test_case7_le_event_mask_pawr();
+    test_case8_sco_path_and_scan_bool_clamp();
+    test_case9_ext_adv_random_addr_tracking();
     printf("PASS: test_bt_h4_coex (%d checks)\n", g_checks);
     return 0;
 }
