@@ -10,6 +10,9 @@
 
 void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool complete,
                                   uint64_t fence, uint32_t ring);
+void x1eAdrenoRecordCrossRingAccesses(const uint64_t *readPages, uint32_t readCount,
+                                      const uint64_t *writePages, uint32_t writeCount,
+                                      bool complete, uint64_t fence, uint32_t ring);
 void x1eAdrenoServicePublish();
 void x1eAdrenoServiceRefreshTelemetry();
 void x1eAdrenoServicePeriodicTelemetry();

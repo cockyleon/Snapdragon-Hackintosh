@@ -84,10 +84,74 @@ static void checkDeadlines()
     assert(!waitForScanout(reply, 12, 100, now, failNewer));
 }
 
+static void checkCrossRingSync()
+{
+    CrossRingSurfaceSyncTable xring;
+    const uint64_t electronSurf = 0x100000ULL;
+    const uint64_t scanoutSurf  = 0x200000ULL;
+    const uint64_t otherAppSurf = 0x300000ULL;
+
+    // 1. Electron (Ring 1) writes electronSurf at fence 10
+    xring.recordAccesses(1u, 10u, nullptr, 0u, &electronSurf, 1u, true);
+
+    // 2. Unrelated WindowServer (Ring 0) read of otherAppSurf -> NO dependency on Ring 1!
+    CrossRingDep dep = xring.queryDependency(0u, &otherAppSurf, 1u, &scanoutSurf, 1u, true);
+    assert(dep.maxFence() == 0ULL);
+
+    // 3. WindowServer (Ring 0) composites electronSurf -> RAW dependency on Ring 1 fence 10!
+    dep = xring.queryDependency(0u, &electronSurf, 1u, &scanoutSurf, 1u, true);
+    assert(dep.rawFence == 10ULL && dep.warFence == 0ULL && dep.wawFence == 0ULL && dep.maxFence() == 10ULL);
+    xring.recordAccesses(0u, 11u, &electronSurf, 1u, &scanoutSurf, 1u, true);
+
+    // 4. Electron (Ring 1) immediately overwrites electronSurf -> WAR dependency on Ring 0 fence 11!
+    dep = xring.queryDependency(1u, nullptr, 0u, &electronSurf, 1u, true);
+    assert(dep.warFence == 11ULL && dep.rawFence == 0ULL && dep.maxFence() == 11ULL);
+    xring.recordAccesses(1u, 12u, nullptr, 0u, &electronSurf, 1u, true);
+
+    // 5. Ring 0 writes electronSurf -> WAW dependency on Ring 1 fence 12!
+    dep = xring.queryDependency(0u, nullptr, 0u, &electronSurf, 1u, true);
+    assert(dep.wawFence == 12ULL && dep.maxFence() == 12ULL);
+
+    // 6. Unmanifested submit on Ring 1 -> conservative barrier for Ring 0 readers
+    xring.recordAccesses(1u, 20u, nullptr, 0u, nullptr, 0u, false);
+    dep = xring.queryDependency(0u, &otherAppSurf, 1u, nullptr, 0u, true);
+    assert(dep.rawFence == 20ULL);
+
+    // 7. Recovery epoch clears stale cross-ring dependencies
+    xring.recordRecovery(1u);
+    dep = xring.queryDependency(0u, &electronSurf, 1u, &scanoutSurf, 1u, true);
+    assert(dep.maxFence() == 0ULL);
+
+    // 8. Eviction stress test: never under-reports cross-ring write/read fence
+    uint64_t lastW[1024][2]{};
+    uint64_t lastR[1024][2]{};
+    uint32_t rng = 42u;
+    for (uint64_t f = 1; f <= 20000; ++f) {
+        rng = 1664525u * rng + 1013904223u;
+        const uint32_t idx = rng >> 22;
+        const uint64_t pa = (idx + 1ULL) << 16;
+        const uint32_t r = rng & 1u;
+        const uint32_t other = r ^ 1u;
+        if ((rng >> 8) & 1u) {
+            dep = xring.queryDependency(r, nullptr, 0u, &pa, 1u, true);
+            assert(dep.wawFence >= lastW[idx][other]);
+            assert(dep.warFence >= lastR[idx][other]);
+            xring.recordAccesses(r, f, nullptr, 0u, &pa, 1u, true);
+            lastW[idx][r] = f;
+        } else {
+            dep = xring.queryDependency(r, &pa, 1u, nullptr, 0u, true);
+            assert(dep.rawFence >= lastW[idx][other]);
+            xring.recordAccesses(r, f, &pa, 1u, nullptr, 0u, true);
+            lastR[idx][r] = f;
+        }
+    }
+}
+
 int main()
 {
     checkTable();
     checkDeadlines();
+    checkCrossRingSync();
     FenceRingMap mapping;
     uint32_t ring = 99;
     assert(!mapping.ringOf(0, &ring));

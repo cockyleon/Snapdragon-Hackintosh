@@ -2216,11 +2216,56 @@ void x1eGpuFlushPendingTlb()
         releaseDrainedTlbEntries(drained, drainedN);
 }
 
+bool x1eGpuResolveSubmitRing(uint64_t queueId, int32_t effPriority, uint32_t *outRing)
+{
+    if (!gCp.ready || !gCp.preemptReady || gCp.preempt.dead) {
+        if (outRing)
+            *outRing = 0u;
+        return false;
+    }
+    const uint32_t mode = __atomic_load_n(&gCp.preemptMode, __ATOMIC_ACQUIRE);
+    if (mode == 0u) {
+        if (outRing)
+            *outRing = 0u;
+        return false;
+    }
+    const uint32_t desired = x1e_gpu::priorityToRing(mode, effPriority);
+    uint32_t r = desired;
+    if (gCp.queueTracker && gCp.lock) {
+        IOLockLock(gCp.lock);
+        const uint32_t hwDone[2] = { gCp.memptrs[0].cpu[1], gCp.memptrs[1].cpu[1] };
+        r = gCp.queueTracker->resolveRing(queueId, desired, hwDone);
+        IOLockUnlock(gCp.lock);
+    }
+    if (outRing)
+        *outRing = r;
+    return true;
+}
+
+uint32_t x1eGpuRingRetired(uint32_t ring)
+{
+    if (!gCp.ready)
+        return 0u;
+    const uint32_t r = gCp.preemptAllocated ? (ring & 1u) : 0u;
+    if (!gCp.memptrs[r].cpu)
+        return 0u;
+    return gCp.memptrs[r].cpu[1];
+}
+
+void x1eGpuKickPreempt()
+{
+    if (gCp.preemptCall && gCp.preemptReady && !gCp.preempt.dead)
+        thread_call_enter(gCp.preemptCall);
+}
+
 IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                          uint32_t count, uint64_t *outFence,
                          uint64_t queueId, int32_t effPriority,
                          uint32_t *outRing, const uint64_t *writePages,
-                         uint32_t writeCount, bool writesComplete)
+                         uint32_t writeCount, bool writesComplete,
+                         const uint64_t *xringReadPages, uint32_t xringReadCount,
+                         const uint64_t *xringWritePages, uint32_t xringWriteCount,
+                         bool xringComplete)
 {
     if (!gCp.ready || !iovas || !dwords || !count || !outFence)
         return kIOReturnBadArgument;
@@ -2377,6 +2422,11 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         }
     }
     x1eAdrenoRecordSurfaceWrites(writePages, writeCount, writesComplete, fence, r);
+    if (usePreempt && __atomic_load_n(&gCp.preemptMode, __ATOMIC_RELAXED) > 0u) {
+        x1eAdrenoRecordCrossRingAccesses(xringReadPages, xringReadCount,
+                                         xringWritePages, xringWriteCount,
+                                         xringComplete, fence, r);
+    }
     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
     if (usePreempt) {
         if (gCp.currentRing[r] && !gCp.preempt.armed) {

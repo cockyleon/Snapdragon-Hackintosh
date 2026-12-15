@@ -83,6 +83,16 @@ static uint64_t      gScanRecentPa[32];
 static uint32_t      gScanRecentIdx = 0;
 static IOSimpleLock *gScanLock = nullptr;
 static x1e_gpu::SurfaceFenceTable gSurfFence{};
+static x1e_gpu::CrossRingSurfaceSyncTable *gCrossRingSync = nullptr;
+static volatile int32_t gX1EGpuXringSync = 1; // 0=off, 1=mutable imported BOs (IOSurfaces), 2=all mutable BOs
+static volatile uint64_t gXringRawWaits = 0;
+static volatile uint64_t gXringWarWaits = 0;
+static volatile uint64_t gXringWawWaits = 0;
+static volatile uint64_t gXringUnmanWaits = 0;
+static volatile uint64_t gXringWaitTimeouts = 0;
+static volatile uint64_t gXringWaitUsTotal = 0;
+static volatile uint64_t gXringTrackedReads = 0;
+static volatile uint64_t gXringTrackedWrites = 0;
 static x1e_gpu::ScanoutUbwcTable gScanoutUbwc{};
 static IOLock *gScanoutUbwcLock = nullptr;
 
@@ -264,6 +274,7 @@ struct ClientBo {
     uint64_t allocBytes = 0;
     uint64_t iova = 0;
     uint64_t surfaceGen = 0;
+    uint64_t cachedBasePa = 0;
     uint64_t cachedWritePa = 0;
     uint64_t cachedWriteOffset = 0;
     uint64_t userAddr = 0;   // imports: caller's address (VA dump: same address imported more than once)
@@ -272,10 +283,21 @@ struct ClientBo {
     char meta[NativeAdrenoAbiMetadataBytes];
     IOMemoryDescriptor *md = nullptr;
 
+    uint64_t basePage()
+    {
+        if (!md || !bytes)
+            return 0;
+        if (!cachedBasePa)
+            cachedBasePa = md->getPhysicalSegment(0ULL, nullptr, kIOMemoryMapperNone);
+        return cachedBasePa;
+    }
+
     uint64_t writePage(uint64_t offset)
     {
         if (!md || offset >= bytes)
             return 0;
+        if (offset == 0ULL)
+            return basePage();
         if (!cachedWritePa || cachedWriteOffset != offset) {
             cachedWritePa = md->getPhysicalSegment(offset, nullptr, kIOMemoryMapperNone);
             cachedWriteOffset = offset;
@@ -335,6 +357,17 @@ void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool co
         return;
     IOSimpleLockLock(gScanLock);
     gSurfFence.recordSubmit(pages, count, complete, fence, ring);
+    IOSimpleLockUnlock(gScanLock);
+}
+
+void x1eAdrenoRecordCrossRingAccesses(const uint64_t *readPages, uint32_t readCount,
+                                      const uint64_t *writePages, uint32_t writeCount,
+                                      bool complete, uint64_t fence, uint32_t ring)
+{
+    if (!gScanLock || !gCrossRingSync)
+        return;
+    IOSimpleLockLock(gScanLock);
+    gCrossRingSync->recordAccesses(ring, fence, readPages, readCount, writePages, writeCount, complete);
     IOSimpleLockUnlock(gScanLock);
 }
 
@@ -416,6 +449,9 @@ bool NativeAdrenoGpuPublished::init(OSDictionary *dict)
     setProperty("NativeSandboxGrantProcess", "*");
     if (!gScanLock)
         gScanLock = IOSimpleLockAlloc();
+    if (!gCrossRingSync)
+        gCrossRingSync = static_cast<x1e_gpu::CrossRingSurfaceSyncTable *>(
+            IOMallocZero(sizeof(x1e_gpu::CrossRingSurfaceSyncTable)));
     if (!gScanLock)
         return false;
     if (!gScanoutUbwcLock)
@@ -1283,9 +1319,16 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         uint64_t waitTimeoutNs = 0;
         uint64_t writePas[NativeAdrenoAbiMaxManifestFlexAccesses];
         uint32_t writeCount = 0;
+        static constexpr uint32_t kMaxXringPas = NativeAdrenoAbiMaxManifestFlexAccesses * 2u;
+        uint64_t xringReadPas[kMaxXringPas];
+        uint32_t xringReadCount = 0;
+        uint64_t xringWritePas[kMaxXringPas];
+        uint32_t xringWriteCount = 0;
+        const int32_t xringMode = __atomic_load_n(&gX1EGpuXringSync, __ATOMIC_ACQUIRE);
         const NativeAdrenoAbiSubmitAccess *accesses = nullptr;
         uint32_t accessCount = 0;
         bool writesComplete = false;
+        bool xringComplete = false;
         if (selector == NativeAdrenoMethodSubmitManifestFlex) {
             if (args->structureInputSize < sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) ||
                 args->structureOutputSize < sizeof(NativeAdrenoAbiSubmitReply) ||
@@ -1309,6 +1352,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                 static_cast<size_t>(hdr->buffer_count) * sizeof(NativeAdrenoAbiSubmitBuffer));
             accessCount = hdr->access_count;
             writesComplete = true;
+            xringComplete = true;
             bufferCount   = hdr->buffer_count;
             queue         = hdr->queue;
             waitFence     = hdr->wait_fence;
@@ -1325,6 +1369,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             accesses = m->accesses;
             accessCount = m->access_count;
             writesComplete = true;
+            xringComplete = true;
             submitBufs    = m->base.buffers;
             bufferCount   = m->base.buffer_count;
             queue         = m->base.queue;
@@ -1358,24 +1403,59 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             dwords[i] = static_cast<uint32_t>(submitBufs[i].bytes >> 2);
         }
         if (accessCount > 0u) {
+            auto appendUnique = [](uint64_t *arr, uint32_t &cnt, uint32_t cap, uint64_t pa) -> bool {
+                if (!pa)
+                    return true;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    if (arr[i] == pa)
+                        return true;
+                }
+                if (cnt >= cap)
+                    return false;
+                arr[cnt++] = pa;
+                return true;
+            };
             IOLockLock(fLock);
             for (uint32_t index = 0; index < accessCount; ++index) {
                 const auto &access = accesses[index];
-                if (!(access.pages_and_flags & NativeAdrenoAccessWrite))
-                    continue;
+                const bool isWrite = (access.pages_and_flags & NativeAdrenoAccessWrite) != 0u;
+                const bool isRead = ((access.pages_and_flags & NativeAdrenoAccessRead) != 0u) || !isWrite;
                 ClientBo *bo = findBoLocked(access.handle);
                 if (!bo) {
-                    writesComplete = false;
+                    if (isWrite)
+                        writesComplete = false;
+                    xringComplete = false;
                     continue;
                 }
-                ++bo->surfaceGen;
-                const uint64_t page = bo->writePage(static_cast<uint64_t>(access.offset_pages) << 12);
-                if (page && writeCount < NativeAdrenoAbiMaxManifestFlexAccesses)
-                    writePas[writeCount++] = page;
-                else
-                    writesComplete = false;
+                const uint64_t offBytes = static_cast<uint64_t>(access.offset_pages) << 12;
+                const uint64_t page = isWrite ? bo->writePage(offBytes) : 0ULL;
+                if (isWrite) {
+                    ++bo->surfaceGen;
+                    if (page && writeCount < NativeAdrenoAbiMaxManifestFlexAccesses)
+                        writePas[writeCount++] = page;
+                    else
+                        writesComplete = false;
+                }
+                if (xringMode > 0 && !bo->readOnly && (xringMode >= 2 || bo->imported)) {
+                    const uint64_t basePa = bo->basePage();
+                    const uint64_t offPa = (offBytes != 0ULL) ? (isWrite ? page : bo->writePage(offBytes)) : 0ULL;
+                    if (isWrite) {
+                        if (!basePa || !appendUnique(xringWritePas, xringWriteCount, kMaxXringPas, basePa) ||
+                            (offPa && offPa != basePa && !appendUnique(xringWritePas, xringWriteCount, kMaxXringPas, offPa)))
+                            xringComplete = false;
+                    }
+                    if (isRead) {
+                        if (!basePa || !appendUnique(xringReadPas, xringReadCount, kMaxXringPas, basePa) ||
+                            (offPa && offPa != basePa && !appendUnique(xringReadPas, xringReadCount, kMaxXringPas, offPa)))
+                            xringComplete = false;
+                    }
+                }
             }
             IOLockUnlock(fLock);
+            if (xringReadCount)
+                __atomic_fetch_add(&gXringTrackedReads, xringReadCount, __ATOMIC_RELAXED);
+            if (xringWriteCount)
+                __atomic_fetch_add(&gXringTrackedWrites, xringWriteCount, __ATOMIC_RELAXED);
         }
         const int32_t fg = __atomic_load_n(&fPriorityFg, __ATOMIC_RELAXED);
         const int32_t bg = __atomic_load_n(&fPriorityBg, __ATOMIC_RELAXED);
@@ -1404,10 +1484,57 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                     break;
                 }
                 writePas[writeCount++] = sidecarPas[si];
+                if (xringMode > 0 && xringWriteCount < kMaxXringPas) {
+                    bool dup = false;
+                    for (uint32_t xi = 0; xi < xringWriteCount; ++xi) {
+                        if (xringWritePas[xi] == sidecarPas[si]) { dup = true; break; }
+                    }
+                    if (!dup)
+                        xringWritePas[xringWriteCount++] = sidecarPas[si];
+                }
+            }
+        }
+        if (xringMode > 0 && gScanLock && gCrossRingSync) {
+            uint32_t predRing = 0u;
+            if (x1eGpuResolveSubmitRing(queueId, effPriority, &predRing)) {
+                X1EGpuRecoveryStats rec{};
+                x1eGpuGetRecoveryStats(&rec);
+                x1e_gpu::CrossRingDep dep{};
+                IOSimpleLockLock(gScanLock);
+                if (rec.recoveryEpoch)
+                    gCrossRingSync->recordRecovery(rec.recoveryEpoch);
+                dep = gCrossRingSync->queryDependency(predRing,
+                                                      xringReadPas, xringReadCount,
+                                                      xringWritePas, xringWriteCount,
+                                                      xringComplete);
+                IOSimpleLockUnlock(gScanLock);
+                const uint64_t depFence = dep.maxFence();
+                const uint32_t otherRing = (predRing & 1u) ^ 1u;
+                if (depFence != 0ULL &&
+                    static_cast<int32_t>(x1eGpuRingRetired(otherRing) - static_cast<uint32_t>(depFence)) < 0) {
+                    if (dep.rawFence == depFence && dep.rawFence)
+                        __atomic_fetch_add(&gXringRawWaits, 1ULL, __ATOMIC_RELAXED);
+                    else if (dep.warFence == depFence && dep.warFence)
+                        __atomic_fetch_add(&gXringWarWaits, 1ULL, __ATOMIC_RELAXED);
+                    else if (dep.wawFence == depFence && dep.wawFence)
+                        __atomic_fetch_add(&gXringWawWaits, 1ULL, __ATOMIC_RELAXED);
+                    else
+                        __atomic_fetch_add(&gXringUnmanWaits, 1ULL, __ATOMIC_RELAXED);
+                    x1eGpuKickPreempt();
+                    const uint64_t wt0 = mach_absolute_time();
+                    // Bounded 50 ms wait (<100 ms so it never spuriously triggers hang recovery).
+                    const IOReturn xwr = x1eGpuWaitFence(depFence, 50000000ULL);
+                    uint64_t wdtNs = 0;
+                    absolutetime_to_nanoseconds(mach_absolute_time() - wt0, &wdtNs);
+                    __atomic_fetch_add(&gXringWaitUsTotal, wdtNs / 1000ULL, __ATOMIC_RELAXED);
+                    if (xwr != kIOReturnSuccess)
+                        __atomic_fetch_add(&gXringWaitTimeouts, 1ULL, __ATOMIC_RELAXED);
+                }
             }
         }
         IOReturn ret = x1eGpuSubmitIbs(iovas, dwords, bufferCount, &fence, queueId, effPriority,
-                                     &ringIdx, writePas, writeCount, writesComplete);
+                                     &ringIdx, writePas, writeCount, writesComplete,
+                                     xringReadPas, xringReadCount, xringWritePas, xringWriteCount, xringComplete);
         if (ret == kIOReturnSuccess) {
             scanWatchWrites(writePas, writeCount);
             if (ringIdx != 0u || writeCount == 0u)
@@ -1738,6 +1865,53 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_aging_us,
                   nullptr, 0,
                   x1eGpuPreemptAgingSysctl, "I",
                   "X1E 4.52: Ring 1 anti-starvation aging threshold in us (1000..500000)");
+
+static int x1eGpuXringSyncSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int value = static_cast<int>(__atomic_load_n(&gX1EGpuXringSync, __ATOMIC_ACQUIRE));
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (value < 0 || value > 2)
+        return EINVAL;
+    __atomic_store_n(&gX1EGpuXringSync, static_cast<int32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int x1eGpuXringStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr)
+        return EPERM;
+    char buf[256] = {};
+    snprintf(buf, sizeof(buf),
+             "mode=%d raw=%llu war=%llu waw=%llu unman=%llu to=%llu waitUs=%llu rPages=%llu wPages=%llu",
+             static_cast<int>(__atomic_load_n(&gX1EGpuXringSync, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringRawWaits, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringWarWaits, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringWawWaits, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringUnmanWaits, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringWaitTimeouts, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringWaitUsTotal, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringTrackedReads, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gXringTrackedWrites, __ATOMIC_RELAXED)));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_xring_sync,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuXringSyncSysctl, "I",
+                  "X1E: cross-ring IOSurface RAW/WAR/WAW fence sync (0=off, 1=imported, 2=all)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_xring_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuXringStatsSysctl, "A",
+                  "X1E: cross-ring IOSurface sync wait counters and latency");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ddr_bw_floor,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EDdrBwFloor), (0 << 16) | 1,
@@ -1965,6 +2139,10 @@ void x1eAdrenoServicePublish()
     uint32_t contig2mArg = 0u;
     PE_parse_boot_argn("x1e-gpu-contig2m-alloc", &contig2mArg, sizeof(contig2mArg));
     __atomic_store_n(&gX1EGpuContig2mAlloc, contig2mArg ? 1 : 0, __ATOMIC_RELEASE);
+    uint32_t xringArg = 1u;
+    PE_parse_boot_argn("x1e-gpu-xring-sync", &xringArg, sizeof(xringArg));
+    if (xringArg > 2u) xringArg = 2u;
+    __atomic_store_n(&gX1EGpuXringSync, static_cast<int32_t>(xringArg), __ATOMIC_RELEASE);
     auto *svc = new NativeAdrenoGpuPublished;
     if (!svc || !svc->init()) {
         if (svc) svc->release();
@@ -1986,6 +2164,8 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_compute_boost);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt_aging_us);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_xring_sync);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_xring_stats);
         sysctl_register_oid(&sysctl__debug_x1e_ddr_bw_floor);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_2m_pages);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_va);

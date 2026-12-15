@@ -29,7 +29,13 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                          uint32_t count, uint64_t *outFence,
                          uint64_t queueId = 0ULL, int32_t effPriority = -1,
                          uint32_t *outRing = nullptr, const uint64_t *writePages = nullptr,
-                         uint32_t writeCount = 0, bool writesComplete = false);
+                         uint32_t writeCount = 0, bool writesComplete = false,
+                         const uint64_t *xringReadPages = nullptr, uint32_t xringReadCount = 0,
+                         const uint64_t *xringWritePages = nullptr, uint32_t xringWriteCount = 0,
+                         bool xringComplete = true);
+bool     x1eGpuResolveSubmitRing(uint64_t queueId, int32_t effPriority, uint32_t *outRing);
+uint32_t x1eGpuRingRetired(uint32_t ring);
+void     x1eGpuKickPreempt();
 IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs);
 uint64_t x1eGpuLastSubmittedFence();
 uint64_t x1eGpuReadTimestamp();
