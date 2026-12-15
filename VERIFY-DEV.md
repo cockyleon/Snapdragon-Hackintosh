@@ -234,3 +234,90 @@ x1e-cam-tool --capture /tmp/cam-live.ppm --frames 15
   ```bash
   sudo ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh
   ```
+
+---
+
+## 四、2026-12-15 第二轮全量修复完成（`4653942`）— 进 macOS 逐项验收清单
+
+> 本轮新 KC 已集成全部 8 项修复（提交 `1587e8a`、`821e43b`、`1698ca7`、`824e38f`、`4653942`），并默认开启 `x1e-cpufreq=4`、`x1e-gpu-slumber=1`、`x1e-gpu-dcvs-swap-opp=3`、`x1e-gpu-anim-opp=4`、`x1e-ddr-bw-floor=1`（活跃保带宽/空载放行 Slumber）、`x1e-gpu-xring-sync=1`；`x1e-clamshell` 与 `x1e-als-auto` 默认保持 `0` 以便逐项安全测试。
+
+### 测项 ①：GPU 抢占跨环同步（`1587e8a`）— 既不闪也不卡
+```bash
+# 1. 确认默认 preempt=3 且跨环同步已开
+sysctl debug.x1e_gpu_preempt debug.x1e_gpu_xring_sync debug.x1e_gpu_xring_stats
+
+# 2. 在 Electron / Antigravity 中快速连续打字 15 秒，确认画面无闪烁，同时观察统计计数增长
+sysctl debug.x1e_gpu_xring_stats
+
+# 3. 同时冷启动 4 个 App，确认 WindowServer 依然顺滑无卡顿
+# （可选 A/B 对比：sudo sysctl -w debug.x1e_gpu_xring_sync=0 看是否立刻复现闪烁，再改回 1）
+```
+
+### 测项 ②：合盖息屏与开盖亮屏（`4653942`）— GPIO 71 解除拉高
+```bash
+# 1. 先不开 clamshell，仅检查 GPIO 71/92 读数是否已响应合盖（合盖 3 秒再掀开看是否出现 0）
+for i in $(seq 1 10); do sysctl -n debug.x1e_lid_open; sleep 1; done
+
+# 2. 确认合盖会变成 0 后，开启原生标准苹果合盖息屏测试
+sudo sysctl -w debug.x1e_clamshell=1
+ioreg -r -c IOPMrootDomain -d 1 | grep -E "AppleClamshell|SleepDisabled"
+# 合盖应立即黑屏（0 nit）且轻触键鼠/触屏不误唤醒，开盖立即亮屏
+# （若想回退：sudo sysctl -w debug.x1e_clamshell=0）
+```
+
+### 测项 ③：自动亮度与原彩显示（`821e43b`）— 指令型 `sns_reg_config`
+```bash
+# 1. 确认 sns_reg_config 已是文本指令格式（非 '{' 开头）
+head -n 5 /private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors/sns_reg_config
+
+# 2. 拉起 FastRPC + QMI_SNS 并验收
+sudo sysctl -w debug.x1e_als_auto=1 debug.x1e_fastrpc_start=1
+sleep 3 && sudo sysctl -w debug.x1e_sns_probe=1
+sysctl debug.x1e_fastrpc_status debug.x1e_sns_status debug.x1e_als_status
+bash tools/macos/check-als.sh --watch 15
+```
+- **预期**：`x1e_fastrpc_status` 出现 `wr>0 ram>0`，`x1e_sns_status` 出现 `registry:1 als=1 color=1 alsEv>0`，`x1e_als_status` 显示 `src=tcs3701_hw reports>0` 且遮挡/强光照射时 `lux` 与背光联动。
+
+### 测项 ④：内置摄像头 OV02C10（`1698ca7`）— 真实供电轨 `ldom3/ldob7/ldom1`
+```bash
+# 先确认机身右侧物理摄像头隐私开关处于开启位置
+sudo sysctl -w debug.x1e_cam_ctrl=9 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=1 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=2 && sysctl debug.x1e_cam_status
+# 期望 stage2 OK cciVer=... OV02C10 chipId=0x560243（若仍失败，detail 会直接打印 SDA/SCL 电平与 CCI 寄存器）
+sudo sysctl -w debug.x1e_cam_ctrl=3 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=4 && sleep 1 && sysctl debug.x1e_cam_status
+sudo sysctl -w debug.x1e_cam_ctrl=0
+```
+
+### 测项 ⑤：2.4 GHz Wi-Fi 共存下 AirDrop / AWDL（`824e38f`）
+```bash
+# 在 en0 连接 2.4 GHz Wi-Fi 时保持默认 dp_mode=4（无需手动切 0）
+sysctl debug.x1e_wifi_awdl_dp_mode debug.x1e_wifi_awdl_mtu debug.x1e_wifi_awdl_stats
+# 预期：awdl0 MTU 自动切至 1452，打开隔空投送（所有人）能直接搜到周边 Mac/iPhone 且单播正常
+```
+
+### 测项 ⑥：电池充电上限软件控制（`4653942`）
+```bash
+# 查看当前电池状态与上限
+ioreg -r -c XnuDisplay -d 1 | grep X1EBattery
+sysctl debug.x1e_batt_limit
+
+# 解除 80% 限制充至 100%（先试 100，若不充再试 0）
+sudo sysctl -w debug.x1e_batt_limit=100
+sleep 3 && ioreg -r -c XnuDisplay -d 1 | grep X1EBattery
+
+# 如需重新开启 80% 养护模式：
+# sudo sysctl -w debug.x1e_batt_limit=80
+```
+
+### 测项 ⑦ & ⑧：`gov=4` 起手爬频、拆分 DDR 带宽与 GMU Slumber（`4653942`）
+```bash
+# 1. 确认默认参数已生效
+sysctl debug.x1e_cpufreq_gov debug.x1e_gpu_slumber debug.x1e_ddr_bw_floor debug.x1e_gpu_dcvs_swap_opp debug.x1e_gpu_anim_opp
+
+# 2. 空载温度/频率检查（静止 5 秒应回落 710.4 MHz，合盖息屏或关闭前台动画窗口后观察 Slumber entries > 0）
+sleep 5 && sysctl debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_stats debug.x1e_tsens debug.x1e_ec_fan
+
+# 3. 体感与短突发复测：同时打开多个 App 检查冷启动顺滑度，并复测 BENCH_SUBMIT_SYNC_100（预期回到 ~5.5-8 ms 档位）
+```
