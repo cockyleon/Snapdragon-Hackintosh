@@ -386,17 +386,23 @@ static bool openTlmmPins()
     return true;
 }
 
+static void tlmmWritePinCfg(MmioWin &win, uint32_t func, uint32_t drvMa, uint32_t pull, bool oe)
+{
+    const uint32_t cur = win.rd32(kTlmmCfgReg);
+    win.wr32(kTlmmCfgReg, tlmmApplyCfg(cur, func, drvMa, pull, oe));
+}
+
 static void configureTlmmActive()
 {
     if (!openTlmmPins()) return;
-    /* Assert sensor reset (active-low -> drive 0) first */
+    /* Assert sensor reset (active-low -> drive 0) first; claim eGPIO ownership on AON-capable pins */
     gCam.tlmmRst.wr32(kTlmmInOutReg, 0u);
-    gCam.tlmmRst.wr32(kTlmmCfgReg, tlmmEncodeCfg(0u, 2u, kTlmmPullNone, true));
+    tlmmWritePinCfg(gCam.tlmmRst, 0u, 2u, kTlmmPullNone, true);
     /* MCLK4 = gpio100 func 1 (cam_aon), 16 mA */
-    gCam.tlmmMclk.wr32(kTlmmCfgReg, tlmmEncodeCfg(1u, 16u, kTlmmPullNone, false));
+    tlmmWritePinCfg(gCam.tlmmMclk, 1u, 16u, kTlmmPullNone, false);
     /* CCI1_I2C1 = gpio235/236 func 1 (aon_cci), 2 mA, pull-up */
-    gCam.tlmmSda.wr32(kTlmmCfgReg, tlmmEncodeCfg(1u, 2u, kTlmmPullUp, false));
-    gCam.tlmmScl.wr32(kTlmmCfgReg, tlmmEncodeCfg(1u, 2u, kTlmmPullUp, false));
+    tlmmWritePinCfg(gCam.tlmmSda, 1u, 2u, kTlmmPullUp, false);
+    tlmmWritePinCfg(gCam.tlmmScl, 1u, 2u, kTlmmPullUp, false);
 }
 
 static void setSensorResetActive(bool inReset)
@@ -1243,7 +1249,7 @@ static void surveyReadOnlyLocked()
         mclkCfg = gCam.tlmmMclk.rd32(kTlmmCfgReg);
     }
     snprintf(gCam.detail, sizeof(gCam.detail),
-             "survey db=%u railsFound=%#x(l4m=%#x,l7m=%#x,l2m=%#x,l2c=%#x,l1c=%#x) mxc=%#x mmcx=%#x gccAhb=%#x rst=%#x/%#x mclk=%#x",
+             "survey db=%u railsFound=%#x(l3m=%#x,l7b=%#x,l1m=%#x,l2c=%#x,l1c=%#x) mxc=%#x mmcx=%#x gccAhb=%#x rst=%#x/%#x mclk=%#x",
              dbOk ? 1u : 0u, gCam.railFoundMask,
              gCam.railAddr[0], gCam.railAddr[1], gCam.railAddr[2], gCam.railAddr[3], gCam.railAddr[4],
              mxcAddr, mmcxAddr, gccAhb, rstCfg, rstIn, mclkCfg);

@@ -255,6 +255,11 @@ static void testPureProtocolEncoders()
     assert(x1e_cam_hw::tlmmEncodeCfg(1u, 16u, x1e_cam_hw::kTlmmPullNone, false) == ((1u << 2) | (7u << 6)));
     assert(x1e_cam_hw::tlmmEncodeCfg(1u, 2u, x1e_cam_hw::kTlmmPullUp, false) == (3u | (1u << 2)));
     assert(x1e_cam_hw::tlmmEncodeCfg(0u, 2u, x1e_cam_hw::kTlmmPullNone, true) == (1u << 9));
+    // X1E80100 AON-capable pins (egpio_present=bit 11): tlmmApplyCfg must set egpio_enable=bit 12 (0x807 -> 0x1807)
+    assert(x1e_cam_hw::tlmmApplyCfg(0x807u, 1u, 2u, x1e_cam_hw::kTlmmPullUp, false) == 0x1807u);
+    assert(x1e_cam_hw::tlmmApplyCfg(0x800u, 0u, 2u, x1e_cam_hw::kTlmmPullNone, true) == (0x1800u | (1u << 9)));
+    // Non-eGPIO pin (bit 11 clear): bit 12 must stay 0
+    assert(x1e_cam_hw::tlmmApplyCfg(0x000u, 1u, 2u, x1e_cam_hw::kTlmmPullUp, false) == 0x007u);
 
     assert(x1e_cam_hw::csiphyCalcSettleCnt(400000000ULL, 400000000u) == 31u);
     assert(x1e_cam_hw::csiphyCalcSettleCnt(400000000ULL, 266666667u) == 18u);

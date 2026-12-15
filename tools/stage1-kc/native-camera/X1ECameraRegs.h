@@ -61,16 +61,30 @@ static constexpr uint32_t kGpioSensorRstN  = 237u; /* func 0 = gpio, active-low 
 static constexpr uint32_t kTlmmCfgReg      = 0x00u;
 static constexpr uint32_t kTlmmInOutReg    = 0x04u;
 
-/* TLMM GPIO_CFG bitfields: pull[1:0], func[5:2], drv[8:6], oe[9] */
-static constexpr uint32_t kTlmmPullNone    = 0u;
-static constexpr uint32_t kTlmmPullDown    = 1u;
-static constexpr uint32_t kTlmmPullUp      = 3u;
+/* TLMM GPIO_CFG bitfields: pull[1:0], func[5:2], drv[8:6], oe[9], egpio_present[11], egpio_enable[12] */
+static constexpr uint32_t kTlmmPullNone     = 0u;
+static constexpr uint32_t kTlmmPullDown     = 1u;
+static constexpr uint32_t kTlmmPullUp       = 3u;
+static constexpr uint32_t kTlmmCfgLowMask   = 0x3FFu; /* pull[1:0], func[5:2], drv[8:6], oe[9] */
+static constexpr uint32_t kTlmmEgpioPresent = (1u << 11); /* RO: pin has AON/island eGPIO mux */
+static constexpr uint32_t kTlmmEgpioEnable  = (1u << 12); /* 1 = claim pin for APPS TLMM (pinctrl-msm.c) */
 
 static inline uint32_t tlmmEncodeCfg(uint32_t func, uint32_t drvMa, uint32_t pull, bool oe)
 {
     uint32_t drvCode = (drvMa >= 2u) ? ((drvMa - 2u) / 2u) : 0u;
     if (drvCode > 7u) drvCode = 7u;
     return (pull & 3u) | ((func & 0xFu) << 2) | ((drvCode & 7u) << 6) | (oe ? (1u << 9) : 0u);
+}
+
+/* Read-modify-write helper: updates pull/func/drv/oe while preserving upper TLMM bits
+ * and setting EGPIO_ENABLE (bit 12) whenever EGPIO_PRESENT (bit 11) is set so APPS TLMM
+ * claims ownership of AON-capable camera pins (GPIO 100/235/236/237 on X1E80100). */
+static inline uint32_t tlmmApplyCfg(uint32_t curCfg, uint32_t func, uint32_t drvMa, uint32_t pull, bool oe)
+{
+    uint32_t val = (curCfg & ~kTlmmCfgLowMask) | tlmmEncodeCfg(func, drvMa, pull, oe);
+    if (val & kTlmmEgpioPresent)
+        val |= kTlmmEgpioEnable;
+    return val;
 }
 
 /* ---- RPMh VRM regulator descriptors for Yoga Slim 7x OV02C10 + CSIPHY4 ---- */
