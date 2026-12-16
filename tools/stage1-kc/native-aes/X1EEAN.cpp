@@ -186,15 +186,15 @@ int x1eEanStatusSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
              (unsigned long long)seq, gReadCalls, gWriteCalls, gPersistWrites, gPersistFails);
     return sysctl_handle_string(oidp, buf, sizeof(buf), req);
 }
-
-struct sysctl_oid sysctl__debug_x1e_ean_status = {
-    &sysctl__debug_children, {nullptr}, OID_AUTO,
-    static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED),
-    nullptr, 0, "x1e_ean_status", x1eEanStatusSysctl, "A",
-    "X1E persistent AppleNVMeEAN backing store status",
-    SYSCTL_OID_VERSION, 0
-};
 } // namespace
+
+// SYSCTL_OID_MANUAL sets CTLFLAG_OID2 (required on ARM64; omitting it panics in
+// sysctl_register_oid with "Old style sysctl without a version number isn't supported")
+// without CTLFLAG_PERMANENT (which panics after startup lockdown).
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ean_status,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eEanStatusSysctl, "A",
+                  "X1E persistent AppleNVMeEAN backing store status");
 
 extern "C" uint32_t x1e_ean_get_size(void *, uint32_t key)
 {
