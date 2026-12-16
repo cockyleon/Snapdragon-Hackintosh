@@ -905,10 +905,224 @@ open -a Photos
 ### 测项 ④（P2 · 全部主力通过后）：合盖整机睡眠 S2Idle 10 秒安全实测
 沿用第十章测项 ⑥ 命令（`sudo sysctl -w debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10 && pmset sleepnow`），验完主力三项后单独执行。
 
+---
 
+### 2026-12-16 19:03 实机复测追加记录（测项 ② 摄像头触发 `WindowServer` 无限 respring 与紧急止血）
+- **已验证通过项**：
+  - `lp-sip0=2051 (0x803)` + `application-groups` 已成功解锁 `systemextensionsctl developer on` 与 `X1ECameraHost --activate`，`com.x1e.camera.extension` 已注册为 `activated_enabled`；
+  - `x1e-cam-tool` 连续运行 4 次正常且未引发崩溃；
+  - 打开 `Photo Booth` 后，内核摄像头驱动完整跑通：`[x1e-cam] stage1 OK` → `stage2 OK cciVer=0x10070000 OV02C10 chipId=0x560243` → `stage3 OK smmuCb=69` → `stage4 STREAMING 1928x1092@30 RAW10 pat=0 cb=69`。
+- **新发现阻断项（P0：`WindowServer` 隐私指示灯 `CASecureIndicatorLayer` `SIGABRT`）**：
+  - **现象**：`Photo Booth` 刚开启摄像头推流，`WindowServer` 立刻崩溃退出（`SIGABRT`）并踢回登录界面；此后每次重新登录约 10–12 秒后系统会话都会再次触发 `[x1e-cam] stage1..4 STREAMING`，导致 `WindowServer` 反复 `SIGABRT` 陷入无限 respring 死循环（`WindowServer-2026-12-16-190310/190334/190358/190421*.ips`）。
+  - **崩溃栈**：`SkyLight system_status_indicator_enqueue_update_active_indicator_with_media_state(PKGMediaIndicatorState)` → `PKGSystemStatusIndicatorsRebuildIfNeeded` → `QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:] +340` → `+[NSException raise:format:]` → `libswiftCore _swift_exceptionPersonality` → `swift::fatalError` → `abort()`。
+  - **根因**：当前 ADT 将机型伪装为带 OLED/灵动岛的 `Mac17,11`（`proled_k114=True`），macOS 27 在摄像头激活时尝试通过 **ExclaveOS 硬件安全隐私灯（`SILManagerComponent` / `secureindicatorassets`）** 渲染 `CASecureIndicatorLayer`；骁龙平台缺少 ExclaveOS/SIL 硬件，`QuartzCore` 直接抛异常炸毁 `WindowServer`。
+- **紧急止血（2026-12-16 19:52 已在 Linux 侧完成）**：
+  - 读写挂载 macOS Data 卷，将 `/Library/SystemExtensions/db.plist` 中 `com.x1e.camera.extension`（`299D1DA4-F014-4E48-8A9F-A44848276989`）状态改为原生卸载态 `terminated_waiting_to_uninstall_on_reboot`，重启进 macOS 后 `sysextd` 自动卸载该扩展、恢复正常桌面。
+  - **注意**：在解决 `CASecureIndicatorLayer`（Exclave SIL）问题前，**不要再次运行 `X1ECameraHost --activate`**；如需验证摄像头抓图，仅使用不走 CMIO 隐私灯的 `x1e-cam-tool`。
 
+---
 
+## 十三、2026-12-16 第七轮修复记录（Swarm 四路深挖 + Claude Opus 5.5 终审修复）与实机复测清单
 
+> 本轮围绕蓝牙/AirDrop、盒盖深度睡眠（S2Idle Phase 0）、GPU 动画卡顿（衔接崩溃前 `53490007` 会话）与短信/FaceTime/电话四条主线并行排查与修复，并经 **Claude Opus 5.5 (High)** 终审（已全部合入终审提出的 **B1 Wi-Fi 醒后防丢 MSI**、**W1 `debug.x1e_lid_hid_suppress` 逃生开关**、**W3 BT park 超时防 GENI 并发 RMW**、**W5 WindowServer 重启重置 `fOnScreenSwapID`**），全量 6 组 ASan/UBSan 单测（325 项蓝牙 + Clamshell + DisplayPacing + TLMM HID IRQ + GPU Slumber + GPU DCVS）通过，`KC_ONLY=1` 零冲突重编 `kc-x1e.macho`（`First-Fit Decreasing` 重排 `--native` 消除 `__DATA` 空洞碎片）并已部署至 `/boot` ESP，同时同步 `prepare-frontend.py` / `VERIFY-DEV.md` / `NOTES.md` 至 macOS 盘项目目录。
 
+### 测项 ①（P0）：蓝牙 `0xFDD0 [01 17]` `0x85 (BCM_4355)` 永久修复与 BT 5.0 扩展广播 / AirDrop「所有人」
+- **改动摘要**：`tools/stage1-kc/native-bt/X1EBtH4.c` 将 `0xFDD0 [01 17]` 返回字节 `0x23u -> 0x85u`（对齐 `bluetoothd` `0x100195b08` 查表 `BCM_4355`），并经反汇编确认 `[06 17]`/`[06 01]` 走通用 2 字节回显即可（325 项单测通过）。
+- **结论同步**：同账号 AirDrop（「仅限联系人 / 我的设备」）确受限于 Apple 服务端对无硬件 SEP 的 ARM64 设备返回 `FTErrorDomain 6001 / ServerRegistrationUnsupported` 导致 IDS 账户失活，与蓝牙/AWDL 驱动无关；蓝牙修通后可验证 **蓝牙 `State: On`、耳机/外设连接、本地 BLE 扩展广播与 AirDrop「所有人」双向发现**。
+```bash
+# 1. 确认蓝牙已自动拉起为 State: On、Chipset: BCM_4355，且无 STATUS 621/reason=108/3602 循环重启
+system_profiler SPBluetoothDataType | head -n 25
+sysctl -b debug.x1e_bt_hci_log | grep -E "0xfdd0|0x2035|0x2036|0x2037|0x2039|0x2041|0x2042|st=0x0c" | tail -n 30
 
+# 2. 确认 LeBroadcaster 不再报 Stack is not ready
+/usr/bin/log show --last 3m --predicate 'process == "bluetoothd" && (eventMessage CONTAINS "Server.LE.Advertise" || eventMessage CONTAINS "enableBTSpecAdvertisingSets" || eventMessage CONTAINS "setChipset" || eventMessage CONTAINS "reason=")' --style compact | tail -n 30
+```
+
+### 测项 ②（P0）：GPU 动画卡顿优化（Slumber 3000ms + DCVS OPP7/5 + 智能三缓冲释放 + Sidecar UBWC `'&BGA'`）
+- **改动摘要**：
+  1. **KC 内核已生效**：亮屏 Slumber 阈值 `500ms -> 3000ms`（息屏仍秒进 Slumber）+ 新增可写 `debug.x1e_gpu_slumber_ms`；唤醒轮询前 20 次改 `IODelay(10)` 渐进退避并静默 warm-wake `IOLog`；`wakeOpp=7` / `anim_opp=7` / `swap_opp=5`（均 `ACV=0`）；`inputActive` `250ms -> 450ms`、`swapHoldNs` `80ms -> 150ms`；`X1ESwapWait` 在 `release=0` 下新增 `canReleaseRetiredSwapDuringLatch`（仅安全放行已下屏旧三缓冲帧，带 WindowServer 重启防误放守卫）。
+  2. **Metal 前端（5 秒增量重编）**：`tools/stage4-native-metal/prepare-frontend.py` 已补全 G4e Sidecar UBWC 4.0 对 macOS 27.3 主屏 FourCC `'&BGA'` (`0x26424741u`) 匹配，并给 `x1e_ws_async_commit` 加 64× `thread_local` 节流。
+```bash
+# 1. 验证新 KC 默认 GPU 参数与 X1ESwapWait safeRel 计数
+sysctl debug.x1e_gpu_slumber debug.x1e_gpu_slumber_ms debug.x1e_gpu_anim_opp debug.x1e_gpu_dcvs_swap_opp
+ioreg -r -c XnuDisplay -d 1 | grep -E "X1EPresentLatch|X1ESwapWait|X1EDpuUbwc"
+
+# 2. （5 秒增量重编 Metal 前端，解锁内置屏 Sidecar UBWC 4.0 扫描输出）
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/stage4-native-metal"
+bash ./rebuild-frontend-local-mac.sh --install
+# 同步共享 AIR Shader 缓存（减少首次动画实时编译卡顿）
+bash ./sync-shared-air-cache.sh || true
+sudo mkdir -p /private/var/tmp/NativeAdrenoMetal.cache && sudo chown _windowserver:wheel /private/var/tmp/NativeAdrenoMetal.cache
+
+# 3. 热测 Smart 异步提交（Mode 1：仅卸载非全屏重模糊/阴影，主屏仍 inline）与内置屏 Sidecar UBWC 4.0
+echo 1 | sudo tee /Library/GPUBundles/x1e_ws_async_commit
+# 仅在未接外接 DP 的内置屏下先热测（默认仍为 0；若出现花屏/冻屏立即切回 =0）：
+sudo sysctl debug.x1e_dpu_ubwc=2
+# 触发调度中心/缩放/窗口拖动动画后检查 ubwcFlips>0、hits>0、err0=0、err1=0、fb=0：
+ioreg -r -c XnuDisplay -d 1 | grep -E "X1EDpuUbwc|X1EPresentLatch|X1ESwapWait"
+# 回退命令：sudo sysctl debug.x1e_dpu_ubwc=0 && sudo rm -f /Library/GPUBundles/x1e_ws_async_commit
+```
+
+### 测项 ③（P1）：盒盖防误触 + S2Idle Phase 0 三路中断静音（10s 安全实测）
+- **改动摘要**：
+  - `X1EClamshellPolicy.h` + `X1EGopDisplay.cpp` 解耦物理去抖合盖与 `gX1EClamshellEnable`，默认 `x1e-lidd` 模式下合盖立即屏蔽内置键鼠防误触（附 `debug.x1e_lid_hid_suppress=0` / `x1e-lid-hid=0` 逃生开关）；
+  - 堵死 S2Idle 3 路误唤醒源：TLMM HID `INTID 240`（`SnapI2CHID`/`X1ETlmmHidIrq`）、BT UART14 `INTID 838`（`X1EBluetooth`）、Wi-Fi PCIe4 iMSI `INTID 173`（`X1EWifi`，仅写 `0x82C` 不关 `0x828` 且醒后强制重扫防丢包）+ `X1ENVMeBlock` 睡前 `FLUSH`。
+```bash
+# 1. 确认合盖键鼠屏蔽开关在线（若霍尔异常可立即设为 0 逃生）
+sysctl debug.x1e_lid_open debug.x1e_clamshell debug.x1e_lid_hid_suppress
+
+# 2. 10 秒安全 S2Idle 实测（SBSA 45s/90s 看门狗护航）
+sudo sysctl -w debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10
+pmset sleepnow
+# 约 10 秒自动醒来后检查唤醒原因（预期 last_reason=timer(5)、last_ms≈10000、aborts=0）与 Wi-Fi/BT 睡眠遥测：
+sysctl machdep.x1e_sleep
+sysctl debug.x1e_wifi_stats debug.x1e_bt_stats | grep -i sleep
+# 测试完恢复默认：sudo sysctl -w debug.x1e_sleep_enable=0
+```
+
+### 测项 ④（P1 · 2 分钟终裁）：第六轮 `FairPlayIOKit` + `fairplayd` + `adi.pb` 就绪后的 `identityservicesd` 首测
+- **背景**：第六轮已彻底打通 `adi.pb` (670B) + `X1EEAN` 持久化 + `fairplayd`（iCloud 照片已跨重启稳定），且已确认 `/private/var/db/keybags/persona.kb` 仅是例行续写而非重建；但尚未在新环境下复测 `identityservicesd`。**切勿移出 `k27-deny-exec` 中的 `/usr/libexec/mobileactivationd`**（否则 10s 崩溃循环 + 登录挂死）。
+```bash
+# 1. 确认 fairplayd / fairplaydeviceidentityd / apsd / adid 均在线且 adi.pb 非零
+ls -la /var/db/fpsd/adi/adi.pb
+ps aux | grep -E "fairplayd|fairplaydeviceidentityd|apsd|adid|identityservicesd" | grep -v grep
+
+# 2. 临时关闭代理（或将 *.apple.com,*.icloud.com,*.ess.apple.com,*.push.apple.com 加直连白名单），
+#    记录前后 AES 计数，在「信息 / FaceTime」尝试登录一次，随后抓取终裁日志：
+sysctl debug.x1e_aes_status
+/usr/bin/log show --last 2m --predicate 'process IN {"identityservicesd","apsd","fairplayd","fairplaydeviceidentityd"}' --style compact | grep -E "6001|ServerRegistration|Absinthe|NAC|validation|BAA|25300|container-message-protection|Result status code|ServerErrorDetail" | tail -n 60
+```
+- **判读**：若 `container-message-protection-key (-25300)` 已消失但 Apple 服务端仍明确返回 `6001 ServerRegistrationUnsupported`，即可正式定性为 **ARM64 无硬件 SEP BAA 硬边界**（建议退出「信息」与「FaceTime」账号消除弹窗，不影响 iCloud/照片，如需短信收发可用真 MacBook 搭 BlueBubbles）。
+
+---
+
+## 十四、2026-12-16 第七轮实机验收结果与第八轮回 Linux 精准修复清单
+
+> **实机环境**：macOS 27.3 (`26C60`) / Round 7 KC（`debug.x1e_gpu_slumber_ms=3000`、`debug.x1e_lid_hid_suppress=1`、`0xFDD0 [01 17] -> 0x85 (BCM_4355)` 均已实机确认生效）。
+> **本轮核心突破**：通过 `sudo sysctl -w debug.x1e_bt_vsc_rule="default=00"` 热验证，**蓝牙首次实现 `State: On` + `Chipset: BCM_4355` + `LMPv 13 (5.4)` + BT 5.0 扩展广播（`0x2036`/`0x2037`/`0x2039` + `0x2035` 自动注入全 `st=0x00`）稳定在线**；同时记录下 **20:49 登录界面冻屏 + `slumber fail=97`** 与 **`X1ESwapWait safeRel=0`** 两项关键新线索供第八轮回 Linux 收尾。
+
+### 1. 第七轮 4 项验收汇总
+
+| 测项 | 实机结论 | 关键证据 |
+|---|---|---|
+| **① 蓝牙 (`0xFDD0` + `BCM_4355`)** | **根因彻底打通（热改 `default=00` 已 `State: On`），需回 Linux 固化 + 补 `[04 01] -> 0x2042` 翻译** | 默认 `default=01` 下：`Chipset changed to BCM_4355` 已生效，但 20 ms 后因 `0xFDD0 [04 01]`（`_SRS_LESetScanEnable`）收到 `status=0x01` 触发 `Reset scan in LE_Scan: STATUS 701` → `Bluetooth error - restarting { reason=701 }`（每 10 s `exit(1)`）。热改 `debug.x1e_bt_vsc_rule="default=00"` 后立稳：`State: On`、`Chipset: BCM_4355`、`LMPv 13 (5.4)`、`Firmware: v252 c0`、已配对 AirPods 加载、`LeBroadcaster.mm::stackDidStart() -- status = OI_OK`，且 `0x2036`/`0x2037`/`0x2039`（自动注入 `0x2035`）全部 `st=0x00`；但 `[04 01]` 被合成吞掉导致 `scan_active=0`、未向 WCN7851 下发 `0x2042`。 |
+| **② GPU 动画 / Slumber / Metal 前端** | **基础链路稳，新发现 `slumber fail=97` 与 `safeRel=0`；Metal 前端已在 macOS 编好待 `--install`** | 2.5 小时连续运行：`debug.x1e_gpu_slumber=1`、`slumber_ms=3000`、`anim_opp=7`、`dcvs_swap_opp=5`、`dcvs_target=35`、`compute_boost=11`；`X1EPresentLatch`: `on=1 done=114620 t1=101647 t2=12896 t3+=77 max=7 timeouts=0 late=0`；`X1ESurfFence`: `on=1 hits=114617 misses=3 saved=114617`；`X1EDpuUnderrunCount=0`。**新异常**：① `debug.x1e_gpu_slumber_stats`: `entries=175 wakes=175 warm=175 cold=0 fail=97 last_sleep_ms=15213 total_sleep_ms=5356107 last_wake_us=5310 max_wake_us=5908`（Slumber 失败率 ~35%）；② `X1ESwapWait`: `release=0 calls=568 nonblock=437178 busy=435 released=85588 latchReleased=0 latchHeld=217433 relbuf=115994 safeRel=0`（11.4 万帧从未触发 `canReleaseRetiredSwapDuringLatch`）。Metal 前端已在 macOS 本地跑通 `rebuild-frontend-local-mac.sh`（14s，PAC 重写 `PASS`，签名通过），尚待执行 `--install`。 |
+| **③ 合盖 HID 抑制 + S2Idle** | **驱动开关全部在线；10 s S2Idle 待蓝牙固化后补测** | `debug.x1e_lid_open=1`、`debug.x1e_clamshell=0`、`debug.x1e_lid_hid_suppress=1`、`debug.x1e_hid_irq=2`、`x1e-lidd --verbose` 正常在线；`machdep.x1e_sleep` 就绪（`enable=0 count=0`）。因蓝牙默认 10 s 重启死循环可能干扰 S2Idle，建议第八轮修完蓝牙后再跑 10 s `pmset sleepnow`。 |
+| **④ `identityservicesd` / FairPlay / AES / EAN** | **底层全部健康在线（GUI 2 分钟登录终裁待实操）** | `debug.x1e_aes_status`: `calls=4445 cbc=4445 hw=4445 sw=0 errs=0`；`debug.x1e_ean_status`: `rw=1 loaded=2 slot=1 entries=2 seq=171 reads=1 writes=5 persisted=10 fails=0`；`adid`/`apsd`（Albert 证书已 `Provisioned`）/`fairplayd`/`fairplaydeviceidentityd`/`identityservicesd`（`iMessageSupported: YES`，密钥对已加载，未见 `6001`）持续在线 2.5 小时。 |
+
+---
+
+### 2. 新增问题记录：20:49–20:51 登录界面冻屏（强行重启，无 `.ips` / 无 panic）
+
+> 注意区分较早的 **19:03–19:04** 8 次 `WindowServer` `SIGABRT`（`WindowServer-2026-12-16-1903/1904*.ips`，由 Photo Booth 激活 `com.x1e.camera.extension` 触发 `CASecureIndicatorLayer` 断言，当前 `systemextensionsctl list` 已为 `0 extension(s)`，不再复发）。
+
+- **现场症状（用户确认）**：20:49 启动进到登录界面后，**画面完全卡住，键盘与触控板均无响应**，最终长按电源键于 `20:51:01` 强行断电重启。
+- **精确日志证据（`launchd.log.1` + unified log）**：
+  1. `20:49:36.988`：`WindowServer[167]` 正常启动（`x1e-free-wakeup: enabled at 90 Hz`）。
+  2. `20:49:44.211`：`X1EI2CHID` 异常——先在 `20:49:39` 发布 multitouch（`stack 0x1`），随后打印 `rejected 44 errors 1250 nacks 0 reinits 1250; bus ok 0 timeouts 0 cancels 0 aborts 0` 且 `multitouch device not published, stack 0x0`，整次启动 `keyboard dispatched` 为 0。
+  3. `20:49:45.545`：`SecurityAgent[353]` 进入登录界面（未登录）。
+  4. `20:50:22..20:50:34`：`WindowServer[167:2b1]` `IOMFB: SwapSetGainMap` 帧间隔从 ~300 ms 持续恶化至 400 ms → 630 ms → 886 ms（最后一帧 `20:50:34.204`）。
+  5. **`20:50:35.061`**：`WindowServer[167:2b1]` 打印 `Display 1 commitBrightness sdr: -1 ... ambient lux: 9.1` 后**主线程卡死不返回**（此前连续 14 次均在 2–12 ms 内输出 `Failed to set ambient brightness property` + `swap brightness`；此次之后到 `20:50:38.780` 日志落盘截断再无任何 `WindowServer` 输出）。
+  6. `20:50:38..20:51:01.098`：`launchd.log.1` 持续活跃直至强行断电，**无 `WindowServer` 退出/信号记录、无 `.ips`、无 panic**。
+- **高度关联嫌疑**：
+  1. **GPU Slumber 默认开启且本轮实测 `fail=97`（35% 失败率）**：登录界面稀疏刷新恰在 Slumber 进/出临界态，若 `gCp.lock` / GMU 唤醒异常拖慢 GPU fence 或阻塞 `XnuDisplay` / `IOMobileFramebuffer` `IOWorkLoop`，`WindowServer` 调用 `commitBrightness` 进入 `IOMFB` gate 即会永久挂死。
+  2. **`X1EI2CHID` 冷启偶发 bus `errors 1250 / reinits 1250` 未恢复**，叠加导致登录界面键鼠同步失灵。
+
+---
+
+### 3. 第八轮回 Linux 精准修复清单
+
+#### 任务 A（P0 · 蓝牙彻底毕业）：`tools/stage1-kc/native-bt/X1EBtH4.c` 补齐 8 个 `0xFDD0` 子码 + `[04 01]` 翻译为标准 HCI `0x2042`
+
+已直接反汇编 `/usr/sbin/bluetoothd` (`arm64e`) 验证全程实际出现的 **全部 8 个 `0xFDD0` 子码**（除 `[01 17]` 外均走 `_SRS_GenericEventParser`，期望 `status=0x00` + 2 字节 `[subop1, subop2]` 回显）：
+
+| 子码 (`frame[4..5]`) | `bluetoothd` 地址与函数签名 | 实机行为与第八轮处理方案 |
+|---|---|---|
+| `[01 17]` | `0x1000bf2d0` `_SRS_ReadVerboseConfigVersionInfo` | **保持第七轮实现**：返回 `status=0x00` + `{0x01, 0x17, 0x85, 0x79, 0x01}`（`BCM_4355`）。 |
+| `[07 04]` | `0x1000a6afc` `_SRS_WriteWBSEnable` | **保持第七轮实现**：返回 `status=0x00` + `{0x07, 0x04}`。 |
+| **`[04 01]`** | `0x1000b3da4` `_SRS_LESetScanEnable(uint8_t enable, uint8_t filter_dup, uint8_t p2, uint8_t p3, uint8_t p4, uint16_t duration_le, uint16_t period_le, BT_VSC_COMPLETE_CB)` | **致命阻断（`reason=701` 元凶）+ BLE 扫描开关**。<br>实测 11 字节负载 `frame[4..14]` 布局：<br>`[0..1]=04 01`, `[2]=enable (0/1)`, `[3]=filter_dup (0/1/2)`, `[4..6]=SRS flags (01 02 01)`, `[7..8]=duration_le`, `[9..10]=period_le`。<br>**修复方案**：截获 `0xFDD0 [04 01]`（`plen >= 11`），**原地改写并下发标准 BT 5.0 HCI `0x2042`（`LE Set Extended Scan Enable`，6 字节参数：`[enable, min(filter_dup,2), dur_lo, dur_hi, per_lo, per_hi]`）给 WCN7851**，同时记录 pending 标记；在 RX 路径收到 `0x2042` 的 Command Complete 时，将其改写回 `op=0xFDD0`、`status=cc_status`、payload=`{0x04, 0x01}` 上报给 `bluetoothd`（既零 credit 错位，又真正开启 WCN7851 BLE 扫描并同步更新 `scan_active` / 2.4GHz Coex）。 |
+| `[06 17]` | `0x1000a9a48` `_SRS_WriteLELocalSupportedFeatures` | 返回 `status=0x00` + `{0x06, 0x17}`。 |
+| `[06 01]` | `0x1000b52e8` `_SRS_LEAddIrk` | 返回 `status=0x00` + `{0x06, 0x01}`。 |
+| `[01 07]` | `0x1000b3580` `_SRS_SetMinAFHLeChannels` | 返回 `status=0x00` + `{0x01, 0x07}`。 |
+| `[01 0c]` | `0x1000b2d24` `_SRS_WriteNumOfCompletedPackets` | 返回 `status=0x00` + `{0x01, 0x0c}`（消除 `MUC - failed to create RRA STATUS 103`）。 |
+| `[04 13]` | `0x1000b5dd8` `_SRS_LeClearAdvancedMatchingRules` | 返回 `status=0x00` + `{0x04, 0x13}`。 |
+| `[04 16]` | `0x1000b6828` `_SRS_LEClearDevicesFromMatchingAddressList` | 返回 `status=0x00` + `{0x04, 0x16}`。 |
+
+- **保持 `default=01`**（对未白名单的 `Read*` SRS VSC 仍安全返回 `status=0x01` + 2 字节回显，避免长度不符解析错乱），并在主机单测中新增这 7 组子码与 `[04 01] <-> 0x2042` 双向改写单测。
+- 顺带将最新 `tools/stage1-kc/native-bt/X1EBtH4.c` 等全部改动同步到 macOS 盘项目目录，避免双边源码漂移。
+
+#### 任务 B（P0 · 稳定性）：排查 GPU Slumber `fail=97`（35% 失败率）与 20:49 登录界面冻屏
+- 检查 `tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp`（`enterSlumberLocked` / `wakeFromSlumberLocked`）与 `X1EAdrenoGmu.cpp`（`x1eGmuPowerDownToSlumber` / `x1eGmuPowerUpFromSlumber`）：
+  1. 在 `slumberFailures` 递增点补充细分计数（区分 `powerDown` 失败 / `powerUp` 失败 / `ringInit` 失败）与限频日志，定位为何 2.5 小时内出现 `fail=97`；
+  2. 审计 `wakeFromSlumberLocked()` 与 `XnuDisplay` `commitBrightness` / `IOWorkLoop` 之间是否存在锁序或无限等待，确保 Slumber 失败时绝不卡死 `WindowServer`；
+  3. 同步排查 `SnapI2CHID` 冷启偶发 `errors 1250 / reinits 1250` 后 `multitouch device not published, stack 0x0` 且键盘无响应的恢复路径。
+
+#### 任务 C（P1 · 动画优化核查）：排查 `X1ESwapWait safeRel=0`
+- 核查第七轮新增的 `canReleaseRetiredSwapDuringLatch` 触发条件为何在 2.5 小时 / 114,620 帧下 `safeRel` 始终为 `0`（是否条件过严或被其他分支短路）。
+
+#### 任务 D（P1 · 回归测试）：第八轮 KC 上机后补跑
+1. 不加任何 `sysctl` 覆盖，确认蓝牙直接 `State: On`、`Chipset: BCM_4355`、`0x2042 st=0x00`、`scan_active=1`，可扫描并连接周围 BLE/经典外设，实测 AirDrop「所有人」双向发现；
+2. 确认 `debug.x1e_gpu_slumber_stats` `fail` 归零（或大幅下降），再执行 10 s S2Idle 实测（`debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10` + `pmset sleepnow`）；
+3. 若尚未安装第七轮 Metal 前端，在 macOS 补跑 `rebuild-frontend-local-mac.sh --install` + `sync-shared-air-cache.sh` 并热测 `debug.x1e_dpu_ubwc=2`。
+
+---
+
+## 十五、2026-12-16 上游大更新（`085c848` / `bf82e68` / `b7eb8dd`）合并分析与 Linux 接手清单
+
+> **Git 同步提示（仅从 macOS 推送 `NOTES.md` 与 `VERIFY-DEV.md`）**：
+> 本次同样保留 macOS 侧未打包的零散代码改动不入 commit（避免把不完整子集提交进 `dev` 并触发 macOS APFS `X1ECameraAbi.h` / `X1ECameraABI.h` 大小写碰撞）。切回 Linux 后，直接用以下命令同步文档、备份第 5–7 轮本地提交并合并上游：
+> ```bash
+> # 1. 在 Linux 本地 dev 先拿回最新文档并留存一个同步提交（或合入当前文档）
+> git fetch origin
+> git fetch upstream
+> git checkout origin/dev -- NOTES.md VERIFY-DEV.md
+> git add NOTES.md VERIFY-DEV.md && git commit -m "【验收记录】【同步】拉回第七轮实测结论与上游 b7eb8dd 合并接手清单"
+>
+> # 2. 同步 main 并先把完整 dev 推送备份（避免双机再漂移）
+> git branch -f main upstream/main
+> git push origin main
+> git push --force-with-lease origin dev   # 注意：仅确认 origin/dev 上新增的只有本轮两份已拉回的文档后再推
+>
+> # 3. 在 Linux（大小写敏感文件系统）上合并上游
+> git merge upstream/main
+> ```
+
+### 1. 上游 3 个新提交核心变更（`3563c00..b7eb8dd`）
+
+| 提交 | 内容摘要 | 对本仓库的影响 |
+|---|---|---|
+| `085c848` | DarwinBoot 8 GiB 窗口高端优先分配 + 低地址回退（#4，`patches/efi/darwinboot-window-30gib.patch`） | 需在 Linux 重编 `DarwinBoot.efi` 后部署。 |
+| `bf82e68` | **+36,540 行 / 79 文件**：① XNU 补丁 `0040`（用户态 ANE `chip-id=0x8132`）、`0041`（26C60 launch constraints）、`0042`（`CONFIG_VOLFS`）；② 多配置 `legacy` / `26C60` / `26C60-control` 构建与验证脚本（`x1e-profile.sh` / `kc_layout_x1e.py` / `verify_26c60.py` / `deploy-esp.sh --kc-profile` / `X1E_IOMFB_26C60`）；③ 完整电池健康 + 80% 充电上限 + 最小 `AppleSMC` 替身（`X1EAppleSmc.h` / `X1EBattery.h` / `tools/macos/{x1e-smc-boot.sh,com.x1e.smc-enable.plist,x1e-battery-set.c,x1e-powerlog.sh}`）；④ 独立 `X1ECamera` kext（含物理隐私开关 GPIO 99 / 隐私灯 GPIO 110）+ `tools/stage5-camera/`（CMIO 使用 `'usb '` 彻底规避 `CASecureIndicatorLayer` 崩溃）；⑤ 实验性 Hexagon CDSP NPU + ANE Bridge（`native-cdsp/` + `tools/cdsp-npu/`）；⑥ Metal AIR 函数常量元数据缓存（`prepare-air-sources.py` `X1EFcCache`）；⑦ 修复 `build-kc-x1e.sh` `NET_SRC` → `NET_HEADERS`（#2）。 | 与我们 `dev` 在**电池/SMC、摄像头、`build-kc-x1e.sh`、`config/unixnu.toml`** 存在功能级重叠，合并时需按第 2 节逐项裁决。 |
+| `b7eb8dd` | 更新三语文档与 12 月 16 日实测数据（Metal 20,999 / OpenCL 15,984），新增 `tools/board-info.py` 与 `tools/stage4-native-metal/probes/layer_formats.m`（#5、#7）。 | 仅 `docs/*/architecture.md` 与我们 `dev` 有文本冲突，合并双方条目即可。 |
+
+### 2. Linux 侧 `git merge upstream/main` 五处关键裁决
+
+1. **摄像头与 `X1ECameraAbi.h` / `X1ECameraABI.h` 大小写冲突（必处理，否则回 macOS 会撞车）**：
+   - **推荐方案 A（采用上游独立 `X1ECamera` + `tools/stage5-camera/`）**：移除 `dev` 在 `X1EGopDisplay.cpp` 中的摄像头钩子及旧版 `tools/stage1-kc/native-camera/{X1ECameraAbi.h,X1ECameraEngine.h,X1ECameraRegs.h,userspace/}`，换取独立 kext、物理隐私开关断电/灭灯/黑帧与无 `CASecureIndicatorLayer` 崩溃的 CMIO；Linux 构建时需提供 Linux v7.3.8 源码路径 `X1E_CAMERA_LINUX`。
+   - **备选方案 B（保留自研零外部源码依赖版）**：重命名我们的 `X1ECameraAbi.h` 避免与 `X1ECameraABI.h` 在 macOS APFS 冲突，并将 `X1ECameraExtension.mm` 第 403 行 `kAudioDeviceTransportTypeBuiltIn` 改为 `kAudioDeviceTransportTypeUSB`（`'usb '`）。
+2. **电池与 `AppleSMC`（直接采用上游 + 保留我们的睡眠守卫）**：
+   - 用上游完整的 `X1EBattery.h` + `X1EAppleSmc.h` + `X1EGopDisplay.cpp`（`AppleSmartBatteryPack`/`Bank`、`ShipChargeLimitData`、`AppleSMC` `CHLS`/`BSCL`、`powerd` 冷启与醒后自动重下发 80%/75%、PowerLog）**替换**我们第 5–7 轮简化的 `kOpChgCtrlLimitEn`；
+   - **务必保留**我们 `dev` 在 `x1eBattTimerCb()` 中 `shared->systemSleeping` 睡眠期暂停轮询的守卫（上游未加）。
+3. **`tools/stage1-kc/build-kc-x1e.sh` 与 `kc-keep-x1e.txt`**：
+   - **保留我们 `dev`**：`--lp-sip0 0x803`、`--display-gamut`、`kc-keep-x1e.txt` 的 `com.apple.driver.FairPlayIOKit`、`X1EEAN` 的 `IOResourceMatch: "X1ENVMeRaw"`、第 7 轮 `First-Fit Decreasing` native 排序。
+   - **合入上游**：`x1e-profile.sh`、`X1E_IOMFB_26C60`、`X1EGopDisplay.json` 的 `stands_in_for: ["com.apple.driver.AppleSMC"]`、`X1ECdspNpu` / `X1ECamera`、`verify_26c60.py`，并将 `IONET_DIR` 统一为上游的 `NET_HEADERS`。
+4. **`config/unixnu.toml`**：保留 Omarchy Linux / Windows 11 启动项、`lp-sip0=2051`、放行 `dasd`、`bt_pcie_srs=1` 等参数，合入上游注释并按需追加 `x1e-camera=3`。
+5. **`docs/*/architecture.md`**：保留双方新增模块表格与架构说明。
+
+### 3. Linux 侧合并后必须执行的构建与修复（与第十四章第八轮任务合并推进）
+
+1. **XNU 内核完整重编（非 `KC_ONLY=1`）**：
+   - 备份本地源码改动后执行 `FORCE=1 tools/stage1-kernel/prepare-tree.sh` 打入 `0040` / `0041` / `0042`（如需顺手解决 `NOTES.md` #2 `nullfs`，可在此时评估补丁），完整重编 `legacy` 内核与 KC。
+2. **重编 `DarwinBoot.efi`**：合入 `085c848` 的 8 GiB 高端优先分配补丁。
+3. **完成第十四章第八轮 P0/P1 修复**：
+   - **任务 A（P0 蓝牙）**：`X1EBtH4.c` 补齐 7 组 `0xFDD0` 子码 + `[04 01] <-> 0x2042` 双向翻译与单测；
+   - **任务 B（P0 稳定性）**：给 `X1EAdrenoCp.cpp` / `X1EAdrenoGmu.cpp` 补 `slumberFailures` 细分计数并审计唤醒锁序；排查 `SnapI2CHID` 冷启 `errors 1250` 恢复；
+   - **任务 C（P1 动画）**：核查 `X1ESwapWait safeRel=0`。
+4. **按需启用上游新特性构建**：
+   - **26C60 原生 27.3 套件 + CDSP NPU**：从 27.3 IPSW 解出 `build/26C60/kc-26C60-vma2.bin`（SHA-256 `96d4d0ca...`），生成 `build/xnu-x1e/26C60/efi/kc-x1e.macho.trustcache`，执行 `X1E_KC_PROFILE=26C60 tools/stage1-kc/build-kc-x1e.sh`，用 `sudo tools/deploy-esp.sh --kc-profile 26C60` 部署（保留 `legacy` 回退）。
+   - **上游摄像头 kext**：导出 Linux v7.3.8 源码根目录 `X1E_CAMERA_LINUX=/path/to/linux-7.3.8`。
+   - **Hexagon NPU 固件载荷**：在 Linux 安装带 Hexagon 后端的 LLVM/Clang 后执行 `bash tools/cdsp-npu/build.sh` 生成 `build/cdsp-npu/libx1e_npu_skel.so`。
+5. **收尾同步与回 macOS 验证**：
+   - Linux 侧完成验证与部署后，把最新 `main` 与 `dev` push 至 `origin`；
+   - 切回 macOS 后先干净拉齐 `origin/dev`（消除半同步工作区），再按需安装 `x1e-smc-boot.sh` + `com.x1e.smc-enable.plist`、`x1e-powerlog.sh enable`、重编 Metal 前端（合入上游 AIR `X1EFcCache` + `&BGA` Sidecar UBWC）以及 `'usb '` CMIO 摄像头扩展。
 

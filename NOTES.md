@@ -292,16 +292,23 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **根因**：`tools/stage1-kc/native-aes/X1EEAN.cpp` 当前用纯内存 `Entry gEntries[16]` 模拟 `AppleNVMeEAN`，重启后清空导致 `AppleVPKeyStore` / `AppleVirtualPlatformXART` 丢失上次密钥材料；叠加 `en0` `IOPrimaryInterface = No` 与开机早期未同步墙钟（`2026-12-02` → NTP 校时）。
 - **计划（回 Linux 实现）**：为 `X1EEAN` 增加跨重启持久化（引导早期由 UniXNU / DarwinBoot 载入持久化 EAN 镜像恢复 `gEntries`，运行期变更同步写回），并核查 `en0` `IOPrimaryInterface = Yes` 与早期 PMIC RTC 读数。
 
-### 5. 电话 / FaceTime / 短信（iMessage）登录与 ARM64 SEP BAA 限制（已记录）
+### 5. 电话 / FaceTime / 短信（iMessage）登录与 ARM64 SEP BAA 限制（已更新至第七轮）
 
-- **现状（2026-12-16 已实测）**：电话 / FaceTime / 短信每次重启需重登，且短信（iMessage）登录失败。日志显示开机缺少 `container-message-protection-key`（`-25300`，与第 4 项 `X1EEAN` 重启清空同源），且 IDS 注册阶段 `Building Absinthe: NO`、持续报 `IDSBAASignerErrorDomain Code=4`（`mobileactivationd` 被 `k27-deny-exec` 拦截），最终 `com.apple.madrid` 与 `com.apple.private.alloy.facetime.multi` 均报 `registrationError: 1` / `serviceAccountRegistrationStatus: Failed`。
-- **边界说明**：即使放行 `mobileactivationd`，X1E 缺少苹果硬件 SEP 私钥，苹果服务端对 ARM64 BAA 校验会返回 `FTErrorDomain 6001 / ServerRegistrationUnsupported`，目前暂无软件绕过方案；后续先完成第 4 项 `X1EEAN` 持久化再复核本地账号保持行为。
+- **现状（2026-12-16 第六/七轮审计）**：第六轮打通 `X1EEAN` NVMe 持久化 + `FairPlayIOKit` + `fairplayd` + `adi.pb`（670 B）后，iCloud/照片已彻底跨重启稳定，`/private/var/db/keybags/persona.kb` 仅例行续写（`user uuid is already set`）而非清空重建；但苹果 IDS 服务端对无硬件 SEP 的 ARM64 机型（`Mac17,11`）校验 BAA 返回 `FTErrorDomain 6001 / ServerRegistrationUnsupported`，导致 `identityservicesd` 主动注销停用 `com.apple.madrid` / `facetime.multi`（与同账号 AirDrop `Pseudonym` 失效同源）。
+- **边界与下一步**：切勿从 `k27-deny-exec` 移出 `/usr/libexec/mobileactivationd`（无 SEP 会导致 10s 崩溃循环并卡死登录）；请先在第六/七轮 `fairplayd` + `FairPlayIOKit` + 直连网络环境下按 `VERIFY-DEV.md` 第十三章测项 ④ 跑一次 2 分钟终裁复测，确认是否仍返回 `6001`；若确凿返回 `6001`，建议退出「信息」与「FaceTime」登录态消除弹窗（不影响 iCloud），收发短信可改由真 MacBook 搭 BlueBubbles 桥接。
 - **附记**：同期排查的「登录界面头像有一半黑色」已确认为用户目录 `JPEGPhoto` 原图顶部 ~26.5% 本身为纯黑像素（系统设置内一致），非 `loginwindow`/Metal 渲染 bug，无需驱动修改。
 
 ### 6. 相册（`Photos.app`）打开即崩溃（高优先级 · `CAMetalLayerInvalid`）
 
 - **现状（2026-12-16 已实测）**：打开系统「照片」应用立即崩溃，OSLog 与崩溃报告实锤为未捕获异常 `CAMetalLayerInvalid: 'unsupported extended range format'`（栈：`Tungsten -[PXGView _updateMetalView]` → `MetalKit -[MTKView setColorPixelFormat:atIndex:]` → `QuartzCore -[CAMetalLayer setPixelFormat:]`）。
 - **计划（回 Linux / Metal 排查）**：对照 `QuartzCore -[CAMetalLayer setPixelFormat:]` 核查 `NativeAdrenoMetalV2`（`tools/stage4-native-metal/`）对 `BGRA10_XR` / `BGR10_XR` / `RGBA16Float` 扩展范围格式与 `supportsFamily:` 的能力声明，以及 `X1EGopDisplay` 暴露的 EDR/10-bit 显示属性是否与 Metal 驱动能力匹配。
+
+### 7. 摄像头推流触发 `WindowServer` 隐私指示灯 `CASecureIndicatorLayer` 崩溃与无限 respring（高优先级 · Exclave SIL）
+
+- **现状（2026-12-16 19:03 实测；23:40 上游 `bf82e68` 实锤解法）**：`X1ECameraHost --activate` 与内核 `OV02C10` 推流（`stage4 STREAMING 1928x1092@30 RAW10`）均已打通，但一旦通过 CMIO（`Photo Booth`）激活摄像头，`WindowServer` 立刻在 `SkyLight PKGSystemStatusIndicatorsRebuildIfNeeded` → `QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:] +340` 抛出未捕获 `NSException`（被 Swift 异常人格转为 `swift::fatalError` → `SIGABRT`），并导致每次登录 10–12 秒后再次触发推流而陷入无限 respring。
+- **根因**：`CMIOExtensionPropertyDeviceTransportType` 声明为内置摄像头 `'bltn'`（`kAudioDeviceTransportTypeBuiltIn`，见 `X1ECameraExtension.mm:403`）时，macOS 27 `WindowServer` 尝试走 ExclaveOS 的 `SILManagerComponent` / `secureindicatorassets` 硬件安全隐私灯渲染 `CASecureIndicatorLayer`，在无 ExclaveOS/SIL 硬件的 X1E 平台上直接抛异常。
+- **临时止血（已实施）**：已在 `/Library/SystemExtensions/db.plist` 将 `com.x1e.camera.extension` 标记为 `terminated_waiting_to_uninstall_on_reboot` 恢复正常登录；修复前切勿再次激活旧版 `'bltn'` CMIO 扩展。
+- **已确认解法（来自上游 `bf82e68` `tools/stage5-camera/cmio/X1ECameraExtension.m`）**：将 `CMIOExtensionPropertyDeviceTransportType` 改为 **`'usb '`（`kAudioDeviceTransportTypeUSB`）**，即可让 `WindowServer` 降级绘制普通软件隐私指示灯，彻底消除 `CASecureIndicatorLayer` 崩溃（上游已在 Photo Booth 与 FaceTime 实测稳定）。回 Linux 合并上游时择一落地（采用上游独立 `X1ECamera` + `stage5-camera` 套件，或把自研 `X1ECameraExtension.mm` 改为 `'usb '`）。
 
 ---
 
