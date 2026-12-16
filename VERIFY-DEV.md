@@ -1126,3 +1126,94 @@ sysctl debug.x1e_aes_status
    - Linux 侧完成验证与部署后，把最新 `main` 与 `dev` push 至 `origin`；
    - 切回 macOS 后先干净拉齐 `origin/dev`（消除半同步工作区），再按需安装 `x1e-smc-boot.sh` + `com.x1e.smc-enable.plist`、`x1e-powerlog.sh enable`、重编 Metal 前端（合入上游 AIR `X1EFcCache` + `&BGA` Sidecar UBWC）以及 `'usb '` CMIO 摄像头扩展。
 
+---
+
+## 十六、2026-12-17 上游 `b7eb8dd` 合并、XNU `0040`–`0043 (nullfs)` 与第八轮修复构建记录及回 macOS 实机验收清单
+
+### 1. 本轮 Linux 侧已完成提交与验证汇总
+
+| Commit | 内容 | 宿主机验证结论 |
+|---|---|---|
+| `59fb773` / `cc65472` | 固化第七轮完整代码基线，拉回 `origin/dev` 最新文档，快进 `main` 至 `b7eb8dd` | 零遗漏 |
+| `a05a538` | 合并 `upstream/main`（`b7eb8dd`）：采用方案 A 独立 `X1ECamera` + `stage5-camera`（移除旧 `X1ECameraAbi.h` 彻底消除 APFS 大小写碰撞）、完整上游 `X1EBattery.h` + `X1EAppleSmc.h`（保留 `shared->systemSleeping` 睡眠期停轮询守卫）、移除重复 `darwinboot-z-top-window.patch`、`unixnu.toml` 追加 `x1e-camera=3`（`340 / 1023` B） | 0 冲突、0 APFS 大小写碰撞 |
+| `9de101a` / `126e16d` | 新增 `patches/xnu-x1e/0043-x1e-enable-nullfs.patch` 启用 `nullfs` + `build-xnu-x1e.sh` `-DNULLFS` 增量检测；`build-kc-x1e.sh` 自动发现 `build/camera-linux`（SHA-256 精确校验通过）；`x1e-batt-limit` boot-arg 对接至上游 `x1eBattSetDesiredLimitLocked` | `llvm-nm` 实证 `_nullfs_init` / `_nullfs_mount` / `_mount_lookupby_volfsid` 已编入 `kernel-x1e-kc.macho` |
+| `02b79d1` | **任务 A（P0 蓝牙）**：`X1EBtH4.{h,c}` 保持 `default=01`，放行 `[06 17]/[06 01]/[01 07]/[01 0c]/[04 13]/[04 16]`，并将 `[04 01]`（`_SRS_LESetScanEnable`）双向翻译为标准 BT 5.0 HCI `0x2042`（含 `dur=0/per=0` 时 `filter_dup 2→1` 规范降级防 `0x12` 报错，并联动 2.4G Coex 状态机） | `test_bt_h4_coex` **409 checks**（gcc + clang ASan/UBSan 均 PASS） |
+| `c8a446a` | **任务 B/C（P0 GPU Slumber + P1 `X1ESwapWait`）**：修正 `x1eGmuPowerDownToSlumber()` 顺序（先 `PREPARE_SLUMBER (33)` 再清 `OOB_GPU_SET`，等 CM3 WFI / RSCC 空闲 / `GX_GDSCR` 掉电后再复位 CM3）；拆分 `kBusySkip` 防误触发熔断；`wakeFromSlumberLocked()` 补 1 次冷重载重试与细分遥测 `fail(pd,pu,ring,err)` + `skip`；核清 `safeRel=0` 为基类已提前放行旧帧所致并补 `latchHeld(eq,q)` 计数 | 全部 **12 套**宿主机 ASan/UBSan 单测（含上游 `test_camera_host` 30 passed）全绿 |
+
+- **全量构建产物**：
+  - `UniXNU.efi`（98K）与 `DarwinBoot.efi`（37K，含上游 `085c848` 8 GiB 高端优先分配 + `darwinboot-zz-utc-time.patch`）
+  - `kernel-x1e-kc.macho`（43 个 XNU 补丁含 `0040`–`0043`）与 `kc-x1e.macho`（86M，含 94 kept kexts + `FairPlayIOKit` `0 branches retargeted` + `AppleSMC` stand-in + 独立 `X1ECamera` + 8 组 vtable 检查 **0 problem slots**）
+  - `kc-x1e.macho.adt`（`lp_sip0=0x803`，`window=8 GiB`）与 `kc-x1e.macho.gpuaddon`（9.5M）
+
+### 2. 回 macOS 后的第八轮实机验收清单
+
+#### 步骤 0：先在 macOS 干净对齐 `origin/dev`（消除此前手工拷文件的半同步工作区）
+```bash
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh"
+git fetch origin
+git checkout dev
+git reset --hard origin/dev
+git clean -fd tools/stage1-kc/native-camera/userspace
+```
+
+#### 测项 ①（P0）：蓝牙彻底毕业（零手动 `sysctl`，BLE 扫描 + 扩展广播 + AirPods + AirDrop）
+```bash
+# 不改任何 sysctl，开机直接检查蓝牙应稳在 State: On、Chipset: BCM_4355、无重启循环
+system_profiler SPBluetoothDataType | head -n 25
+sysctl -b debug.x1e_bt_hci_log | grep -E "0xfdd0|0x2041|0x2042|0x2036|0x2037|0x2039" | tail -n 30
+# 预期：看到 0xfdd0 [04 01] TRANSLATED -> 0x2042 en=1 dup=1(raw=2) 且 RX CC op=0xfdd0 st=0x00 [01 d0 fd 00 04 01]
+# 打开系统设置 -> 蓝牙，验证可主动扫描到周围新 BLE 设备、连接 AirPods，并测 AirDrop「所有人」双向发现
+```
+
+#### 测项 ②（P0）：GPU Slumber 稳定性（验证 `fail` 归零 / 细分计数 + 无登录冻屏）与 `X1ESwapWait`
+```bash
+sysctl debug.x1e_gpu_slumber debug.x1e_gpu_slumber_ms debug.x1e_gpu_slumber_stats
+# 预期：entries > 0, wakes == entries, fail=0(pd=0,pu=0,ring=0,err=0)
+ioreg -r -c XnuDisplay -d 1 | grep -E "X1EPresentLatch|X1ESwapWait|X1EDpuUbwc"
+# 预期：X1ESwapWait 展示 latchHeld=...(eq=...,q=...)，证实绝大部分为等待当前 latch 帧
+```
+
+#### 测项 ③（P0）：XNU `nullfs` + `volfs` 内核验收
+```bash
+lsvfs | grep -E "nullfs|volfs"
+# 预期：同时出现 nullfs 与 volfs
+```
+
+#### 测项 ④（P1）：上游电池健康 / 80% 充电上限 / `AppleSMC` 守护部署
+```bash
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh"
+sudo install -d -o root -g wheel -m 755 /usr/local/libexec
+sudo install -o root -g wheel -m 755 tools/macos/x1e-smc-boot.sh /usr/local/libexec/x1e-smc-boot.sh
+sudo install -o root -g wheel -m 644 tools/macos/com.x1e.smc-enable.plist /Library/LaunchDaemons/com.x1e.smc-enable.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.x1e.smc-enable.plist
+# 检查系统电池健康度、最大容量与 AppleSMC：
+system_profiler SPPowerDataType | head -n 35
+sysctl debug.x1e_smc debug.x1e_batt_pack debug.x1e_batt_limit
+```
+
+#### 测项 ⑤（P1）：方案 A 上游独立 `X1ECamera` + `'usb '` CMIO 扩展验收（零 `CASecureIndicatorLayer` 崩溃）
+```bash
+# 1) 确认内核 X1ECamera 已随 x1e-camera=3 就绪，测抓帧与物理隐私开关
+sudo sysctl -w debug.x1e_camera=3 && sysctl debug.x1e_camera_status
+# 2) 编译上游本地预览与 'usb ' CMIO 扩展（替代旧版 'bltn' 扩展）
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh"
+bash tools/stage5-camera/build-macos.sh
+bash tools/stage5-camera/cmio/build.sh
+# 安装并在 Photo Booth / FaceTime 实测视频流与物理隐私开关（关闭后应停流/灭灯/黑帧，无 WindowServer 崩溃）
+```
+
+#### 测项 ⑥（P1）：10 秒安全 S2Idle 实测（蓝牙稳态后再跑）+ Metal 前端增量重编（合入上游 AIR `X1EFcCache`）
+```bash
+# 1) 10 秒安全 S2Idle 实测
+sudo sysctl -w debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10
+pmset sleepnow
+# 约 10 秒自动醒来后检查：
+sysctl machdep.x1e_sleep
+sysctl debug.x1e_wifi_stats debug.x1e_bt_stats | grep -i sleep
+sudo sysctl -w debug.x1e_sleep_enable=0
+
+# 2) 增量重编 Metal 前端（同时吃上上游 prepare-air-sources.py 的 AIR X1EFcCache + 我们的 &BGA Sidecar UBWC）
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/stage4-native-metal"
+bash ./rebuild-frontend-local-mac.sh --install
+```
+
