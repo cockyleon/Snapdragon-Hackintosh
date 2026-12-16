@@ -10,5 +10,9 @@
 	</array>
 	<key>com.apple.security.device.camera</key>
 	<true/>
+	<key>com.apple.security.temporary-exception.iokit-user-client-class</key>
+	<array>
+		<string>X1ECameraUserClient</string>
+	</array>
 </dict>
 </plist>
