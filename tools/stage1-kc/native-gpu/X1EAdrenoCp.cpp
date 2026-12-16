@@ -468,6 +468,11 @@ struct CpState {
     volatile uint64_t slumberWarmWakes = 0ULL;
     volatile uint64_t slumberColdFallbackWakes = 0ULL;
     volatile uint64_t slumberFailures = 0ULL;
+    volatile uint64_t slumberFailPowerDown = 0ULL;
+    volatile uint64_t slumberFailWakePowerUp = 0ULL;
+    volatile uint64_t slumberFailWakeRing = 0ULL;
+    volatile uint64_t slumberBusySkips = 0ULL;
+    volatile uint32_t slumberLastFailCode = 0u;
     volatile uint64_t slumberLastSleepMs = 0ULL;
     volatile uint64_t slumberTotalSleepMs = 0ULL;
     volatile uint64_t slumberLastWakeUs = 0ULL;
@@ -1393,7 +1398,7 @@ static void servicePreemptLocked();
 
 // G-2a: Fast transparent resume from GMU Slumber power collapse (caller holds gCp.lock).
 // Does NOT touch faults/recoveryEpoch/poisoned and preserves monotonic gCp.seqno & completed fences.
-static bool wakeFromSlumberLocked()
+static bool wakeFromSlumberLocked(bool countAsWake = true)
 {
     if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
         return true;
@@ -1405,25 +1410,45 @@ static bool wakeFromSlumberLocked()
         return false;
 
     const uint64_t tWakeStartUs = nowUs();
-    bool coldFallback = false;
-    if (!x1eGmuPowerUpFromSlumber(7u, &coldFallback)) {
-        __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
-        return false;
-    }
-
     const uint64_t curSeq = gCp.seqno;
     const uint32_t curSeq32 = static_cast<uint32_t>(curSeq);
 
-    bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, false, true);
-    if (ok && gCp.zapLoaded) {
-        uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
-        ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0", true);
-    }
-    if (!ok) {
-        IOLog("[x1e-gpu] Slumber wake CP/Ring init FAILED\n");
+    bool coldFallback = false;
+    bool wokeOk = false;
+    for (unsigned attempt = 0u; attempt < 2u; attempt++) {
+        const bool forceCold = (attempt > 0u);
+        uint32_t puFail = kSlumberFailNone;
+        bool attemptCold = false;
+        if (!x1eGmuPowerUpFromSlumber(7u, &attemptCold, &puFail, forceCold)) {
+            __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&gCp.slumberFailWakePowerUp, 1ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&gCp.slumberLastFailCode, puFail ? puFail : kSlumberFailWakeHfiOob, __ATOMIC_RELAXED);
+            if (attempt == 0u) {
+                IODelay(1000);
+                continue;
+            }
+            return false;
+        }
+        coldFallback = coldFallback || attemptCold || forceCold;
+
+        bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, false, true);
+        if (ok && gCp.zapLoaded) {
+            uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
+            ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0", true);
+        }
+        if (ok) {
+            wokeOk = true;
+            break;
+        }
+        IOLog("[x1e-gpu] Slumber wake CP/Ring init FAILED (attempt=%u)\n", attempt);
         __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
-        return false;
+        __atomic_add_fetch(&gCp.slumberFailWakeRing, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCp.slumberLastFailCode, kSlumberFailCpRing, __ATOMIC_RELAXED);
+        if (attempt == 0u)
+            IODelay(1000);
     }
+    if (!wokeOk)
+        return false;
 
     // Clear stale interrupts & restore mask
     uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
@@ -1468,39 +1493,43 @@ static bool wakeFromSlumberLocked()
     __atomic_store_n(&gCp.slumbering, false, __ATOMIC_RELEASE);
     updateSharedStatus();
 
-    const uint64_t tWakeEndUs = nowUs();
-    const uint64_t sleepMs = (gCp.slumberEnterUs != 0ULL && tWakeStartUs > gCp.slumberEnterUs)
-        ? ((tWakeStartUs - gCp.slumberEnterUs) / 1000ULL)
-        : 0ULL;
-    const uint64_t wakeUs = (tWakeEndUs > tWakeStartUs)
-        ? (tWakeEndUs - tWakeStartUs)
-        : 0ULL;
+    if (countAsWake) {
+        const uint64_t tWakeEndUs = nowUs();
+        const uint64_t sleepMs = (gCp.slumberEnterUs != 0ULL && tWakeStartUs > gCp.slumberEnterUs)
+            ? ((tWakeStartUs - gCp.slumberEnterUs) / 1000ULL)
+            : 0ULL;
+        const uint64_t wakeUs = (tWakeEndUs > tWakeStartUs)
+            ? (tWakeEndUs - tWakeStartUs)
+            : 0ULL;
 
-    __atomic_add_fetch(&gCp.slumberWakes, 1ULL, __ATOMIC_RELAXED);
-    if (coldFallback)
-        __atomic_add_fetch(&gCp.slumberColdFallbackWakes, 1ULL, __ATOMIC_RELAXED);
-    else
-        __atomic_add_fetch(&gCp.slumberWarmWakes, 1ULL, __ATOMIC_RELAXED);
-    __atomic_store_n(&gCp.slumberLastSleepMs, sleepMs, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&gCp.slumberTotalSleepMs, sleepMs, __ATOMIC_RELAXED);
-    __atomic_store_n(&gCp.slumberLastWakeUs, wakeUs, __ATOMIC_RELAXED);
-    if (wakeUs > __atomic_load_n(&gCp.slumberMaxWakeUs, __ATOMIC_RELAXED))
-        __atomic_store_n(&gCp.slumberMaxWakeUs, wakeUs, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gCp.slumberWakes, 1ULL, __ATOMIC_RELAXED);
+        if (coldFallback)
+            __atomic_add_fetch(&gCp.slumberColdFallbackWakes, 1ULL, __ATOMIC_RELAXED);
+        else
+            __atomic_add_fetch(&gCp.slumberWarmWakes, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCp.slumberLastSleepMs, sleepMs, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gCp.slumberTotalSleepMs, sleepMs, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCp.slumberLastWakeUs, wakeUs, __ATOMIC_RELAXED);
+        if (wakeUs > __atomic_load_n(&gCp.slumberMaxWakeUs, __ATOMIC_RELAXED))
+            __atomic_store_n(&gCp.slumberMaxWakeUs, wakeUs, __ATOMIC_RELAXED);
+    }
 
     return true;
 }
 
 // G-2a: Drain/verify idle GPU and enter GMU Slumber (caller holds gCp.lock).
-static bool enterSlumberLocked(bool forceWaitIdle)
+static X1ESlumberEnterResult enterSlumberLocked(bool forceWaitIdle)
 {
     if (!gCp.ready || !gCp.gpu || !gCp.gmuCore)
-        return false;
+        return X1ESlumberEnterResult::kFailed;
     if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
-        return true;
+        return X1ESlumberEnterResult::kEntered;
 
     if (ringBusyLocked()) {
-        if (!forceWaitIdle)
-            return false;
+        if (!forceWaitIdle) {
+            __atomic_add_fetch(&gCp.slumberBusySkips, 1ULL, __ATOMIC_RELAXED);
+            return X1ESlumberEnterResult::kBusySkip;
+        }
         for (unsigned i = 0; i < 500u && ringBusyLocked(); i++) {
             if (gCp.preemptReady && !gCp.preempt.dead)
                 servicePreemptLocked();
@@ -1508,11 +1537,12 @@ static bool enterSlumberLocked(bool forceWaitIdle)
             IOSleep(1);
             IOLockLock(gCp.lock);
             if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
-                return true;
+                return X1ESlumberEnterResult::kEntered;
         }
         if (ringBusyLocked()) {
             IOLog("[x1e-gpu] Slumber entry aborted: GPU ring still busy after 500ms drain\n");
-            return false;
+            __atomic_add_fetch(&gCp.slumberBusySkips, 1ULL, __ATOMIC_RELAXED);
+            return X1ESlumberEnterResult::kBusySkip;
         }
     }
 
@@ -1521,7 +1551,8 @@ static bool enterSlumberLocked(bool forceWaitIdle)
         for (unsigned i = 0; i < 200u && (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u); i++)
             IODelay(100);
     } else if (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u) {
-        return false;
+        __atomic_add_fetch(&gCp.slumberBusySkips, 1ULL, __ATOMIC_RELAXED);
+        return X1ESlumberEnterResult::kBusySkip;
     }
 
     gCp.savedAlwaysOnTicks = readAlwaysOnRawLocked();
@@ -1537,14 +1568,17 @@ static bool enterSlumberLocked(bool forceWaitIdle)
     // Set slumbering BEFORE GX_GDSC drops so gpuIrqHandler/readTimestamp never touch GX MMIO
     __atomic_store_n(&gCp.slumbering, true, __ATOMIC_RELEASE);
 
-    if (!x1eGmuPowerDownToSlumber()) {
+    uint32_t pdFail = kSlumberFailNone;
+    if (!x1eGmuPowerDownToSlumber(&pdFail)) {
         __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
-        wakeFromSlumberLocked();
-        return false;
+        __atomic_add_fetch(&gCp.slumberFailPowerDown, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCp.slumberLastFailCode, pdFail ? pdFail : kSlumberFailGxNotOff, __ATOMIC_RELAXED);
+        (void)wakeFromSlumberLocked(/*countAsWake=*/false);
+        return X1ESlumberEnterResult::kFailed;
     }
 
     __atomic_add_fetch(&gCp.slumberEntries, 1ULL, __ATOMIC_RELAXED);
-    return true;
+    return X1ESlumberEnterResult::kEntered;
 }
 
 // ---------------------------------------------------------------------------
@@ -2926,6 +2960,11 @@ void x1eGpuGetSlumberStats(X1EGpuSlumberStats *out)
     out->warmWakes         = __atomic_load_n(&gCp.slumberWarmWakes, __ATOMIC_RELAXED);
     out->coldFallbackWakes = __atomic_load_n(&gCp.slumberColdFallbackWakes, __ATOMIC_RELAXED);
     out->failures          = __atomic_load_n(&gCp.slumberFailures, __ATOMIC_RELAXED);
+    out->failPowerDown     = __atomic_load_n(&gCp.slumberFailPowerDown, __ATOMIC_RELAXED);
+    out->failWakePowerUp   = __atomic_load_n(&gCp.slumberFailWakePowerUp, __ATOMIC_RELAXED);
+    out->failWakeRing      = __atomic_load_n(&gCp.slumberFailWakeRing, __ATOMIC_RELAXED);
+    out->busySkips         = __atomic_load_n(&gCp.slumberBusySkips, __ATOMIC_RELAXED);
+    out->lastFailCode      = __atomic_load_n(&gCp.slumberLastFailCode, __ATOMIC_RELAXED);
     out->lastSleepMs       = __atomic_load_n(&gCp.slumberLastSleepMs, __ATOMIC_RELAXED);
     out->totalSleepMs      = __atomic_load_n(&gCp.slumberTotalSleepMs, __ATOMIC_RELAXED);
     out->lastWakeUs        = __atomic_load_n(&gCp.slumberLastWakeUs, __ATOMIC_RELAXED);
@@ -2937,15 +2976,20 @@ bool x1eGpuIsSlumbering()
     return __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
 }
 
-bool x1eGpuTryEnterSlumber(bool forceWaitIdle)
+X1ESlumberEnterResult x1eGpuTryEnterSlumberEx(bool forceWaitIdle)
 {
     if (!gCp.ready || !gCp.lock)
-        return false;
+        return X1ESlumberEnterResult::kFailed;
     x1eGpuFlushPendingTlb();
     IOLockLock(gCp.lock);
-    bool ok = enterSlumberLocked(forceWaitIdle);
+    X1ESlumberEnterResult res = enterSlumberLocked(forceWaitIdle);
     IOLockUnlock(gCp.lock);
-    return ok;
+    return res;
+}
+
+bool x1eGpuTryEnterSlumber(bool forceWaitIdle)
+{
+    return x1eGpuTryEnterSlumberEx(forceWaitIdle) == X1ESlumberEnterResult::kEntered;
 }
 
 bool x1eGpuWakeFromSlumber()
@@ -2966,7 +3010,7 @@ void x1eGpuPrepareForSystemSleep()
     x1eGpuFlushPendingTlb();
     IOLockLock(gCp.lock);
     __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
-    bool ok = enterSlumberLocked(true);
+    const bool ok = (enterSlumberLocked(true) == X1ESlumberEnterResult::kEntered);
     IOLockUnlock(gCp.lock);
     IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d gxPowered=%d\n",
           ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);

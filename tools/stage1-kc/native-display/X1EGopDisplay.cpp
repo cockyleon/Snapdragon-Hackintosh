@@ -882,6 +882,8 @@ private:
     uint32_t fOnScreenSwapID = 0;       // swapID of main swap currently being scanned out on DPU (workloop-owned)
     volatile uint64_t fLatchSwapIds = 0ULL; // atomic snapshot: (uint64_t(fOnScreenSwapID) << 32) | fLatchSwapID
     uint64_t fWaitLatchSafeReleased = 0;    // non-blocking swap_wait calls released for retired triple-buffer frames
+    uint64_t fWaitLatchEq = 0;              // non-blocking swap_wait calls held because swapID == pending latchSwapID
+    uint64_t fWaitLatchNewer = 0;           // non-blocking swap_wait calls held because swapID > pending latchSwapID
     uint64_t fGpuLateWork = 0;          // R2: main frames whose flip waited on GPU work submitted after swap_submit
     uint64_t fGpuFrameSkips = 0;
     uint32_t fLatchTicks = 0;
@@ -6153,6 +6155,10 @@ IOReturn XnuDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned i
                 fWaitLatchSafeReleased++;
                 return kIOReturnSuccess;
             }
+            if (latchId && swapID == latchId)
+                fWaitLatchEq++;
+            else if (latchId && static_cast<uint32_t>(swapID - latchId) < 0x80000000u)
+                fWaitLatchNewer++;
             fWaitLatchHeld++;
         }
     }
@@ -7780,9 +7786,9 @@ void XnuDisplay::publishDpuDiagProperties_gated()
                  gX1EPresentLatch, fLatchDone, fLatchHist[1], fLatchHist[2], fLatchHist[3],
                  fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork);
         setProperty("X1EPresentLatch", lb);
-        snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu relbuf=%llu safeRel=%llu",
+        snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu(eq=%llu,q=%llu) relbuf=%llu safeRel=%llu",
                  gX1ESwapWaitRelease, fWaitCalls, fWaitNonBlock, fWaitBusy, fWaitReleased,
-                 fWaitLatchReleased, fWaitLatchHeld, fRelbufSent, fWaitLatchSafeReleased);
+                 fWaitLatchReleased, fWaitLatchHeld, fWaitLatchEq, fWaitLatchNewer, fRelbufSent, fWaitLatchSafeReleased);
         setProperty("X1ESwapWait", lb);
         setProperty("X1ERelbufInfoSent", fRelbufSent, 64);
         snprintf(lb, sizeof(lb), "on=%d hits=%llu misses=%llu saved=%llu",

@@ -679,6 +679,8 @@ static bool loadGmuFirmwareImages()
 static bool bootGmuCm3AndHfi(bool reloadFirmware, bool verbose)
 {
     gmuWr(gGmu.gmuCore.va, kGmuCm3SysReset, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    IODelay(20);
     gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmu2HostIntrMask, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmuAoHostIntrClr, 0xFFFFFFFFu);
@@ -1460,13 +1462,18 @@ static void gpuDcvsThread(void *, wait_result_t)
         }
 
         if (sAct == x1e_slumber::X1EGpuSlumberAction::kEnter) {
-            if (x1eGpuTryEnterSlumber(false)) {
+            const X1ESlumberEnterResult enterRes = x1eGpuTryEnterSlumberEx(false);
+            if (enterRes == X1ESlumberEnterResult::kEntered) {
                 cur = 0u;
+                slumberFails = 0;
                 __atomic_store_n(&gGmu.busyPct, 0u, __ATOMIC_RELAXED);
                 winBusyNs = 0;
                 winTotalNs = 0;
                 x1eAdrenoServiceRefreshTelemetry();
                 continue;
+            } else if (enterRes == X1ESlumberEnterResult::kBusySkip) {
+                // GPU became active concurrently while acquiring gCp.lock; reset idle window without tripping failure latch.
+                dcvsState.idleSinceNs = nowNs;
             } else {
                 slumberFails++;
             }
@@ -1625,44 +1632,67 @@ bool x1eAdrenoGmuBringup(volatile uint32_t *gpuccVa)
     return sendHfiStartupAndPowerGx(gpuccVa);
 }
 
-bool x1eGmuPowerDownToSlumber()
+bool x1eGmuPowerDownToSlumber(uint32_t *outFailCode)
 {
-    if (!gGmu.gmuCore.va || !gGmu.rscc.va || !gGmu.gpuccVa)
+    if (outFailCode)
+        *outFailCode = kSlumberFailNone;
+    if (!gGmu.gmuCore.va || !gGmu.rscc.va || !gGmu.gpuccVa) {
+        if (outFailCode) *outFailCode = kSlumberFailNotMapped;
         return false;
+    }
 
     if (!gGmu.hfiReady && !x1eGmuIsGxPowered())
         return true;
 
-    // 1. Release OOB_GPU_SET if held (set bit 31 = OOB_GPU_CLEAR)
-    if (gGmu.oobGpuSetHeld) {
-        gmuWr(gGmu.gmuCore.va, kHost2GmuIntrSet, 1u << 31);
-        gGmu.oobGpuSetHeld = false;
-    }
-
-    // 2. Disable XO busy power counter
+    // 1. Disable XO busy power counter first
     gmuWr(gGmu.gmuCore.va, kGmuPowerCounterEnable, 0u);
 
-    // 3. Notify GMU firmware to prepare slumber (RPMh zero votes + GX_GDSC off)
+    // 2. Notify GMU firmware to prepare slumber BEFORE releasing OOB_GPU_SET (aligned with Linux a6xx_gmu_stop).
+    //    If HFI PREPARE_SLUMBER fails, GMU/GX remain fully powered and caller can recover without CM3 reset.
     if (gGmu.hfiReady) {
         struct __attribute__((packed)) { uint32_t header, freq, bw; } slumberMsg = { 0u, 0u, 0u };
         if (!hfiSendAndWaitAck(33u, &slumberMsg, sizeof(slumberMsg), "PREPARE_SLUMBER", false)) {
+            enableGmuBusyCounter();
+            if (outFailCode) *outFailCode = kSlumberFailPrepareHfi;
             IOLog("[x1e-gpu] GMU PREPARE_SLUMBER NACK/TIMEOUT\n");
             return false;
         }
     }
 
-    // 4. Drop AHB fence and wait for GMU CM3 WFI (RBBM_INT_UNMASKED bit 23 cleared)
+    // 3. Release OOB_GPU_SET (bit 31 = OOB_GPU_CLEAR) and drop AHB fence so GMU can collapse GX cleanly
+    if (gGmu.oobGpuSetHeld) {
+        gmuWr(gGmu.gmuCore.va, kHost2GmuIntrSet, 1u << 31);
+        gGmu.oobGpuSetHeld = false;
+    }
     gmuWr(gGmu.gmuCore.va, kGmuAhbFenceCtrl, 0u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    // 4. Wait for GMU CM3 WFI, RSCC idle, and GX_GDSCR powered off BEFORE asserting CM3 reset!
+    //    Resetting CM3 prematurely can interrupt the RSCC power-down sequence and leave GX powered.
     bool wfiOk = false;
-    for (unsigned i = 0; i < 1500u; i++) {
+    for (unsigned i = 0; i < 2000u; i++) {
         if ((gmuRd(gGmu.gmuCore.va, kGmuRbbmIntUnmaskedStat) & (1u << 23)) == 0u) {
             wfiOk = true;
             break;
         }
         IODelay(10);
     }
+    for (unsigned i = 0; i < 1500u; i++) {
+        if (rd32(gGmu.rscc.va, kRsccSeqBusyDrv0 * 4u) == 0u)
+            break;
+        IODelay(10);
+    }
+    bool gxOff = false;
+    for (unsigned i = 0; i < 2500u; i++) {
+        uint32_t gdscr = rd32(gGmu.gpuccVa, kCcGxGdscr);
+        if (gdscr != 0xFFFFFFFFu && (gdscr & 0x80000000u) == 0u) {
+            gxOff = true;
+            break;
+        }
+        IODelay(10);
+    }
 
-    // 5. Disarm HFI & put CM3 into reset
+    // 5. Disarm HFI & put CM3 into reset now that RSCC/GX power-down has completed (or timed out)
     gGmu.hfiReady = false;
     gmuWr(gGmu.gmuCore.va, kGmu2HostIntrMask, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 0xFFFFFFFFu);
@@ -1671,24 +1701,11 @@ bool x1eGmuPowerDownToSlumber()
     gmuWr(gGmu.gmuCore.va, kGmuCm3SysReset, 1u);
     __asm__ volatile("dsb sy" ::: "memory");
 
-    // 6. Verify RSCC idle and GX_GDSCR powered off (CX domain & SMMU CB0 stay alive)
-    for (unsigned i = 0; i < 1000u; i++) {
-        if (rd32(gGmu.rscc.va, kRsccSeqBusyDrv0 * 4u) == 0u)
-            break;
-        IODelay(10);
-    }
-    bool gxOff = false;
-    for (unsigned i = 0; i < 1000u; i++) {
-        uint32_t gdscr = rd32(gGmu.gpuccVa, kCcGxGdscr);
-        if (gdscr != 0xFFFFFFFFu && (gdscr & 0x80000000u) == 0u) {
-            gxOff = true;
-            break;
-        }
-        IODelay(10);
-    }
     if (!gxOff) {
-        IOLog("[x1e-gpu] GMU Slumber power-down failed: GX_GDSCR=%#x wfi=%d\n",
-              rd32(gGmu.gpuccVa, kCcGxGdscr), wfiOk ? 1 : 0);
+        if (outFailCode) *outFailCode = kSlumberFailGxNotOff;
+        IOLog("[x1e-gpu] GMU Slumber power-down failed: GX_GDSCR=%#x wfi=%d rscc=%#x\n",
+              rd32(gGmu.gpuccVa, kCcGxGdscr), wfiOk ? 1 : 0,
+              rd32(gGmu.rscc.va, kRsccSeqBusyDrv0 * 4u));
         return false;
     }
 
@@ -1697,14 +1714,18 @@ bool x1eGmuPowerDownToSlumber()
     return true;
 }
 
-bool x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback)
+bool x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback, uint32_t *outFailCode, bool forceCold)
 {
     if (outColdFallback)
         *outColdFallback = false;
-    if (!gGmu.gpuccVa || !gGmu.gmuCore.va || !gGmu.cxMisc.va)
+    if (outFailCode)
+        *outFailCode = kSlumberFailNone;
+    if (!gGmu.gpuccVa || !gGmu.gmuCore.va || !gGmu.cxMisc.va) {
+        if (outFailCode) *outFailCode = kSlumberFailNotMapped;
         return false;
+    }
 
-    const bool tcmRetained = (rd32(gGmu.cxMisc.va, kCxMiscTcmRetCntl * 4u) & 1u) != 0u;
+    const bool tcmRetained = !forceCold && ((rd32(gGmu.cxMisc.va, kCxMiscTcmRetCntl * 4u) & 1u) != 0u);
     bool cm3Up = false;
     if (tcmRetained)
         cm3Up = bootGmuCm3AndHfi(/*reloadFirmware=*/false, /*verbose=*/false);
@@ -1714,13 +1735,16 @@ bool x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback)
         cm3Up = bootGmuCm3AndHfi(/*reloadFirmware=*/true, /*verbose=*/true);
     }
     if (!cm3Up) {
-        IOLog("[x1e-gpu] GMU Slumber wake CM3 boot FAILED (tcmRet=%d)\n", tcmRetained ? 1 : 0);
+        if (outFailCode) *outFailCode = kSlumberFailCm3Boot;
+        IOLog("[x1e-gpu] GMU Slumber wake CM3 boot FAILED (tcmRet=%d forceCold=%d)\n",
+              tcmRetained ? 1 : 0, forceCold ? 1 : 0);
         return false;
     }
 
-    if (!sendStartupHfiAndOobGx(gGmu.gpuccVa, wakeOpp, false)) {
-        IOLog("[x1e-gpu] GMU Slumber wake HFI/OOB FAILED (GX_GDSCR=%#x)\n",
-              rd32(gGmu.gpuccVa, kCcGxGdscr));
+    if (!sendStartupHfiAndOobGx(gGmu.gpuccVa, wakeOpp, forceCold)) {
+        if (outFailCode) *outFailCode = kSlumberFailWakeHfiOob;
+        IOLog("[x1e-gpu] GMU Slumber wake HFI/OOB FAILED (GX_GDSCR=%#x forceCold=%d)\n",
+              rd32(gGmu.gpuccVa, kCcGxGdscr), forceCold ? 1 : 0);
         return false;
     }
     enableGmuBusyCounter();
@@ -1733,6 +1757,11 @@ bool x1eGmuIsGxPowered()
         return false;
     uint32_t gdscr = rd32(gGmu.gpuccVa, kCcGxGdscr);
     return (gdscr != 0xFFFFFFFFu) && ((gdscr & 0x80000000u) != 0u);
+}
+
+bool x1eGmuIsHfiReady()
+{
+    return gGmu.hfiReady;
 }
 
 void x1eGmuPreSystemSleep()

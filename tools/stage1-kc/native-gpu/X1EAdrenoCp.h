@@ -121,6 +121,12 @@ void     x1eGpuReadScacheRegs(uint32_t *outCntl0, uint32_t *outCntl1);
 int      x1eGpuProbeLlcc(char *buf, size_t len);
 
 // G-2a / G-2b: GMU Slumber runtime power collapse & system sleep hooks
+enum class X1ESlumberEnterResult : uint32_t {
+    kEntered  = 0u,
+    kBusySkip = 1u,
+    kFailed   = 2u,
+};
+
 struct X1EGpuSlumberStats {
     bool     enabled;
     bool     slumbering;
@@ -130,6 +136,11 @@ struct X1EGpuSlumberStats {
     uint64_t warmWakes;
     uint64_t coldFallbackWakes;
     uint64_t failures;
+    uint64_t failPowerDown;
+    uint64_t failWakePowerUp;
+    uint64_t failWakeRing;
+    uint64_t busySkips;
+    uint32_t lastFailCode;
     uint64_t lastSleepMs;
     uint64_t totalSleepMs;
     uint64_t lastWakeUs;
@@ -138,6 +149,7 @@ struct X1EGpuSlumberStats {
 void     x1eGpuGetSlumberStats(X1EGpuSlumberStats *out);
 bool     x1eGpuIsSlumbering();
 bool     x1eGpuTryEnterSlumber(bool forceWaitIdle);
+X1ESlumberEnterResult x1eGpuTryEnterSlumberEx(bool forceWaitIdle);
 bool     x1eGpuWakeFromSlumber();
 void     x1eGpuPrepareForSystemSleep();
 void     x1eGpuResumeFromSystemSleep();

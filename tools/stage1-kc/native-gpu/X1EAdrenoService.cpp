@@ -2044,9 +2044,9 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
         return EPERM;
     X1EGpuSlumberStats ss{};
     x1eGpuGetSlumberStats(&ss);
-    char buf[256] = {};
+    char buf[352] = {};
     snprintf(buf, sizeof(buf),
-             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u",
+             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu(pd=%llu,pu=%llu,ring=%llu,err=%u) skip=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u",
              __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE),
              ss.slumbering ? 1 : 0,
              ss.gxPowered ? 1 : 0,
@@ -2055,6 +2055,11 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
              static_cast<unsigned long long>(ss.warmWakes),
              static_cast<unsigned long long>(ss.coldFallbackWakes),
              static_cast<unsigned long long>(ss.failures),
+             static_cast<unsigned long long>(ss.failPowerDown),
+             static_cast<unsigned long long>(ss.failWakePowerUp),
+             static_cast<unsigned long long>(ss.failWakeRing),
+             ss.lastFailCode,
+             static_cast<unsigned long long>(ss.busySkips),
              static_cast<unsigned long long>(ss.lastSleepMs),
              static_cast<unsigned long long>(ss.totalSleepMs),
              static_cast<unsigned long long>(ss.lastWakeUs),

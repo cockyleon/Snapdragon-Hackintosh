@@ -37,10 +37,21 @@ void x1eGmuGetDcvsStats(X1EGpuDcvsStats *out);
 bool x1eGmuReadBusyNs(uint64_t *total);
 uint32_t x1eGmuGetCurMHz();
 
+// G2-a: GMU Slumber failure reason codes (exposed in debug.x1e_gpu_slumber_stats)
+static constexpr uint32_t kSlumberFailNone       = 0u;
+static constexpr uint32_t kSlumberFailNotMapped  = 1u;
+static constexpr uint32_t kSlumberFailPrepareHfi = 2u; // HFI PREPARE_SLUMBER NACK/TIMEOUT (GX still alive)
+static constexpr uint32_t kSlumberFailGxNotOff   = 3u; // GX_GDSCR failed to power down before CM3 reset
+static constexpr uint32_t kSlumberFailCm3Boot    = 4u; // CM3 warm+cold boot timeout
+static constexpr uint32_t kSlumberFailWakeHfiOob = 5u; // Startup HFI or OOB GPU_SET failed
+static constexpr uint32_t kSlumberFailCpRing     = 6u; // CP/Ring init or SET_SECURE_MODE_0 failed
+
 // G2-a: GMU Slumber power collapse / fast resume primitives (caller holds gCp.lock)
-bool     x1eGmuPowerDownToSlumber();
-bool     x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback = nullptr);
+bool     x1eGmuPowerDownToSlumber(uint32_t *outFailCode = nullptr);
+bool     x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback = nullptr,
+                                  uint32_t *outFailCode = nullptr, bool forceCold = false);
 bool     x1eGmuIsGxPowered();
+bool     x1eGmuIsHfiReady();
 void     x1eGmuPreSystemSleep();
 void     x1eGmuPostSystemWake();
 
