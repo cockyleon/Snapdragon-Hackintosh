@@ -3604,6 +3604,10 @@ static int x1eAlsAutoSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     if (err || !req->newptr) return err;
     if (val != 0 && val != 1) return EINVAL;
     __atomic_store_n(&gX1EAlsAuto, val, __ATOMIC_RELEASE);
+    if (val == 1 && x1e_adsp_pas::gPas.stage >= 12 && !x1e_frpc::gFrpc.running) {
+        int frc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
+        IOLog("[x1e-als] runtime auto-enable started FastRPC listener rc=%d\n", frc);
+    }
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -4498,7 +4502,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         uint32_t qrtrProbe = 1;
         uint32_t qrtrServloc = 1;
         uint32_t adspPas = 0;
-        uint32_t alsAuto = 0;
+        uint32_t alsAuto = 1;
         uint32_t battLimitArg = 0;
         PE_parse_boot_argn("x1e-batt", &battMode, sizeof(battMode));
         if (PE_parse_boot_argn("x1e-batt-limit", &battLimitArg, sizeof(battLimitArg))) {
