@@ -849,7 +849,7 @@ if [ "${WIFI_ADDON:-1}" = "1" ]; then
   python3 -I "$ROOT/tools/stage5-wifi/make-wifi-addon.py" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
   ADT_ADDON=(--addon)
 fi
-python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --display-gamut "${X1E_DISPLAY_GAMUT:-sRGB}" --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
+python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x803 --display-gamut "${X1E_DISPLAY_GAMUT:-sRGB}" --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
 python3 -B "$ROOT/tools/stage1-kc/desktop_payload.py" "$KC_OUT" --source "$OUT_EFI/kc-x1e-26C60-menubar.trustcache"
 llvm-nm -n --defined-only "$KC_KERNEL" > "$WORK/kc-x1e${KCONF_SUFFIX}.nm"
 echo "==> KC and ADT build complete!"

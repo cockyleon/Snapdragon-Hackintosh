@@ -110,6 +110,24 @@ static void printCaptureDevices(void) {
     }
 }
 
+- (void)finishWithExitCode:(int)code {
+    fflush(stdout);
+    fflush(stderr);
+    self.exitCode = code;
+    [NSApp stop:nil];
+    // Post a dummy event so -[NSApplication run] wakes up and returns to main().
+    NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                       location:NSZeroPoint
+                                  modifierFlags:0
+                                      timestamp:0
+                                   windowNumber:0
+                                        context:nil
+                                        subtype:0
+                                          data1:0
+                                          data2:0];
+    if (wake) [NSApp postEvent:wake atStart:YES];
+}
+
 - (void)request:(OSSystemExtensionRequest *)request didFinishWithResult:(OSSystemExtensionRequestResult)result {
     (void)request;
     const char *resStr = "unknown";
@@ -124,14 +142,11 @@ static void printCaptureDevices(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             printCaptureDevices();
-            self.exitCode = 0;
-            [NSApp terminate:nil];
+            [self finishWithExitCode:0];
         });
         return;
     }
-    fflush(stdout);
-    self.exitCode = 0;
-    [NSApp terminate:nil];
+    [self finishWithExitCode:0];
 }
 
 - (void)request:(OSSystemExtensionRequest *)request didFailWithError:(NSError *)error {
@@ -140,13 +155,15 @@ static void printCaptureDevices(void) {
             error.domain.UTF8String,
             static_cast<long>(error.code),
             error.localizedDescription.UTF8String);
-    if (error.code == 8 || error.code == 4) {
-        fprintf(stderr, "  Hint: Ensure `sudo systemextensionsctl developer on` is enabled\n");
+    if (error.code == 8 || error.code == 4 || error.code == 3) {
+        fprintf(stderr, "  Hint: Ensure `sudo systemextensionsctl developer on` is enabled (requires lp-sip0 bit 0 / 0x803)\n");
         fprintf(stderr, "        and X1ECameraHost.app is located in /Applications.\n");
+    } else if (error.code == 9) {
+        fprintf(stderr, "  Hint: Extension validation failed in registerassistantservice.\n");
+        fprintf(stderr, "        Verify Info.plist CMIOExtensionMachServiceName has a matching prefix in\n");
+        fprintf(stderr, "        com.apple.security.application-groups entitlement and rebuild/reinstall.\n");
     }
-    fflush(stderr);
-    self.exitCode = 1;
-    [NSApp terminate:nil];
+    [self finishWithExitCode:1];
 }
 
 @end
