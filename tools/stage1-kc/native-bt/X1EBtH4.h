@@ -93,6 +93,8 @@ struct x1e_bt_h4 {
     uint8_t pending_2035_handle;
     uint16_t rewrite_cc_from_opcode;
     uint16_t rewrite_cc_to_opcode;
+    uint8_t rewrite_cc_echo_len;
+    uint8_t rewrite_cc_echo[2];
     uint8_t fallback_rand_addr[6];
     uint8_t deferred_tx_cmd[264];
     size_t deferred_tx_len;

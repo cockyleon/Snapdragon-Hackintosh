@@ -429,7 +429,8 @@ static void coex_try_start_reconfig(struct x1e_bt_h4 *h4)
 {
     if (!h4 || !h4->coex_reconfig_pending || !h4->coex_enabled)
         return;
-    if (h4->coex_fsm != COEX_FSM_IDLE || h4->host_cmd_inflight || h4->suppress_next_2005_cc)
+    if (h4->coex_fsm != COEX_FSM_IDLE || h4->host_cmd_inflight ||
+        h4->suppress_next_2005_cc || h4->suppress_next_2035_cc)
         return;
     if (!h4->scan_active) {
         h4->coex_reconfig_pending = false;
@@ -512,6 +513,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4->pending_2035_handle = 0u;
             h4->rewrite_cc_from_opcode = 0u;
             h4->rewrite_cc_to_opcode = 0u;
+            h4->rewrite_cc_echo_len = 0u;
             h4->deferred_tx_len = 0u;
             h4->scan_active = false;
             h4->have_legacy_scan_cmd = false;
@@ -588,6 +590,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 h4->scan_is_ext = true;
                 h4->rewrite_cc_from_opcode = HCI_OP_LE_SET_EXT_SCAN_PARAMS;
                 h4->rewrite_cc_to_opcode = HCI_OP_LE_SET_SCAN_PARAMS;
+                h4->rewrite_cc_echo_len = 0u;
                 if (h4->vsc_shim && !h4->random_addr_set && !h4->suppress_next_2005_cc &&
                     (ext[4] == 0x01u || ext[4] == 0x03u)) {
                     memcpy(h4->deferred_tx_cmd, ext, sizeof(ext));
@@ -640,6 +643,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                     h4->coex_reconfig_pending = false;
                 h4->rewrite_cc_from_opcode = HCI_OP_LE_SET_EXT_SCAN_ENABLE;
                 h4->rewrite_cc_to_opcode = HCI_OP_LE_SET_SCAN_ENABLE;
+                h4->rewrite_cc_echo_len = 0u;
                 h4_trace(h4, "TX CMD op=0x200c TRANSLATED -> 0x2042 en=%u dup=%u\n", frame[4], frame[5]);
                 h4->host_cmd_inflight = true;
                 h4->host_inflight_opcode = HCI_OP_LE_SET_EXT_SCAN_ENABLE;
@@ -722,7 +726,58 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                         // Apple Sunrise multiplexed VSC (0xFDD0): _SRS_SubOpcodeChecker requires
                         // Command Complete payload[0..1] to echo [subopcode1, subopcode2] even on
                         // error status, otherwise bluetoothd drops the CC and hits 16s STATUS 621 timeout.
-                        if (frame[4] == 0x01u && frame[5] == 0x17u) {
+                        const uint8_t sub1 = frame[4];
+                        const uint8_t sub2 = frame[5];
+                        if (sub1 == 0x04u && sub2 == 0x01u && plen >= 11u) {
+                            // _SRS_LESetScanEnable: translate to standard BT 5.0 HCI 0x2042
+                            // (LE Set Extended Scan Enable) so WCN7851 actually performs BLE scanning.
+                            // SRS payload: [0..1]=04 01, [2]=enable, [3]=filter_dup, [4..6]=flags,
+                            //              [7..8]=duration_le, [9..10]=period_le.
+                            const uint8_t enable = frame[6] ? 1u : 0u;
+                            uint8_t filter_dup = 0u;
+                            uint8_t dur_lo = 0u, dur_hi = 0u, per_lo = 0u, per_hi = 0u;
+                            if (enable != 0u) {
+                                filter_dup = frame[7] > 2u ? 2u : frame[7];
+                                dur_lo = frame[11];
+                                dur_hi = frame[12];
+                                per_lo = frame[13];
+                                per_hi = frame[14];
+                                const uint16_t dur = (uint16_t)dur_lo | ((uint16_t)dur_hi << 8);
+                                uint16_t per = (uint16_t)per_lo | ((uint16_t)per_hi << 8);
+                                // BT Core Spec v5.4 Vol 4 Part E §7.8.65:
+                                //  - Duration==0 requires Period==0 (else 0x12 Invalid Params)
+                                //  - Filter_Duplicates==0x02 requires Period!=0 (else 0x12 Invalid Params)
+                                if (dur == 0u) {
+                                    per_lo = 0u;
+                                    per_hi = 0u;
+                                    per = 0u;
+                                }
+                                if (filter_dup == 2u && (dur == 0u || per == 0u))
+                                    filter_dup = 1u;
+                            }
+                            uint8_t ext[10] = {
+                                H4_PKT_CMD, 0x42u, 0x20u, 0x06u,
+                                enable, filter_dup, dur_lo, dur_hi, per_lo, per_hi
+                            };
+                            h4->scan_active = (enable != 0u);
+                            h4->scan_is_ext = true;
+                            if (h4->scan_active)
+                                memcpy(h4->last_ext_enable_cmd, ext, sizeof(ext));
+                            else
+                                h4->coex_reconfig_pending = false;
+                            h4->rewrite_cc_from_opcode = HCI_OP_LE_SET_EXT_SCAN_ENABLE;
+                            h4->rewrite_cc_to_opcode = SRS_OP_MUX;
+                            h4->rewrite_cc_echo_len = 2u;
+                            h4->rewrite_cc_echo[0] = 0x04u;
+                            h4->rewrite_cc_echo[1] = 0x01u;
+                            h4->host_cmd_inflight = true;
+                            h4->host_inflight_opcode = HCI_OP_LE_SET_EXT_SCAN_ENABLE;
+                            h4_trace(h4, "TX VSC op=0xfdd0 [04 01] TRANSLATED -> 0x2042 en=%u dup=%u(raw=%u) dur=0x%02x%02x per=0x%02x%02x\n",
+                                     enable, filter_dup, frame[7], dur_hi, dur_lo, per_hi, per_lo);
+                            send_frame_to_uart(h4, ext, sizeof(ext));
+                            return;
+                        }
+                        if (sub1 == 0x01u && sub2 == 0x17u) {
                             // _SRS_ReadVerboseConfigVersionInfo: bluetoothd callback 0x100195b08 maps
                             // payload[2] (b[0]) -> chipset ID; 0x85 selects 0x0e (BCM_4355), passing
                             // LEHardwareModel::setChipset() while keeping Model 5000 BT 5.0 ext-adv flags.
@@ -730,15 +785,22 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                             st = 0x00u;
                             pl = kSrsVerboseCfg;
                             pl_len = sizeof(kSrsVerboseCfg);
-                        } else if (frame[4] == 0x07u && frame[5] == 0x04u) {
-                            // _SRS_WriteWBSEnable (Sunrise equivalent of BCM 0xFC7E): acknowledge for HFP SCO.
-                            static const uint8_t kSrsWbsAck[2] = {0x07u, 0x04u};
+                        } else if ((sub1 == 0x07u && sub2 == 0x04u) || // _SRS_WriteWBSEnable
+                                   (sub1 == 0x06u && sub2 == 0x17u) || // _SRS_WriteLELocalSupportedFeatures
+                                   (sub1 == 0x06u && sub2 == 0x01u) || // _SRS_LEAddIrk
+                                   (sub1 == 0x01u && sub2 == 0x07u) || // _SRS_SetMinAFHLeChannels
+                                   (sub1 == 0x01u && sub2 == 0x0cu) || // _SRS_WriteNumOfCompletedPackets
+                                   (sub1 == 0x04u && sub2 == 0x13u) || // _SRS_LeClearAdvancedMatchingRules
+                                   (sub1 == 0x04u && sub2 == 0x16u) || // _SRS_LEClearDevicesFromMatchingAddressList
+                                   (sub1 == 0x04u && sub2 == 0x01u)) { // short malformed [04 01] fallback
+                            srs_echo[0] = sub1;
+                            srs_echo[1] = sub2;
                             st = 0x00u;
-                            pl = kSrsWbsAck;
-                            pl_len = sizeof(kSrsWbsAck);
+                            pl = srs_echo;
+                            pl_len = sizeof(srs_echo);
                         } else {
-                            srs_echo[0] = frame[4];
-                            srs_echo[1] = frame[5];
+                            srs_echo[0] = sub1;
+                            srs_echo[1] = sub2;
                             pl = srs_echo;
                             pl_len = sizeof(srs_echo);
                         }
@@ -967,11 +1029,35 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4->host_cmd_inflight = false;
             h4->host_inflight_opcode = 0u;
         }
+        uint8_t *emit_ptr = frame;
+        size_t emit_len = len;
+        uint8_t rewritten_cc[16];
         if (evt == 0x0Eu && plen >= 4u && h4->rewrite_cc_from_opcode != 0u &&
             get_le16(frame + 4) == h4->rewrite_cc_from_opcode) {
-            put_le16(frame + 4, h4->rewrite_cc_to_opcode);
+            const uint16_t to_op = h4->rewrite_cc_to_opcode;
+            const uint8_t echo_len = h4->rewrite_cc_echo_len;
+            const uint8_t echo0 = h4->rewrite_cc_echo[0];
+            const uint8_t echo1 = h4->rewrite_cc_echo[1];
             h4->rewrite_cc_from_opcode = 0u;
             h4->rewrite_cc_to_opcode = 0u;
+            h4->rewrite_cc_echo_len = 0u;
+            if (echo_len > 0u && echo_len <= 2u && len + echo_len <= sizeof(rewritten_cc) &&
+                (unsigned)plen + echo_len <= 255u) {
+                memcpy(rewritten_cc, frame, len);
+                rewritten_cc[2] = (uint8_t)(plen + echo_len);
+                put_le16(rewritten_cc + 4, to_op);
+                rewritten_cc[len] = echo0;
+                if (echo_len > 1u)
+                    rewritten_cc[len + 1u] = echo1;
+                emit_ptr = rewritten_cc;
+                emit_len = len + echo_len;
+                if (to_op == SRS_OP_MUX && echo_len == 2u && echo0 == 0x04u && echo1 == 0x01u &&
+                    frame[6] != 0x00u) {
+                    h4->scan_active = false;
+                }
+            } else {
+                put_le16(frame + 4, to_op);
+            }
         }
         if (evt == 0x0Eu && plen == 0x0Cu &&
             get_le16(frame + 4) == HCI_OP_LE_READ_LOCAL_SUPP_FEAT && frame[6] == 0x00u) {
@@ -985,17 +1071,23 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 h4_trace(h4, "RX EVT 0x0e (0x1002) PATCHED cmd_mask[18] |= 0x0c\n");
             }
         }
+        const uint8_t log_plen = emit_ptr[2];
         char hex[64];
-        format_hex(frame + 3, plen, 16u, hex, sizeof(hex));
-        if (evt == 0x0Eu && plen >= 4u) {
+        format_hex(emit_ptr + 3, log_plen, 16u, hex, sizeof(hex));
+        if (evt == 0x0Eu && log_plen >= 4u) {
             h4_trace(h4, "RX EVT 0x0e (CC op=0x%04x st=0x%02x) len=%u [%s]\n",
-                     get_le16(frame + 4), frame[6], plen, hex);
-        } else if (evt == 0x0Fu && plen >= 4u) {
+                     get_le16(emit_ptr + 4), emit_ptr[6], log_plen, hex);
+        } else if (evt == 0x0Fu && log_plen >= 4u) {
             h4_trace(h4, "RX EVT 0x0f (CS op=0x%04x st=0x%02x) len=%u [%s]\n",
-                     get_le16(frame + 5), frame[3], plen, hex);
+                     get_le16(emit_ptr + 5), emit_ptr[3], log_plen, hex);
         } else {
-            h4_trace(h4, "RX EVT 0x%02x len=%u [%s]\n", evt, plen, hex);
+            h4_trace(h4, "RX EVT 0x%02x len=%u [%s]\n", evt, log_plen, hex);
         }
+        if (h4->ops.emit_to_host)
+            (void)h4->ops.emit_to_host(h4->ops.ctx, emit_ptr, emit_len);
+        if (h4->coex_reconfig_pending)
+            coex_try_start_reconfig(h4);
+        return;
     } else if (pkt_type == H4_PKT_ACL) {
         h4->stats.rx_acls++;
         if (should_trace_data_frame(h4, h4->stats.rx_acls))
@@ -1091,6 +1183,7 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->pending_2035_handle = 0u;
     h4->rewrite_cc_from_opcode = 0u;
     h4->rewrite_cc_to_opcode = 0u;
+    h4->rewrite_cc_echo_len = 0u;
     h4->deferred_tx_len = 0u;
     h4->scan_active = false;
     h4->have_legacy_scan_cmd = false;

@@ -615,7 +615,7 @@ static void test_case12_sunrise_fdd0_vsc_shim(void)
     // 12f. Real-machine post-init Sunrise VSCs observed after BCM_4355 (0x85) match:
     //      [06 17] (_SRS_WriteLELocalSupportedFeatures, len=11) &
     //      [06 01] (_SRS_LEAddIrk / BD_VSC_LE_META_ADD_IRK_TO_LIST, len=25)
-    //      Both use _SRS_GenericEventParser (0x1000a6a38) and require exact 2-byte subopcode echo.
+    //      Both are whitelisted to return status=0x00 + exact 2-byte subopcode echo.
     const uint8_t srs_le_feat[15] = {
         0x01u, 0xD0u, 0xFDu, 11u,
         0x06u, 0x17u, 0x01u, 0xFFu, 0xF9u, 0x01u, 0xFFu, 0xF9u, 0x00u, 0x00u, 0x00u
@@ -625,7 +625,7 @@ static void test_case12_sunrise_fdd0_vsc_shim(void)
     CHECK(ctx.host_rx.count == 6u);
     CHECK(ctx.host_rx.lens[5] == 9u);
     const uint8_t exp_le_feat[9] = {
-        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x01u, 0x06u, 0x17u
+        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x00u, 0x06u, 0x17u
     };
     CHECK(memcmp(ctx.host_rx.data[5], exp_le_feat, sizeof(exp_le_feat)) == 0);
 
@@ -639,7 +639,7 @@ static void test_case12_sunrise_fdd0_vsc_shim(void)
     CHECK(ctx.host_rx.count == 7u);
     CHECK(ctx.host_rx.lens[6] == 9u);
     const uint8_t exp_add_irk[9] = {
-        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x01u, 0x06u, 0x01u
+        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x00u, 0x06u, 0x01u
     };
     CHECK(memcmp(ctx.host_rx.data[6], exp_add_irk, sizeof(exp_add_irk)) == 0);
 
@@ -675,6 +675,122 @@ static void test_case12_sunrise_fdd0_vsc_shim(void)
     CHECK(ctx.host_rx.count == 12u && memcmp(ctx.host_rx.data[11], exp_ver, sizeof(exp_ver)) == 0);
 }
 
+static void test_case13_sunrise_scan_enable_and_subops(void)
+{
+    struct x1e_bt_h4 h4;
+    struct mock_ctx ctx;
+    init_fixture(&h4, &ctx);
+
+    // 13a. Whitelisted Sunrise write/clear sub-opcodes return status=0x00 + 2-byte echo.
+    const uint8_t srs_afh[7] = {0x01u, 0xD0u, 0xFDu, 0x03u, 0x01u, 0x07u, 0x0Au};
+    const uint8_t srs_nocp[7] = {0x01u, 0xD0u, 0xFDu, 0x03u, 0x01u, 0x0Cu, 0x01u};
+    const uint8_t srs_clr_adv[6] = {0x01u, 0xD0u, 0xFDu, 0x02u, 0x04u, 0x13u};
+    const uint8_t srs_clr_addr[6] = {0x01u, 0xD0u, 0xFDu, 0x02u, 0x04u, 0x16u};
+    x1e_bt_h4_feed_tx(&h4, srs_afh, sizeof(srs_afh));
+    x1e_bt_h4_feed_tx(&h4, srs_nocp, sizeof(srs_nocp));
+    x1e_bt_h4_feed_tx(&h4, srs_clr_adv, sizeof(srs_clr_adv));
+    x1e_bt_h4_feed_tx(&h4, srs_clr_addr, sizeof(srs_clr_addr));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 4u);
+    const uint8_t exp_subs[4][2] = {{0x01u, 0x07u}, {0x01u, 0x0Cu}, {0x04u, 0x13u}, {0x04u, 0x16u}};
+    for (size_t i = 0; i < 4u; i++) {
+        CHECK(ctx.host_rx.lens[i] == 9u);
+        CHECK(ctx.host_rx.data[i][2] == 0x06u);
+        CHECK(rd_le16(ctx.host_rx.data[i] + 4u) == 0xFDD0u);
+        CHECK(ctx.host_rx.data[i][6] == 0x00u);
+        CHECK(ctx.host_rx.data[i][7] == exp_subs[i][0] && ctx.host_rx.data[i][8] == exp_subs[i][1]);
+    }
+
+    // 13b. Set random addr & 0x2041 extended scan params (as bluetoothd does before 0xFDD0 [04 01])
+    const uint8_t cmd_2005[10] = {0x01u, 0x05u, 0x20u, 0x06u, 1, 2, 3, 4, 5, 0xC0u};
+    x1e_bt_h4_feed_tx(&h4, cmd_2005, sizeof(cmd_2005));
+    feed_cc(&h4, 0x2005u, 0x00u);
+
+    const uint8_t cmd_2041[12] = {0x01u, 0x41u, 0x20u, 0x08u, 0x01u, 0x00u, 0x01u, 0x00u, 0xE0u, 0x01u, 0x30u, 0x00u};
+    x1e_bt_h4_feed_tx(&h4, cmd_2041, sizeof(cmd_2041));
+    feed_cc(&h4, 0x2041u, 0x00u);
+
+    // 13c. Real-machine _SRS_LESetScanEnable: [04 01 01 02 01 02 01 00 00 00 00]
+    //      Must translate to 0x2042 with filter_dup clamped 2->1 (since dur=0, per=0 per BT 5.0 §7.8.65).
+    const size_t tx_before = ctx.uart_tx.count;
+    const size_t rx_before = ctx.host_rx.count;
+    const uint8_t srs_scan_en[15] = {
+        0x01u, 0xD0u, 0xFDu, 11u,
+        0x04u, 0x01u, 0x01u, 0x02u, 0x01u, 0x02u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    x1e_bt_h4_feed_tx(&h4, srs_scan_en, sizeof(srs_scan_en));
+    CHECK(ctx.uart_tx.count == tx_before + 1u);
+    CHECK(ctx.host_rx.count == rx_before); // waits for controller CC
+    CHECK(ctx.uart_tx.lens[tx_before] == 10u);
+    const uint8_t exp_2042_en[10] = {
+        0x01u, 0x42u, 0x20u, 0x06u, 0x01u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    CHECK(memcmp(ctx.uart_tx.data[tx_before], exp_2042_en, sizeof(exp_2042_en)) == 0);
+    CHECK(h4.scan_active == true && h4.scan_is_ext == true && h4.host_cmd_inflight == true);
+
+    feed_cc(&h4, 0x2042u, 0x00u);
+    CHECK(ctx.host_rx.count == rx_before + 1u);
+    CHECK(ctx.host_rx.lens[rx_before] == 9u);
+    const uint8_t exp_fdd0_cc_ok[9] = {
+        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x00u, 0x04u, 0x01u
+    };
+    CHECK(memcmp(ctx.host_rx.data[rx_before], exp_fdd0_cc_ok, sizeof(exp_fdd0_cc_ok)) == 0);
+    CHECK(h4.host_cmd_inflight == false && h4.scan_active == true);
+
+    // 13d. 2.4 GHz coex toggle while scan_active via translated [04 01] triggers coex reconfig FSM.
+    const size_t tx_coex = ctx.uart_tx.count;
+    const size_t rx_coex = ctx.host_rx.count;
+    x1e_bt_h4_set_coex_2g(&h4, true);
+    CHECK(ctx.uart_tx.count == tx_coex + 1u && rd_le16(ctx.uart_tx.data[tx_coex] + 1u) == 0x2042u);
+    CHECK(ctx.uart_tx.data[tx_coex][4] == 0x00u); // step1 disable
+    feed_cc(&h4, 0x2042u, 0x00u);
+    CHECK(ctx.uart_tx.count == tx_coex + 2u && rd_le16(ctx.uart_tx.data[tx_coex + 1u] + 1u) == 0x2041u);
+    feed_cc(&h4, 0x2041u, 0x00u);
+    CHECK(ctx.uart_tx.count == tx_coex + 3u && rd_le16(ctx.uart_tx.data[tx_coex + 2u] + 1u) == 0x2042u);
+    CHECK(ctx.uart_tx.data[tx_coex + 2u][4] == 0x01u); // step3 re-enable
+    feed_cc(&h4, 0x2042u, 0x00u);
+    CHECK(ctx.host_rx.count == rx_coex); // internal coex CCs never leak to host
+
+    // 13e. Periodic scan with non-zero dur & per keeps filter_dup=2 intact.
+    const size_t tx_per = ctx.uart_tx.count;
+    const uint8_t srs_scan_per[15] = {
+        0x01u, 0xD0u, 0xFDu, 11u,
+        0x04u, 0x01u, 0x01u, 0x02u, 0x01u, 0x02u, 0x01u, 0x10u, 0x00u, 0x20u, 0x00u
+    };
+    x1e_bt_h4_feed_tx(&h4, srs_scan_per, sizeof(srs_scan_per));
+    const uint8_t exp_2042_per[10] = {
+        0x01u, 0x42u, 0x20u, 0x06u, 0x01u, 0x02u, 0x10u, 0x00u, 0x20u, 0x00u
+    };
+    CHECK(ctx.uart_tx.count == tx_per + 1u && memcmp(ctx.uart_tx.data[tx_per], exp_2042_per, sizeof(exp_2042_per)) == 0);
+    feed_cc(&h4, 0x2042u, 0x00u);
+
+    // 13f. Disable scan [04 01 00 ...] clears scan_active and zeroes trailing fields.
+    const size_t tx_dis = ctx.uart_tx.count;
+    const size_t rx_dis = ctx.host_rx.count;
+    const uint8_t srs_scan_dis[15] = {
+        0x01u, 0xD0u, 0xFDu, 11u,
+        0x04u, 0x01u, 0x00u, 0x02u, 0x01u, 0x02u, 0x01u, 0x10u, 0x00u, 0x20u, 0x00u
+    };
+    x1e_bt_h4_feed_tx(&h4, srs_scan_dis, sizeof(srs_scan_dis));
+    const uint8_t exp_2042_dis[10] = {
+        0x01u, 0x42u, 0x20u, 0x06u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    CHECK(ctx.uart_tx.count == tx_dis + 1u && memcmp(ctx.uart_tx.data[tx_dis], exp_2042_dis, sizeof(exp_2042_dis)) == 0);
+    CHECK(h4.scan_active == false);
+    feed_cc(&h4, 0x2042u, 0x00u);
+    CHECK(ctx.host_rx.count == rx_dis + 1u && memcmp(ctx.host_rx.data[rx_dis], exp_fdd0_cc_ok, sizeof(exp_fdd0_cc_ok)) == 0);
+
+    // 13g. Error status from controller on 0x2042 propagates back in 0xFDD0 CC and clears scan_active.
+    const size_t rx_err = ctx.host_rx.count;
+    x1e_bt_h4_feed_tx(&h4, srs_scan_en, sizeof(srs_scan_en));
+    CHECK(h4.scan_active == true);
+    feed_cc(&h4, 0x2042u, 0x0Cu);
+    CHECK(ctx.host_rx.count == rx_err + 1u && ctx.host_rx.lens[rx_err] == 9u);
+    CHECK(rd_le16(ctx.host_rx.data[rx_err] + 4u) == 0xFDD0u);
+    CHECK(ctx.host_rx.data[rx_err][6] == 0x0Cu && ctx.host_rx.data[rx_err][7] == 0x04u && ctx.host_rx.data[rx_err][8] == 0x01u);
+    CHECK(h4.scan_active == false);
+}
+
 int main(void)
 {
     test_case1_a0_passive_clamp_and_2005();
@@ -689,6 +805,7 @@ int main(void)
     test_case10_legacy_scan_to_ext_after_ext_adv();
     test_case11_2035_before_2036_cached_replay();
     test_case12_sunrise_fdd0_vsc_shim();
+    test_case13_sunrise_scan_enable_and_subops();
     printf("PASS: test_bt_h4_coex (%d checks)\n", g_checks);
     return 0;
 }
