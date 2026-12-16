@@ -128,7 +128,12 @@ if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
 fi
 CAMERA_DIR="$ROOT/tools/stage1-kc/native-camera"
 CAMERA_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ECamera"
-export CAMERA_DIR CAMERA_OUT
+if [[ "${X1E_CAMERA_LINUX:-}" == "0" ]]; then
+  unset X1E_CAMERA_LINUX
+elif [[ -z "${X1E_CAMERA_LINUX:-}" && -f "$ROOT/build/camera-linux/drivers/media/i2c/ov02c10.c" ]]; then
+  X1E_CAMERA_LINUX="$ROOT/build/camera-linux"
+fi
+export CAMERA_DIR CAMERA_OUT X1E_CAMERA_LINUX
 if [[ -n "${X1E_CAMERA_LINUX:-}" ]]; then
   mkdir -p "$CAMERA_OUT"
   sensor="$X1E_CAMERA_LINUX/drivers/media/i2c/ov02c10.c"
