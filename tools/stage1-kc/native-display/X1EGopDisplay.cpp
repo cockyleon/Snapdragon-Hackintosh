@@ -4973,10 +4973,10 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         uint32_t adspPas = 0;
         uint32_t alsAuto = 1;
         uint32_t battLimitArg = 0;
+        bool hasBattLimitArg = false;
         PE_parse_boot_argn("x1e-batt", &battMode, sizeof(battMode));
         if (PE_parse_boot_argn("x1e-batt-limit", &battLimitArg, sizeof(battLimitArg))) {
-            if (battLimitArg == 0u || (battLimitArg >= x1e_batt::kChgCtrlMinSoc && battLimitArg <= x1e_batt::kChgCtrlMaxSoc))
-                __atomic_store_n(&gX1EBattLimitPending, static_cast<int32_t>(battLimitArg), __ATOMIC_RELEASE);
+            hasBattLimitArg = true;
         }
         PE_parse_boot_argn("x1e-qrtr-probe", &qrtrProbe, sizeof(qrtrProbe));
         PE_parse_boot_argn("x1e-qrtr-servloc", &qrtrServloc, sizeof(qrtrServloc));
@@ -4991,6 +4991,17 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         if (battMode >= 1u || qrtrProbe >= 1u) {
             if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
             if (gX1EBattLock) IOLockLock(gX1EBattLock);
+            if (hasBattLimitArg) {
+                uint32_t stop = 100u, resume = 95u;
+                if (battLimitArg >= 55u && battLimitArg <= 100u) {
+                    stop = battLimitArg;
+                    resume = stop > 55u ? stop - 5u : 50u;
+                } else if (battLimitArg > 100u) {
+                    stop = battLimitArg / 100u;
+                    resume = battLimitArg % 100u;
+                }
+                (void)x1eBattSetDesiredLimitLocked(stop, resume);
+            }
             int brc = x1eBattStartLocked();
             if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
             IOLog("X1EBattery: boot-init rc=%d (qrtrProbe=%u servloc=%u)\n", brc, qrtrProbe, qrtrServloc);
