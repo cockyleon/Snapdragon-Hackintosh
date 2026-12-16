@@ -3151,6 +3151,10 @@ static void x1eBattPollStepLocked()
 static void x1eBattTimerCb(thread_call_param_t, thread_call_param_t)
 {
     if (!gX1EBattRunning) return;
+    if (X1EPlatformShared *shared = x1ePlatformShared()) {
+        if (__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u)
+            return;
+    }
     if (gX1EBattLock) IOLockLock(gX1EBattLock);
     x1eBattPollStepLocked();
     bool qrtrFast = false;
@@ -4354,6 +4358,11 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             uint64_t dl = 0;
             clock_interval_to_deadline(20u, kMillisecondScale, &dl);
             thread_call_enter_delayed(gX1ECpuGovCall, dl);
+        }
+        if (gX1EBattRunning && gX1EBattCall) {
+            uint64_t dl = 0;
+            clock_interval_to_deadline(50u, kMillisecondScale, &dl);
+            thread_call_enter_delayed(gX1EBattCall, dl);
         }
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
