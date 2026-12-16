@@ -506,6 +506,50 @@ static void test_case10_legacy_scan_to_ext_after_ext_adv(void)
     CHECK(rd_le16(ctx.host_rx.data[1] + 4u) == 0x200Cu);
 }
 
+// Case 11: Host sends 0x2035 before 0x2036 (WCN7850 returns 0x42) -> replay exact host addr before 0x2039
+static void test_case11_2035_before_2036_cached_replay(void)
+{
+    struct x1e_bt_h4 h4;
+    struct mock_ctx ctx;
+    init_fixture(&h4, &ctx);
+
+    const uint8_t host_addr[6] = {0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u};
+    const uint8_t cmd_2035[11] = {
+        0x01u, 0x35u, 0x20u, 0x07u, 0x02u,
+        host_addr[0], host_addr[1], host_addr[2], host_addr[3], host_addr[4], host_addr[5]
+    };
+    x1e_bt_h4_feed_tx(&h4, cmd_2035, sizeof(cmd_2035));
+    CHECK(ctx.uart_tx.count == 1u);
+    CHECK((h4.adv_set_rand_mask & (1ULL << 2u)) == 0ULL); // not marked until CC status == 0x00
+    CHECK((h4.adv_set_cached_rand_mask & (1ULL << 2u)) != 0ULL);
+
+    // Controller rejects 0x2035 with 0x42 (Unknown Advertising Identifier) because 0x2036 hasn't run yet
+    feed_cc(&h4, 0x2035u, 0x42u);
+    CHECK(ctx.host_rx.count == 1u);
+    CHECK((h4.adv_set_rand_mask & (1ULL << 2u)) == 0ULL);
+
+    // Host configures set 2 with Own_Address_Type=0x01 and enables without re-sending 0x2035
+    uint8_t cmd_2036[4u + 25u];
+    memset(cmd_2036, 0, sizeof(cmd_2036));
+    cmd_2036[0] = 0x01u; cmd_2036[1] = 0x36u; cmd_2036[2] = 0x20u; cmd_2036[3] = 25u;
+    cmd_2036[4] = 0x02u;
+    cmd_2036[14] = 0x01u;
+    x1e_bt_h4_feed_tx(&h4, cmd_2036, sizeof(cmd_2036));
+    feed_cc(&h4, 0x2036u, 0x00u);
+
+    const uint8_t cmd_2039[10] = {0x01u, 0x39u, 0x20u, 0x06u, 0x01u, 0x01u, 0x02u, 0x00u, 0x00u, 0x00u};
+    x1e_bt_h4_feed_tx(&h4, cmd_2039, sizeof(cmd_2039));
+    CHECK(ctx.uart_tx.count == 3u);
+    CHECK(rd_le16(ctx.uart_tx.data[2] + 1u) == 0x2035u);
+    CHECK(ctx.uart_tx.data[2][4] == 0x02u);
+    CHECK(memcmp(ctx.uart_tx.data[2] + 5u, host_addr, 6u) == 0); // exact cached host address replayed!
+
+    feed_cc(&h4, 0x2035u, 0x00u);
+    CHECK((h4.adv_set_rand_mask & (1ULL << 2u)) != 0ULL);
+    CHECK(ctx.uart_tx.count == 4u);
+    CHECK(rd_le16(ctx.uart_tx.data[3] + 1u) == 0x2039u);
+}
+
 int main(void)
 {
     test_case1_a0_passive_clamp_and_2005();
@@ -518,6 +562,7 @@ int main(void)
     test_case8_sco_path_and_scan_bool_clamp();
     test_case9_ext_adv_random_addr_tracking();
     test_case10_legacy_scan_to_ext_after_ext_adv();
+    test_case11_2035_before_2036_cached_replay();
     printf("PASS: test_bt_h4_coex (%d checks)\n", g_checks);
     return 0;
 }

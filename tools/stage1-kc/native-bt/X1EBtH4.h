@@ -85,6 +85,10 @@ struct x1e_bt_h4 {
     uint8_t le_features[8];
     uint64_t adv_set_rand_mask;
     uint64_t adv_set_needs_rand_mask;
+    uint64_t adv_set_cached_rand_mask;
+    uint8_t adv_set_rand_addr[16][6];
+    bool host_2035_pending;
+    uint8_t host_2035_handle;
     uint64_t pending_2035_mask;
     uint8_t pending_2035_handle;
     uint16_t rewrite_cc_from_opcode;

@@ -303,9 +303,13 @@ static bool cmd_requires_random_addr(const struct x1e_bt_h4 *h4, uint16_t opcode
 static void inject_adv_set_rand_addr(struct x1e_bt_h4 *h4, uint8_t handle)
 {
     uint8_t addr[6];
-    memcpy(addr, h4->fallback_rand_addr, 6u);
-    addr[0] ^= handle;
-    addr[5] = (uint8_t)((addr[5] & 0x3Fu) | 0xC0u); // BT Core Spec Static Random Address (top 2 bits = 11)
+    if (handle < 16u && ((h4->adv_set_cached_rand_mask & (1ULL << handle)) != 0ULL)) {
+        memcpy(addr, h4->adv_set_rand_addr[handle], 6u);
+    } else {
+        memcpy(addr, h4->fallback_rand_addr, 6u);
+        addr[0] ^= handle;
+        addr[5] = (uint8_t)((addr[5] & 0x3Fu) | 0xC0u); // BT Core Spec Static Random Address (top 2 bits = 11)
+    }
     uint8_t cmd_2035[11] = {
         H4_PKT_CMD, 0x35u, 0x20u, 0x07u, handle,
         addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]
@@ -497,6 +501,10 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             memset(h4->le_features, 0, sizeof(h4->le_features));
             h4->adv_set_rand_mask = 0ULL;
             h4->adv_set_needs_rand_mask = 0ULL;
+            h4->adv_set_cached_rand_mask = 0ULL;
+            memset(h4->adv_set_rand_addr, 0, sizeof(h4->adv_set_rand_addr));
+            h4->host_2035_pending = false;
+            h4->host_2035_handle = 0u;
             h4->pending_2035_mask = 0ULL;
             h4->pending_2035_handle = 0u;
             h4->rewrite_cc_from_opcode = 0u;
@@ -520,8 +528,15 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 h4->fallback_rand_addr[5] = (uint8_t)((h4->fallback_rand_addr[5] & 0x3Fu) | 0xC0u);
             }
         } else if (opcode == HCI_OP_LE_SET_ADV_SET_RAND_ADDR && plen == 7u) {
-            if (frame[4] < 64u)
-                h4->adv_set_rand_mask |= (1ULL << frame[4]);
+            const uint8_t handle = frame[4];
+            if (handle < 16u) {
+                memcpy(h4->adv_set_rand_addr[handle], frame + 5u, 6u);
+                h4->adv_set_cached_rand_mask |= (1ULL << handle);
+            }
+            // Wait for RX CC (status == 0x00) before marking adv_set_rand_mask; bluetoothd may send
+            // 0x2035 before 0x2036, which WCN7850 rejects with 0x42 (Unknown Advertising Identifier).
+            h4->host_2035_pending = true;
+            h4->host_2035_handle = handle;
         } else if (opcode == HCI_OP_LE_SET_EXT_ADV_PARAMS && plen == 25u) {
             h4->ext_adv_used = true;
             const uint8_t handle = frame[4];
@@ -538,10 +553,12 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             if (frame[4] < 64u) {
                 h4->adv_set_rand_mask &= ~(1ULL << frame[4]);
                 h4->adv_set_needs_rand_mask &= ~(1ULL << frame[4]);
+                h4->adv_set_cached_rand_mask &= ~(1ULL << frame[4]);
             }
         } else if (opcode == HCI_OP_LE_CLEAR_ADV_SETS && plen == 0u) {
             h4->adv_set_rand_mask = 0ULL;
             h4->adv_set_needs_rand_mask = 0ULL;
+            h4->adv_set_cached_rand_mask = 0ULL;
         } else if (opcode == BCM_OP_CREATE_MULTI_ADV_INST && plen >= 7u) {
             memcpy(h4->fallback_rand_addr, frame + 5u, 6u);
             h4->fallback_rand_addr[5] = (uint8_t)((h4->fallback_rand_addr[5] & 0x3Fu) | 0xC0u);
@@ -814,6 +831,17 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             }
             return;
         }
+        if (evt == 0x0Eu && plen >= 4u && get_le16(frame + 4) == HCI_OP_LE_SET_ADV_SET_RAND_ADDR &&
+            h4->host_2035_pending) {
+            const uint8_t h = h4->host_2035_handle;
+            h4->host_2035_pending = false;
+            if (h < 64u) {
+                if (frame[6] == 0x00u)
+                    h4->adv_set_rand_mask |= (1ULL << h);
+                else
+                    h4->adv_set_rand_mask &= ~(1ULL << h);
+            }
+        }
         if (evt == 0x0Eu && plen >= 4u && get_le16(frame + 4) == HCI_OP_LE_SET_RANDOM_ADDR &&
             h4->suppress_next_2005_cc) {
             h4->suppress_next_2005_cc = false;
@@ -1026,6 +1054,10 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     memset(h4->le_features, 0, sizeof(h4->le_features));
     h4->adv_set_rand_mask = 0ULL;
     h4->adv_set_needs_rand_mask = 0ULL;
+    h4->adv_set_cached_rand_mask = 0ULL;
+    memset(h4->adv_set_rand_addr, 0, sizeof(h4->adv_set_rand_addr));
+    h4->host_2035_pending = false;
+    h4->host_2035_handle = 0u;
     h4->pending_2035_mask = 0ULL;
     h4->pending_2035_handle = 0u;
     h4->rewrite_cc_from_opcode = 0u;
