@@ -762,6 +762,82 @@ sudo sysctl -w debug.x1e_sleep_max=60
 sudo sysctl -w debug.x1e_sleep_enable=0 debug.x1e_sleep_max=0
 ```
 
+---
+
+## 十一、2026-12-16 第五轮实机验收结果与第六轮回 Linux 精准待办
+
+> 实机环境：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB），macOS 27.3（25.5.0 / 26C60），90 Hz，第五轮新 KC & `unixnu.toml`（含 `e97d317` ~ `98999fd`）。
+
+### 1. 第五轮实机验收总览
+
+| 序号 | 测项 | 实机结论 | 实机证据与精确定位 |
+| :---: | :--- | :---: | :--- |
+| ① | 蓝牙 `bt_pcie_srs=1 bt-transport-override=1` + BT 5.0 扩展广播（`e97d317`） | **⚠️ 前半段生效，精准卡在 `0xFDD0` 子操作码回显** | 1) **`bt-transport-override=1` 100% 生效**：`bluetoothd` 日志确认 `transport override from boot-arg: 1` → `HCI Transport is set to H4`，彻底绕过 `AppleSunriseBluetooth`；同时成功开启 `enableBTSpecAdvertisingSets=1 enableExtendedAdvertising=1 enableExtendedScanning=1 enableExtendedScanHCI=1 maxAdvHandles=8 enableAtomicScanEnable=0`；<br>2) **唯一卡点**：因 `bt_pcie_srs=1` 将芯片模型设为 Sunrise（`chipset 0x1388`），`bluetoothd` 在 `0x0C03 HCI_Reset` 后发送 Sunrise 多路复用 VSC **`0xFDD0 [01 17]`**（`VSC Read Verbose Config Version Info`）；当前 `X1EBtH4.c` 兜底返回 `SHIMMED -> status=0x01 payload=0`；<br>3) **反汇编本机 `/usr/sbin/bluetoothd`（`srs_vsc.c`）实锤**：`_SRS_SubOpcodeChecker`（`0x1000af07c`）强制要求 `0xFDD0` 的 Command Complete payload **前 2 字节必须回显 `[subopcode1, subopcode2]`（`[01 17]`）**，否则直接丢弃事件等待 16s 超时（`STATUS 621` → `reason=108, HCI initialization failed` 无限重启）。`_SRS_ReadVerboseConfigVersionInfoParser`（`0x1000ab2f8`）与 `initVSCmdReadChipConfigVersionInfoCB`（`0x100195a2c`）在 `[01 17]` 后继续读取 3 字节（`u16_le 0x7923` → Sunrise `0x1388` + `u8` 版本），故对 `0xFDD0 [01 17]` 返回 `status=0x00 + {0x01, 0x17, 0x23, 0x79, 0x01}`，且对所有未单独匹配的 `0xFDD0`（`plen>=2`）回显 `{frame[4], frame[5]}` 即可打通初始化 |
+| ② | 自动亮度 & 原彩显示开箱即用（`36122d6`） | **✅ 100% 实机通过** | 开机零手动 `sysctl`：`debug.x1e_als_auto: 1`；FastRPC `calls=3210 ok=656 wr=533 ram=294 err=0`；QMI_SNS `ams AG tcs3408` 在线（`colEv=4788`）；`x1e_als_status`: `reports=4785 lux=118.20 cct=6676K`；`CoreBrightness (CBAutoBrightnessEnabled=1, AggregatedLux=125.2)` → `X1EBacklight (Applied=113, Errors=0)` 开箱自动调光生效 |
+| ③ | GPU DCVS 默认参数对齐（`36122d6`） | **✅ 100% 实机通过** | 开机默认全部精准对齐：`dcvs_target=35`、`anim_opp=5`（744 MHz）、`dcvs_swap_opp=3`（550 MHz）、`preempt=1`、`slumber=1` |
+| ④ | 摄像头 `X1ECameraHost.app` 系统扩展激活（`1ee6338`） | **⚠️ 编译安装 0 报错，差 `lp-sip0` bit 0 解锁 `sysextd`** | 1) 本机 `build-camera-macos.sh` 一次编出 universal（`arm64+arm64e`）`X1ECameraHost.app` 与 `x1e-cam-tool` 并由 `install-camera-macos.sh` 安装就位；<br>2) `systemextensionsctl developer on` 报 `cannot be used if System Integrity Protection is enabled`，`X1ECameraHost --activate` 被 `sysextd` 拒签（`OSSystemExtensionErrorDomain code=8`, `-67050`）；<br>3) **反汇编本机 `systemextensionsctl` 与 `sysextd` 实锤**：两处二进制全部 5 次 `_csr_check` **均只检查 bit 0（`0x1 = CSR_ALLOW_UNTRUSTED_KEXTS`）**，且 `sysextd` 在 `csr_check(0x1)==0` 时直接走 `code signing information: SIP is off, requirement string is "always"` 放行 ad-hoc 签名扩展！当前 `lp-sip0=2050`（`0x802`）刚好缺 bit 0，改为 **`lp-sip0=2051`（`0x803`）** 即可解锁 |
+| ⑤ | 放行 `/usr/libexec/dasd` 修复相册同步（`98999fd`） | **✅ `dasd` 调度彻底打通（待 iCloud 鉴权恢复复验拉图）** | `/usr/libexec/dasd` 稳定运行（`PID 146, 0.0% CPU, 21.7 MB RAM`），已成功接管并启动 `501:com.apple.cloudphotod.initialdownload.fastpass`（`TaskID: com.apple.cloudphotod.sync.discretionary`, `CP Score: 0.993320`），彻底消除 `NSCocoaErrorDomain 4097` 与 `BGSystemTaskSchedulerErrorDomain Code=3` 无限退避；当前仅因下方 iCloud 开机 401 报 `CKInternalErrorDomain Code=2011` 待鉴权恢复后验实拉照片 |
+| ⑥ | 合盖整机睡眠 S2Idle（`98999fd`） | **⏳ 本轮暂缓实测** | 留待主力问题（蓝牙/摄像头/iCloud）收口后执行 10 秒限时安全实测 |
+| **附加** | **开机复现「无法连接 iCloud」深入复查（修正第四轮 `0852def` 验收结论）** | **🎯 抓到 `adid` 无法落盘真根因（`ADIProvisioningEnd -43004`）** | 1) 回查第四轮（`11:19:59`）与本轮（`12:18:10`）完整日志证实：**两轮开机均发生了相同的 `adid` 失败**（第四轮仅看 `tail -n 25` 命中了公开接口 `200`，漏看了前面报错）；<br>2) `X1EEAN` NVMe A/B 持久化（`loaded=2 seq=75→91 fails=0`）、UEFI RTC、`en0 IOPrimaryInterface=Yes` 与 `keybagd`（`user uuid is already set`，未清空 keybag）**本身均正常工作**；<br>3) **真正卡点在 `adid`（`_fpsd`）**：即使在**同一开机周期内**仅执行 `killall adid`（不重启），`adid` 也会再次报 `A4: -45053 / A7: 2 (ENOENT) / A4: -45052 → akd: ADIGetIDMSRouting -45061`，并在 `ADIProvisioningStart succeeded!` 后的 `ADIProvisioningEnd` 报 **`Error: -43004`**；随后 5 ms 内 `adid` 仅靠内存态返回 `Anisette succeeded`，但磁盘 `/var/db/fpsd/adi/adi.pb` 始终为 `0` 字节、`open(RWC____LF)` 后零 `write()` 直接 `close()`；本机补建 `/Users/Shared/adi`（`adid` 已自动改 `drwxrwxrwx@` 并写 xattr）仍无 `.pb` 写出；<br>4) **关键线索**：每次 `adid` 跑完 `ADIProvisioningStart → ADIProvisioningEnd`（含 `12:56:32.834–835` 锁 `adi-gb.lck` 的 1.44 ms 零文件 syscall 窗口），`debug.x1e_ean_status` 的 `writes` 精确增加 `+4`（`4→8→12`）、`seq` 增加 `+8`（`75→83→91`），而 `reads` 始终停在 `1`；需在 Linux 侧核查 `adid` 通过 `IOConnectCallStructMethod` 调用 `AppleKeyStore`/`AppleVPKeyStore`/`X1ESoftwareAES`/`X1EEAN` 哪一步导致 `ADIProvisioningEnd` 返回 `-43004` 且放弃写盘 |
+
+### 2. 回 Linux 第六轮精准待办清单
+
+1. **【P0 · 蓝牙 BT 5.0 扩展广播打通】`tools/stage1-kc/native-bt/X1EBtH4.c`**：
+   - 保留 `config/unixnu.toml` 的 `bt_pcie_srs=1 bt-transport-override=1`（实测已成功切回 H4 UART 且全开 BT 5.0 标志）；
+   - 在 `X1EBtH4.c` 中：
+     - 显式处理 Sunrise VSC `0xFDD0` 子操作码 `[0x01, 0x17]`（`VSC Read Verbose Config Version Info`），返回 `status=0x00` + 5 字节 `{0x01, 0x17, 0x23, 0x79, 0x01}`（对应 `_SRS_ReadVerboseConfigVersionInfoParser` 与 `initVSCmdReadChipConfigVersionInfoCB` 的 `0x7923 → 0x1388`）；
+     - 对所有其它未显式匹配的 `0xFDD0`（`plen >= 2`）在合成 Command Complete 事件中**自动回显前 2 字节 `{frame[4], frame[5]}`**（满足 `_SRS_SubOpcodeChecker`），并视初始化后续抓包按需补齐其它 Sunrise `0xFDD0` 子命令（同步补充 `test_bt_h4_coex.c` 单测）。
+2. **【P0 · 摄像头 `X1ECameraHost.app` 一键解锁】`config/unixnu.toml` & `tools/stage1-kc/build-kc-x1e.sh`**：
+   - 将 `lp-sip0=2050`（`0x802`）改为 **`lp-sip0=2051`（`0x803`，补上 bit 0 `CSR_ALLOW_UNTRUSTED_KEXTS`）**，`build-kc-x1e.sh` 同步 `--lp-sip0 0x803`；
+   - 进 macOS 后只需执行 `sudo systemextensionsctl developer on` + `/Applications/X1ECameraHost.app/Contents/MacOS/X1ECameraHost --activate`，`sysextd` 即走 `requirement string is "always"` 放行扩展并接通 Photo Booth / FaceTime。
+3. **【P0 · iCloud 跨重启真根因：`adid` `ADIProvisioningEnd -43004` 无法落盘】**：
+   - 排查为何 `adid` 每次 `ADIProvisioningEnd` 均报 `-43004` 且不写 `/var/db/fpsd/adi/adi.pb`（始终 0 字节）或 `/Users/Shared/adi/adi-000001F5.pb`，甚至不重启仅 `killall adid` 即丢 Anisette；
+   - 重点审计：`X1EEAN`（`eanGetSize`/`eanRead`/`eanWrite`/`eanSwap` 为何 `writes` 每次 `+4` 而 `reads` 始终 `1`）、`AppleVPKeyStore` / `AppleVirtualPlatformXART` / `X1ESoftwareAES`（`NativeAESSoftwareKeysOnly` / UID/GID key / `IOConnectCallStructMethod` 返回值）以及 `adid` 为什么先对 `adi.pb` 做 `getattrlist`/`setattrlist` + `open(RWC____LF)` 却零字节关闭。
+4. **【P2 · 相册实拉复验与 S2Idle 10 秒安全实测】**：
+   - iCloud `adid` 修复（或重登）后复验 `Photos.app` 完整拉取；
+   - 最后执行测项 ⑥ S2Idle 10 秒自动唤醒安全实测。
+
+### 3. Linux 侧接手速查与原始实机铁证摘要
+
+> **Git 同步提示**：本轮验收记录仅从 macOS 提交了 `NOTES.md` 与 `VERIFY-DEV.md`（未打包同步过来的代码改动，保留 Linux 侧独立模块 commit）。若 Linux 本地仍有未 push 的 `e97d317..98999fd`，可直接用以下命令拉取两份文档避免 rebase 冲突：
+> ```bash
+> git fetch origin
+> git checkout origin/dev -- NOTES.md VERIFY-DEV.md
+> ```
+
+1. **蓝牙 `0xFDD0` 原始抓包与本机 `/usr/sbin/bluetoothd` 反汇编铁证**：
+   - `kern.bootargs`：`bt_pcie_srs=1 bt-transport-override=1` 已生效，`bluetoothd` 输出：
+     - `transport override from boot-arg: 1` → `HCI Transport is set to H4`
+     - `enableBTSpecAdvertisingSets=1 enableExtendedAdvertising=1 enableExtendedScanning=1 enableExtendedScanHCI=1 maxAdvHandles=8 enableAtomicScanEnable=0`
+   - `debug.x1e_bt_hci_log` 每次重启循环：
+     ```text
+     TX CMD op=0x0c03 len=0 []
+     RX EVT 0x0e (CC op=0x0c03 st=0x00) len=4 [01 03 0c 00]
+     TX VSC op=0xfdd0 len=2 [01 17] SHIMMED -> status=0x01 payload=0
+     ```
+   - `bluetoothd` 报错：
+     - `HCI expected event 14 with opcode OI_DHCI_VENDOR_OPCODE (0x0000FDD0) timedout, reason is STATUS 621. subopcode: 0x01 -- subopcode2: 0x17`
+     - `VSC Read Verbose Config Version Info failed STATUS 621 (status=65535)` → `Bluetooth error - restarting { reason=108, context="HCI initialization failed" }`
+   - 本机反汇编（`srs_vsc.c`）：
+     - `_SRS_SubOpcodeChecker`（`0x1000af07c`）：要求 CC 事件在 `status` 后至少有 2 字节且等于 `[subopcode1, subopcode2]`，否则丢弃事件致 16s 超时；
+     - `_SRS_ReadVerboseConfigVersionInfoParser`（`0x1000ab2f8`）：消费 `[01 17]` 后再读 3 字节（`w1=b[0], w3=b[0]|(b[1]<<8), w2=b[2]`）；
+     - `initVSCmdReadChipConfigVersionInfoCB`（`0x100195a2c`）：`w3 == 0x7923` → `chipset = 0x1388`（5000 / Sunrise）。
+2. **摄像头 `X1ECameraHost.app` `lp-sip0` 反汇编铁证**：
+   - 本机 `/usr/bin/systemextensionsctl`（`0x10000132c`、`0x100002520`）与 `sysextd`（`0x10001f9b4`、`0x1000207c0`、`0x10004cafc`）全部 5 处均为 `mov w0, #0x1; bl _csr_check`；
+   - `sysextd` 在 `csr_check(0x1) == 0` 时直接打印 `code signing information: SIP is off, requirement string is "always"` 放行 ad-hoc 签名扩展；当前 `lp-sip0=2050`（`0x802`）改为 **`lp-sip0=2051`（`0x803`）** 即可。
+3. **iCloud `adid` `-43004` 落盘失败实机 `fs_usage` + `x1e_ean_status` 铁证**：
+   - 同会话仅执行 `killall adid`（不重启）即可 100% 复现：
+     - `adid` 启动 → `A4: -45053 / A7: 2 / A4: -45052` → `akd: ADIGetIDMSRouting failed! Error: -45061`
+     - `ADIProvisioningStart succeeded!` → `12:56:32.834417–835854` 锁 `adi-gb.lck`（1.44 ms 零文件写入 syscall）→ `ADIProvisioningEnd failed. Error: -43004`
+     - 4 ms 后 `adid` 对 `/var/db/fpsd/adi/adi.pb` 执行 `getattrlist → setattrlist → open(O_RDWR|O_CREAT|O_EXLOCK|O_NOFOLLOW) → close()`（零字节未写，`adi.pb` 仍为 `Dec 2 16:27` 的 0 字节），但内存态返回 `Anisette succeeded`；
+   - 每次 `adid` 重跑配置，`debug.x1e_ean_status` 精确变化：
+     - 开机：`rw=1 loaded=2 slot=1 entries=2 seq=75 reads=1 writes=4 persisted=8 fails=0`
+     - 第 1 次 `killall adid` 后：`seq=83 reads=1 writes=8 persisted=16 fails=0`（`writes +4 / seq +8`）
+     - 第 2 次 `killall adid` 后：`seq=91 reads=1 writes=12 persisted=24 fails=0`（`writes +4 / seq +8`，`reads` 始终为 `1`）
+   - `keybagd` 开机日志显示 `user uuid is already set`（keybag 未清空）；`AppleNVMeEANUC` 持有者为 `suhelperd`，`adid`（`_fpsd`）仅链接 `IOKit`（`IOServiceMatching`/`IOServiceOpen`/`IOConnectCallStructMethod`）。
+
+
+
 
 
 
