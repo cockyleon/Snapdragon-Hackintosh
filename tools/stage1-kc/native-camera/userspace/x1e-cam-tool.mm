@@ -184,10 +184,13 @@ static int captureFrames(const char *outPath, bool testPattern, uint32_t numFram
     }
 
     IOConnectCallScalarMethod(conn, X1ECameraMethodStop, NULL, 0, NULL, NULL);
+    const uint32_t csidPkts = ctl->csid_pkts;
+    const uint32_t csidEcc = ctl->csid_ecc_err;
+    const uint32_t csidCrc = ctl->csid_crc_err;
     IOServiceClose(conn);
 
     printf("Captured %u live OV02C10 frames (lastSeq=%llu, csid_pkts=%u, ecc=%u, crc=%u)\n",
-           got, (unsigned long long)lastSeq, ctl->csid_pkts, ctl->csid_ecc_err, ctl->csid_crc_err);
+           got, (unsigned long long)lastSeq, csidPkts, csidEcc, csidCrc);
     if (got > 0 && outPath) {
         if (writePpm(outPath, bgra.data(), X1E_CAMERA_OUT_WIDTH, X1E_CAMERA_OUT_HEIGHT))
             printf("Wrote %s\n", outPath);

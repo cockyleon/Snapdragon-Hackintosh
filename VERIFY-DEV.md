@@ -644,6 +644,37 @@ sudo dmesg | grep "x1e-gpu] perf" | tail -n 10
 sysctl debug.x1e_ec_fan debug.x1e_tsens debug.x1e_gpu_status debug.x1e_gpu_slumber_stats
 ```
 
+---
+
+## 九、2026-12-16 第四轮实机验收结果与第五轮回 Linux 待办
+
+> 实机环境：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB），macOS 27.3（25.5.0 / 26C60），90 Hz，第四轮新 KC & DarwinBoot（含 `0852def` ~ `f8bad14`）。
+
+### 1. 第四轮六项实机验收总览
+
+| 序号 | 特性 | 实机结论 | 实机证据与定位 |
+| :---: | :--- | :---: | :--- |
+| ① | iCloud 跨重启保持、UEFI RTC 与 `en0` 主网卡（`0852def`） | **✅ 跨重启终验彻底通过！** | 二次重启后实测 `debug.x1e_ean_status`: **`rw=1 loaded=2 slot=1 entries=2 seq=55 reads=1 writes=4 persisted=8 fails=0`**（成功从 NVMe A/B 槽 1 恢复 2 条密钥材料）；IODeviceTree `/chosen/darwinboot-utc-time = <2a03226b00000000>`（`2026-12-16 03:19:06 UTC`，精确匹配本次开机）；`en0 IOPrimaryInterface = Yes`、`awdl0 = No`；重启后 `cloudd` 请求直返 **`HTTP 200`（`err=F`，`Finishing with error (null)`）**，零 `-45061`、零 `401`、零 `command: 1200`，彻底根治每次重启重登 iCloud！ |
+| ② | 相册 `Photos.app` XR10 修复与 `ca-free-wakeup=1`（`b321971` + 本机 `'&RhA'`/`'&l1r'` 补丁） | **✅ 全项实机通过（含重启后 `WindowServer`）** | 1) 初版 `b321971` 成功将 `MTKView` `554 → 115` 消除 `CAMetalLayerInvalid` 崩溃，但实测 `CAMetalLayer nextDrawable` 反复返回 `nil`（`iosurface_p0_bounds_err mtlFmt=115`）；<br>2) 实机探针实锤 macOS 27 为 `RGBA16Float (115)` 与 `BGR10A2Unorm (94)` 创建 Apple 无损压缩 IOSurface **`'&RhA'`（`0x26526841`，`p0bpr=307200=16×19200`）** 与 **`'&l1r'`（`0x266c3172`，`p0bpr=153600=16×9600`）**，原前端只对 `'&BGA'` 做了 `bpr/16` 线性化；<br>3) 已在 `tools/stage4-native-metal/prepare-frontend.py` 补全 `'&RhA'`（8 Bpp）与 `'&l1r'`（4 Bpp）线性化并重编安装，5 种格式全部 `drawable=OK`；重启后 `WindowServer` 实测输出 **`x1e-free-wakeup: enabled at 90 Hz (11.11 ms)`**，重开 `Photos.app` 与 `WindowServer` 均零报错零崩溃 |
+| ③ | 蓝牙 BLE Advertising（`78eafbd`） | **❌ 致命回归（蓝牙彻底不可用，须立刻撤回 `bt_pcie_srs=1`）** | `kern.bootargs` 已带 `bt_pcie_srs=1`，实测 `bluetoothd` 日志铁证：<br>`DeviceTree transport = 0x00000001` → `Found SRS` → **`HCI Transport is set to PCIE SRS`** → 等待 20 秒超时报 `PCIe could not find AppleSunriseBluetooth service` → `ChipBootFailureUnableToFindService` → **`Bluetooth error - restarting { reason=1214, context="chip boot failure" }`**，陷入每 20 秒无限重启循环。`bt_pcie_srs=1` 不仅开广告标志，还会劫持整个 HCI 传输层至不存在的 `AppleSunriseBluetooth`，必须从 `config/unixnu.toml` 撤回 |
+| ④ | 内置摄像头 OV02C10 Stage 1-4 与用户态出图（`4f2d4c1` + 本机 `userspace` 修复） | **✅ 内核 30 fps 抓帧与 SoftISP 实拍照片全通 / ⚠️ Photo Booth 需宿主 App 打包注册** | 1) **内核链路 100% 实机通过**：Stage 9/1/2/3/4 一次全通无卡死，`SMMU SID 0x800/0x60 -> slot[16] CB[69]`、`SID 0x18a0/0x0 -> slot[17] CB[69]`，`stage3 OK smmuCb=69 sidMask=0x3 settle=31 csidVer=0x30000003`，Stage 4 `STREAMING 1928x1092@30 RAW10` 2 秒实采 **`frames=61 pkts=66871 ecc=0 crc=0 viol=0 ovf=0 err=0`**（30.5 fps 零误码），收尾平滑下电；<br>2) **SoftISP 实拍出图通过**：修复 `x1e-cam-tool.mm` 在 `IOServiceClose` 后解引用已解映射 `ctl->` 的段错误，实拍 20 帧真实 OV02C10 1920×1080 彩色图片（`RGB 均值 R=109.9 G=112.0 B=111.5，min=0 max=206`，用户肉眼确认成片有效）；<br>3) **Photo Booth 黑屏定位**：已修 `com.x1e.camera.extension.plist` 无权写 `/var/log/x1e-camera.log`（`EX_CONFIG`）并补 `X1ECameraExtension.entitlements`，扩展已常驻并成功创建 `Yoga Slim 7x Camera` 设备与视频流，但独立 LaunchDaemon 路径在 `com.apple.cmio.registerassistantservice` 被 `RegisterAssistantService.m:322:ras_VerifyDesignatedRequirement Signature check failed` 拒绝（仅信任 Apple 签名）。第三方 CMIO Camera Extension 需打包进宿主 `.app` 的 `Contents/Library/SystemExtensions/` 经 `OSSystemExtensionManager`（`systemextensionsctl developer on`）正式注册 |
+| ⑤ | 自动亮度 & 原彩显示 FastRPC（`63bc865`） | **✅ 全链路实机通过（自动调光真实管用）** | `sns_reg_config` 10 行上限修复 100% 生效：`debug.x1e_fastrpc_status` 冲破旧 `calls=42 ok=10` 达 **`calls=3210 ok=656 wr=533 ram=294 err=0`**；`debug.x1e_sns_status` 实测 `ams AG tcs3408` 上线（`seen=[registry:1,color:1]`、`respErr=0`、`colEv` 稳定递增至 `31,131+`）；`CoreBrightness`（`CBAutoBrightnessEnabled=1`、`ColorAdaptationEnabled=1`、`AggregatedLux=151`）→ `X1EBacklight`（`Applied=586`、`Errors=0`）全链路接通，背光随环境光自动平滑升降（用户实测确认自动亮度生效）。注：当前开机默认 `debug.x1e_als_auto=0` 仍需手动 sysctl 启动，建议回 Linux 切为默认 `1` |
+| ⑥ | 显卡性能释放 & 风扇静音平衡（`f8bad14`） | **✅ 带宽降档、映射提速与静音降温实机通过（2 项参数偏差待核）** | `dmesg` `[x1e-gpu] perf(5s)` 实测：轻中载（busy `2%–13%`）下 `bw` 平滑落在 `3/4/5/7`（`ACV=0`，成功解除 `bw=8` 功耗锁），频率在 `550→687→744→800→1000 MHz` 顺滑阶梯工作（`fail=0`）；`maps mean` 从旧版 `387 us` 降至轻载 **`58–77 us`** / 大导入突发 `162–240 us`；风扇从此前 `3800–4200 RPM` 降至 **`3417 RPM`**、SoC `50.2°C` / GPU `45.9°C`。偏差项：开机默认 `debug.x1e_gpu_dcvs_target=50`、`debug.x1e_gpu_anim_opp=4`（预期 `35`/`5`；`debug.x1e_gpu_dcvs_swap_opp=3` 已生效，注 OID 名含 `dcvs_`），待回 Linux 核查 `X1EAdrenoGmu.cpp` 启动初始化 |
+
+### 2. 本轮在 macOS 本机已完成并同步入仓的小修
+1. `tools/stage4-native-metal/prepare-frontend.py`：在 `'&BGA'` 旁新增 `'&RhA'`（`0x26526841`, `RGBA16Float`, 8 Bpp）与 `'&l1r'`（`0x266c3172`, `BGR10A2Unorm`, 4 Bpp）的 `bpr / 16` 线性化兼容，根治 `Photos.app` 与所有 HDR/10-bit `CAMetalLayer` 的 `iosurface_p0_bounds_err` / `nextDrawable=nil`。
+2. `tools/stage1-kc/native-camera/userspace/x1e-cam-tool.mm`：在 `IOServiceClose(conn)` 之前缓存 `ctl->csid_pkts/ecc/crc`，修复抓帧收尾段错误（SIGSEGV 139）。
+3. `tools/stage1-kc/native-camera/userspace/{com.x1e.camera.extension.plist,build-camera-macos.sh,X1ECameraExtension.entitlements}`：移除 `_cmiodalassistants` 无权打开的 `/var/log/x1e-camera.log` 并补齐 `com.apple.private.cmio.extension.configuration` 等 entitlements。
+
+### 3. 回 Linux 第五轮优先待办清单
+1. **【P0 · 紧急回退与新方案 · 蓝牙】立刻从 `config/unixnu.toml` 撤回 `bt_pcie_srs=1`**：恢复本机 UART 蓝牙正常启动；保留 `78eafbd` 在 `X1EBtH4.{h,c}` 的 BT 5.0 扩展广播与扫描转译修复；另行评估不劫持 HCI 传输层的 BLE 多实例广播方案（在 `X1EBtH4.c` 完整转译 Broadcom `0xfd48`/`0xfd47` → WCN7850 `0x2035..0x2039`，或排查 `bluetoothd` 中仅开启 `enableBTSpecAdvertisingSets` 而不改传输层的路径）。
+2. **【P1 · 自动亮度默认开启】**：`63bc865` 已全链路实机验证通过且零报错，将 `x1e-als-auto` 内核默认值改为 `1`（保留 `x1e-als-auto=0` 关停开关），实现开机自动亮度与原彩显示开箱即用。
+3. **【P1 · GPU DCVS 默认参数对齐】**：核查 `tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp`（如 `startDcvsThread()` 局部变量 `targetPct=50u` 与 `animOpp` 初始化）为何覆盖了 `f8bad14` 的 `target=35` / `animOpp=5`，并同步更新文档中的 OID 名称 `debug.x1e_gpu_dcvs_swap_opp`。
+4. **【P1 · 摄像头系统集成】**：内核与 SoftISP 已完全实机跑通；为 `X1ECamera.systemextension` 补一个最小宿主 App 壳（`X1ECameraHost.app`，内嵌 `Contents/Library/SystemExtensions/` 并调用 `OSSystemExtensionManager`），解决 `ras_VerifyDesignatedRequirement` 拒签问题，使 Photo Booth / FaceTime / 浏览器直接枚举并使用内置摄像头。
+5. **【P1 · iCloud 照片同步卡「正在与 iCloud 同步…」】**：实机日志实锤 `cloudphotod` 提交同步任务 `com.apple.cloudphotod.sync.discretionary` 依赖 `BGSystemTaskScheduler → com.apple.duetactivityscheduler`（`/usr/libexec/dasd`）；因当前 `config/unixnu.toml` 的 `k27-deny-exec` 屏蔽了 `/usr/libexec/dasd`（被 `x1e-absentd` 秒断 XPC），每次同步立即报 `NSCocoaErrorDomain 4097 / BGSystemTaskSchedulerErrorDomain Code=3` 并无限退避（`20s→40s→80s`）。回 Linux 改 `unixnu.toml` 撤 `bt_pcie_srs=1` 时同步测试放行 `/usr/libexec/dasd`（观察 CPU/功耗是否正常）或排查 `dasd` 最小依赖。
+6. **【P2 · 合盖整机睡眠】**：后续单独排查并评估实验性 S2Idle（`x1e-sleep=1`）合盖睡眠与稳定唤醒。
+
+
 
 
 

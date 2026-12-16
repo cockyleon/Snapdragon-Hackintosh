@@ -24,7 +24,7 @@ clang++ -arch arm64e "${COMMON_EXT_FLAGS[@]}" "$SCRIPT_DIR/X1ECameraExtension.mm
 lipo -create "$OUT_DIR/X1ECameraExtension.arm64" "$OUT_DIR/X1ECameraExtension.arm64e" \
     -output "$EXT_DIR/Contents/MacOS/X1ECameraExtension"
 rm -f "$OUT_DIR/X1ECameraExtension.arm64" "$OUT_DIR/X1ECameraExtension.arm64e"
-codesign --force --sign - --timestamp=none "$EXT_DIR"
+codesign --force --sign - --entitlements "$SCRIPT_DIR/X1ECameraExtension.entitlements" --timestamp=none "$EXT_DIR"
 
 COMMON_TOOL_FLAGS=(
     -std=c++20 -fobjc-arc -O3 -Wall -Wextra -Werror

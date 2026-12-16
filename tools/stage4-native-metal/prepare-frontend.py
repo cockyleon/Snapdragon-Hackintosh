@@ -674,6 +674,43 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
     }
     if (funcs) nm_air_metallib_free_functions(funcs);
     return lib;""")
+    old_bga = """    if (surfFourCC == 0x26424741u /* '&BGA' */ && planeCount == 1 && plane == 0 && bpr >= 16u && (bpr % 16u) == 0u &&
+        (rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm_sRGB)) {
+        const size_t pw = IOSurfaceGetWidth(iosurface);
+        const size_t linear = bpr / 16u;
+        const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
+            ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
+        if (pw > 0 && linear >= pw * 4u && linear < ((pw + 15u) & ~(size_t)15u) * 4u + 64u && planeRel0 < (uint64_t)allocSize &&
+            (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
+            bpr = linear;
+        }
+    }"""
+    new_bga = """    if (planeCount == 1 && plane == 0 && bpr >= 16u && (bpr % 16u) == 0u) {
+        size_t agxLosslessBpp = 0u;
+        if (surfFourCC == 0x26424741u /* '&BGA' */ &&
+            (rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm_sRGB)) {
+            agxLosslessBpp = 4u;
+        } else if (surfFourCC == 0x26526841u /* '&RhA' */ &&
+                   rawMtlFmt == (uint64_t)MTLPixelFormatRGBA16Float) {
+            agxLosslessBpp = 8u;
+        } else if (surfFourCC == 0x266c3172u /* '&l1r' */ &&
+                   rawMtlFmt == (uint64_t)MTLPixelFormatBGR10A2Unorm) {
+            agxLosslessBpp = 4u;
+        }
+        if (agxLosslessBpp != 0u) {
+            const size_t pw = IOSurfaceGetWidth(iosurface);
+            const size_t linear = bpr / 16u;
+            const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
+                ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
+            if (pw > 0 && linear >= pw * agxLosslessBpp &&
+                linear < ((pw + 15u) & ~(size_t)15u) * agxLosslessBpp + 64u &&
+                planeRel0 < (uint64_t)allocSize &&
+                (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
+                bpr = linear;
+            }
+        }
+    }"""
+    text = replace_once(text, old_bga, new_bga)
     old_desc_fmt = "    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);"
     new_desc_fmt = "    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)x1e_xr10_remap_pixel_format(desc.pixelFormat));"
     if text.count(old_desc_fmt) < 1:

@@ -34,9 +34,5 @@
 			</dict>
 		</dict>
 	</dict>
-	<key>StandardOutPath</key>
-	<string>/var/log/x1e-camera.log</string>
-	<key>StandardErrorPath</key>
-	<string>/var/log/x1e-camera.log</string>
 </dict>
 </plist>
