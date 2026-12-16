@@ -47,12 +47,14 @@
 #define HCI_OP_LE_EXT_CREATE_CONN        0x2043u
 #define QCA_OP_EDL_PATCH                 0xFC00u
 #define BCM_OP_WRITE_BD_ADDR             0xFC01u
+#define SRS_OP_WRITE_BD_ADDR             0xFC1Au
 #define BCM_OP_WRITE_SCO_PCM_INT         0xFC1Cu
 #define BCM_OP_WRITE_PCM_DATA_FMT        0xFC1Eu
 #define BCM_OP_READ_EXT_CONFIG           0xFC5Au
 #define BCM_OP_READ_VERBOSE_CONFIG       0xFC79u
 #define BCM_OP_ENABLE_WBS                0xFC7Eu
 #define BCM_OP_CREATE_MULTI_ADV_INST     0xFD48u
+#define SRS_OP_MUX                       0xFDD0u
 
 // Bluetooth Core Spec v5.4 Vol 4 Part E §7.8.10/§7.8.64:
 // 1 tick = 0.625 ms. Under 2.4 GHz Wi-Fi/AWDL coexistence, clamp LE scan window
@@ -240,8 +242,9 @@ static void load_default_vsc_rules_locked(struct x1e_bt_h4 *h4)
     // return synthetic Command Complete (status=0x00) to avoid bluetoothd aborting HCI init (reason=108).
     (void)set_vsc_rule_locked(h4, HCI_OP_READ_DEF_ERR_DATA_REPORT, X1E_BT_VSC_ACT_SYNTH, 0x00u, kErrDataDisabled, sizeof(kErrDataDisabled));
     (void)set_vsc_rule_locked(h4, HCI_OP_WRITE_DEF_ERR_DATA_REPORT, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
-    // Broadcom BD_ADDR & SCO/PCM/WBS setup VSCs: acknowledge so HFP proceeds to standard HCI SCO.
+    // Broadcom & Sunrise BD_ADDR and SCO/PCM/WBS setup VSCs: acknowledge so init/HFP proceed to standard HCI.
     (void)set_vsc_rule_locked(h4, BCM_OP_WRITE_BD_ADDR, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
+    (void)set_vsc_rule_locked(h4, SRS_OP_WRITE_BD_ADDR, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
     (void)set_vsc_rule_locked(h4, BCM_OP_WRITE_SCO_PCM_INT, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
     (void)set_vsc_rule_locked(h4, BCM_OP_WRITE_PCM_DATA_FMT, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
     (void)set_vsc_rule_locked(h4, BCM_OP_ENABLE_WBS, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
@@ -711,9 +714,33 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                     format_hex(frame + 4, plen, 16u, hex, sizeof(hex));
                     h4_trace(h4, "TX VSC op=0x%04x len=%u [%s] PASS\n", opcode, plen, hex);
                 } else {
-                    const uint8_t st = found ? matched.status : def_st;
+                    uint8_t st = found ? matched.status : def_st;
                     const uint8_t *pl = found ? matched.payload : NULL;
-                    const size_t pl_len = found ? matched.payload_len : 0u;
+                    size_t pl_len = found ? matched.payload_len : 0u;
+                    uint8_t srs_echo[2];
+                    if (!found && opcode == SRS_OP_MUX && plen >= 2u) {
+                        // Apple Sunrise multiplexed VSC (0xFDD0): _SRS_SubOpcodeChecker requires
+                        // Command Complete payload[0..1] to echo [subopcode1, subopcode2] even on
+                        // error status, otherwise bluetoothd drops the CC and hits 16s STATUS 621 timeout.
+                        if (frame[4] == 0x01u && frame[5] == 0x17u) {
+                            // _SRS_ReadVerboseConfigVersionInfo -> chip_id=0x7923 (SRS_7923 / 0x1388) + ver=0x01.
+                            static const uint8_t kSrsVerboseCfg[5] = {0x01u, 0x17u, 0x23u, 0x79u, 0x01u};
+                            st = 0x00u;
+                            pl = kSrsVerboseCfg;
+                            pl_len = sizeof(kSrsVerboseCfg);
+                        } else if (frame[4] == 0x07u && frame[5] == 0x04u) {
+                            // _SRS_WriteWBSEnable (Sunrise equivalent of BCM 0xFC7E): acknowledge for HFP SCO.
+                            static const uint8_t kSrsWbsAck[2] = {0x07u, 0x04u};
+                            st = 0x00u;
+                            pl = kSrsWbsAck;
+                            pl_len = sizeof(kSrsWbsAck);
+                        } else {
+                            srs_echo[0] = frame[4];
+                            srs_echo[1] = frame[5];
+                            pl = srs_echo;
+                            pl_len = sizeof(srs_echo);
+                        }
+                    }
                     h4->stats.vsc_shimmed++;
                     h4->stats.last_vsc_opcode = opcode;
                     char hex[64];

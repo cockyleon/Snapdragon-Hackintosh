@@ -550,6 +550,97 @@ static void test_case11_2035_before_2036_cached_replay(void)
     CHECK(rd_le16(ctx.uart_tx.data[3] + 1u) == 0x2039u);
 }
 
+// Case 12: Apple Sunrise (chipset 0x1388 / SRS_7923) multiplexed 0xFDD0 VSCs & 0xFC1A BD_ADDR
+static void test_case12_sunrise_fdd0_vsc_shim(void)
+{
+    struct x1e_bt_h4 h4;
+    struct mock_ctx ctx;
+    init_fixture(&h4, &ctx);
+
+    // 12a. 0xFDD0 [01 17] (_SRS_ReadVerboseConfigVersionInfo) -> status=0x00 + {01 17 23 79 01}
+    const uint8_t srs_ver[6] = {0x01u, 0xD0u, 0xFDu, 0x02u, 0x01u, 0x17u};
+    x1e_bt_h4_feed_tx(&h4, srs_ver, sizeof(srs_ver));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 1u);
+    CHECK(ctx.host_rx.lens[0] == 12u);
+    const uint8_t exp_ver[12] = {
+        0x04u, 0x0Eu, 0x09u, 0x01u, 0xD0u, 0xFDu, 0x00u,
+        0x01u, 0x17u, 0x23u, 0x79u, 0x01u
+    };
+    CHECK(memcmp(ctx.host_rx.data[0], exp_ver, sizeof(exp_ver)) == 0);
+    CHECK(rd_le16(ctx.host_rx.data[0] + 9u) == 0x7923u);
+    CHECK(h4.stats.last_vsc_opcode == 0xFDD0u);
+
+    // 12b. 0xFDD0 [07 04 ...] (_SRS_WriteWBSEnable) -> status=0x00 + {07 04}
+    const uint8_t srs_wbs[9] = {0x01u, 0xD0u, 0xFDu, 0x05u, 0x07u, 0x04u, 0x01u, 0x02u, 0x00u};
+    x1e_bt_h4_feed_tx(&h4, srs_wbs, sizeof(srs_wbs));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 2u);
+    CHECK(ctx.host_rx.lens[1] == 9u);
+    const uint8_t exp_wbs[9] = {
+        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x00u, 0x07u, 0x04u
+    };
+    CHECK(memcmp(ctx.host_rx.data[1], exp_wbs, sizeof(exp_wbs)) == 0);
+
+    // 12c. 0xFC1A (_SRS_WriteBDAddr) -> status=0x00, payload=0 (non-0xFDD0 bypasses _SRS_SubOpcodeChecker)
+    const uint8_t srs_bdaddr[10] = {0x01u, 0x1Au, 0xFCu, 0x06u, 1, 2, 3, 4, 5, 6};
+    x1e_bt_h4_feed_tx(&h4, srs_bdaddr, sizeof(srs_bdaddr));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 3u);
+    CHECK(ctx.host_rx.lens[2] == 7u);
+    CHECK(rd_le16(ctx.host_rx.data[2] + 4u) == 0xFC1Au && ctx.host_rx.data[2][6] == 0x00u);
+
+    // 12d. Unmatched 0xFDD0 with plen == 2 ([01 08] ReadProprietaryLocalFeatures) -> status=0x01 + {01 08}
+    const uint8_t srs_prop[6] = {0x01u, 0xD0u, 0xFDu, 0x02u, 0x01u, 0x08u};
+    x1e_bt_h4_feed_tx(&h4, srs_prop, sizeof(srs_prop));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 4u);
+    CHECK(ctx.host_rx.lens[3] == 9u);
+    const uint8_t exp_prop[9] = {
+        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x01u, 0x01u, 0x08u
+    };
+    CHECK(memcmp(ctx.host_rx.data[3], exp_prop, sizeof(exp_prop)) == 0);
+
+    // 12e. Unmatched 0xFDD0 with plen > 2 ([04 0f aa bb cc dd] ConfigAppleExtAdvReport) -> status=0x01 + {04 0f}
+    const uint8_t srs_extadv[10] = {0x01u, 0xD0u, 0xFDu, 0x06u, 0x04u, 0x0Fu, 0xAAu, 0xBBu, 0xCCu, 0xDDu};
+    x1e_bt_h4_feed_tx(&h4, srs_extadv, sizeof(srs_extadv));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 5u);
+    CHECK(ctx.host_rx.lens[4] == 9u);
+    CHECK(ctx.host_rx.data[4][6] == 0x01u && ctx.host_rx.data[4][7] == 0x04u && ctx.host_rx.data[4][8] == 0x0Fu);
+
+    // 12f. Edge cases: 0xFDD0 with plen < 2 (plen == 0 and plen == 1) -> status=0x01, payload=0 (no OOB read)
+    const uint8_t srs_len0[4] = {0x01u, 0xD0u, 0xFDu, 0x00u};
+    const uint8_t srs_len1[5] = {0x01u, 0xD0u, 0xFDu, 0x01u, 0x01u};
+    x1e_bt_h4_feed_tx(&h4, srs_len0, sizeof(srs_len0));
+    x1e_bt_h4_feed_tx(&h4, srs_len1, sizeof(srs_len1));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 7u);
+    CHECK(ctx.host_rx.lens[5] == 7u && ctx.host_rx.data[5][6] == 0x01u);
+    CHECK(ctx.host_rx.lens[6] == 7u && ctx.host_rx.data[6][6] == 0x01u);
+
+    // 12g. Runtime debug.x1e_bt_vsc_rule precedence (default=00, explicit fdd0 synth/pass, reset)
+    CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "default=00") == 0);
+    const uint8_t srs_cid[6] = {0x01u, 0xD0u, 0xFDu, 0x02u, 0x01u, 0x13u};
+    x1e_bt_h4_feed_tx(&h4, srs_cid, sizeof(srs_cid));
+    CHECK(ctx.host_rx.count == 8u && ctx.host_rx.lens[7] == 9u);
+    CHECK(ctx.host_rx.data[7][6] == 0x00u && ctx.host_rx.data[7][7] == 0x01u && ctx.host_rx.data[7][8] == 0x13u);
+
+    CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "fdd0=00:0117227902") == 0);
+    x1e_bt_h4_feed_tx(&h4, srs_ver, sizeof(srs_ver));
+    CHECK(ctx.host_rx.count == 9u && ctx.host_rx.lens[8] == 12u);
+    CHECK(rd_le16(ctx.host_rx.data[8] + 9u) == 0x7922u && ctx.host_rx.data[8][11] == 0x02u);
+
+    CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "fdd0=pass") == 0);
+    x1e_bt_h4_feed_tx(&h4, srs_ver, sizeof(srs_ver));
+    CHECK(ctx.uart_tx.count == 1u && ctx.uart_tx.lens[0] == sizeof(srs_ver));
+    CHECK(ctx.host_rx.count == 9u);
+
+    CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "reset") == 0);
+    x1e_bt_h4_feed_tx(&h4, srs_ver, sizeof(srs_ver));
+    CHECK(ctx.host_rx.count == 10u && memcmp(ctx.host_rx.data[9], exp_ver, sizeof(exp_ver)) == 0);
+}
+
 int main(void)
 {
     test_case1_a0_passive_clamp_and_2005();
@@ -563,6 +654,7 @@ int main(void)
     test_case9_ext_adv_random_addr_tracking();
     test_case10_legacy_scan_to_ext_after_ext_adv();
     test_case11_2035_before_2036_cached_replay();
+    test_case12_sunrise_fdd0_vsc_shim();
     printf("PASS: test_bt_h4_coex (%d checks)\n", g_checks);
     return 0;
 }
