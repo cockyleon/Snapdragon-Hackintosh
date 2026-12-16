@@ -836,6 +836,75 @@ sudo sysctl -w debug.x1e_sleep_enable=0 debug.x1e_sleep_max=0
      - 第 2 次 `killall adid` 后：`seq=91 reads=1 writes=12 persisted=24 fails=0`（`writes +4 / seq +8`，`reads` 始终为 `1`）
    - `keybagd` 开机日志显示 `user uuid is already set`（keybag 未清空）；`AppleNVMeEANUC` 持有者为 `suhelperd`，`adid`（`_fpsd`）仅链接 `IOKit`（`IOServiceMatching`/`IOServiceOpen`/`IOConnectCallStructMethod`）。
 
+---
+
+## 十二、2026-12-16 第六轮修复记录（Swarm 三路二进制深挖 + Claude Opus 5.5 关键审核）与实机复测清单
+
+> 本轮由 Swarm 三路并行 worker 基于 `/mnt/macos-sys` 原版 macOS 27.3 系统二进制（`bluetoothd`、`com.apple.cmio.registerassistantservice`、`sysextd`、`adid`、`FairPlayIOKit`、`AppleS8000AESAccelerator`、`AppleVirtualPlatformXART`）完成二进制级定位与修复，并经 **Claude Opus 5.5** 重点审核（修掉 `X1ESoftwareAES` 合成密钥 bit-31 截断隐患并补齐 AES-CTR 非 16B 尾块）后重编 `kc-x1e.macho` + `kc-x1e.macho.adt`（`lp_sip0=0x803`）部署至 `/boot` ESP，并同步更新 macOS Data 卷上的 `disabled.plist`（启用 `com.apple.fairplayd`）与摄像头 userspace 源码。
+
+### 测项 ①（P0）：蓝牙 Sunrise `0xFDD0` 打通与 BT 5.0 扩展广播 / AirDrop（`f5eff89`）
+- **改动摘要**：补齐 `0xFC1A`、`0xFDD0 [01 17]`（`{01 17 23 79 01}`）、`0xFDD0 [07 04]`（HFP WBS）与所有未单独匹配 `0xFDD0`（`plen>=2`）的 2 字节 `{sub1, sub2}` 回显；311 项 ASan/UBSan 单测（clang + gcc）全过。
+```bash
+# 1. 确认 bluetoothd 已走 H4 UART、启用 BT 5.0 扩展广播，且彻底消除 STATUS 621 / reason=108 重启循环
+log show --last 5m --predicate 'process == "bluetoothd" && (eventMessage CONTAINS "transport override" || eventMessage CONTAINS "HCI Transport" || eventMessage CONTAINS "enableBTSpecAdvertisingSets" || eventMessage CONTAINS "STATUS 621" || eventMessage CONTAINS "restarting" || eventMessage CONTAINS "Server.LE.Advertise")' --style compact | tail -n 50
+
+# 2. 检查 HCI 抓包中 0xFDD0 [01 17] 返回 status=0x00 且后续已下发标准 BT 5.0 扩展广播（0x2035/0x2036/0x2037/0x2039）与扩展扫描（0x2041/0x2042）
+sysctl -b debug.x1e_bt_hci_log | grep -E "0xfdd0|0xfc1a|0x2035|0x2036|0x2037|0x2039|0x2041|0x2042|st=0x0c" | tail -n 50
+
+# 3. 实测蓝牙开关、设备配对连接（耳机/键鼠）与 AirDrop 双向发现和传输
+```
+
+### 测项 ②（P0）：摄像头 `X1ECameraHost.app` 解锁激活与 Photo Booth 出图（`c5b63b9`）
+- **改动摘要**：
+  1. `lp-sip0=2051`（`0x803`）解锁 `systemextensionsctl developer on` 与 `sysextd` SIP-off 放行路径；
+  2. 新增 `com.apple.security.application-groups = ["com.x1e.camera"]`（修复 `registerassistantservice` `verifyMatchingAppGroup:YES` 否则会报 `OSSystemExtensionErrorValidationFailed code=9`）；
+  3. 修复 `X1ECameraHost.mm` 失败时错误返回退出码 `0` 的问题。
+> **重要**：由于 `X1ECameraExtension.entitlements` 已补齐 `application-groups`（源码已同步至 macOS 盘项目目录），本轮**务必先重新执行 `build-camera-macos.sh` 与 `install-camera-macos.sh`**，再激活扩展！
+```bash
+# 1. 确认 SIP 已带 bit 0 (0x803)
+csrutil status
+nvram -p | grep -i sip || true
+sysctl kern.bootargs | grep -o 'lp-sip0=[0-9]*'
+
+# 2. 开启系统扩展开发者模式
+sudo systemextensionsctl developer on
+
+# 3. 重新编译并安装含 application-groups 权限的新版 X1ECameraHost.app
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/stage1-kc/native-camera/userspace"
+bash ./build-camera-macos.sh
+sudo bash ./install-camera-macos.sh
+
+# 4. 以当前普通登录用户身份激活扩展（不要加 sudo！）
+/Applications/X1ECameraHost.app/Contents/MacOS/X1ECameraHost --activate
+# 若提示需用户批准：前往「系统设置 → 通用 → 登录项与扩展 → 相机扩展」允许 X1ECameraHost
+
+# 5. 验收扩展状态、AVFoundation 枚举与 Photo Booth / FaceTime 实拍画面
+systemextensionsctl list
+x1e-cam-tool --list --probe
+open -a "Photo Booth"
+```
+
+### 测项 ③（P0）：iCloud 跨重启 `adid` 落盘与 `FairPlayIOKit` + `X1ESoftwareAES` + `fairplayd`（`430d0cb`）
+- **改动摘要**：KC 引入 `com.apple.driver.FairPlayIOKit`（99 kexts、0 符号冲突）、`X1ESoftwareAES` 补齐 AES-ECB（`op=2/3`）/ AES-CTR（`op=4/5`）/ `getSupportedOptions()=0x1d` / `debug.x1e_aes_status`、且已预先在 macOS Data 卷 `disabled.plist` 启用 `com.apple.fairplayd`（注册 `HostSpecialPort 17`）。
+```bash
+# 1. 检查 FairPlayIOKit、X1ESoftwareAES（ECB/CTR/errs=0，XART selector 2000 正常）、X1EEAN 与 fairplayd 状态
+ioreg -l -c com_apple_driver_FairPlayIOKit | head -n 30
+sysctl debug.x1e_aes_status debug.x1e_ean_status
+sudo launchctl print system/com.apple.fairplayd | head -n 35
+
+# 2. 检查 adid 预配是否成功且 /var/db/fpsd/adi/adi.pb 已写入真实非零字节（彻底消除 -43004）
+ls -la /var/db/fpsd/adi/ /Users/Shared/adi/
+log show --last 5m --predicate '(process == "adid" || process == "akd" || process == "fairplayd") && (eventMessage CONTAINS "Provisioning" || eventMessage CONTAINS "43004" || eventMessage CONTAINS "45061" || eventMessage CONTAINS "Anisette" || eventMessage CONTAINS "FairPlay")' --style compact | tail -n 50
+
+# 3. 验证杀掉 adid（同会话）及完整重启后均不再丢失 iCloud 登录态，且 Photos.app 真实拉取 iCloud 照片
+sudo killall adid && sleep 3 && ls -la /var/db/fpsd/adi/
+open -a Photos
+# 若 fairplayd 出现异常刷日志可随时回退禁用：sudo launchctl disable system/com.apple.fairplayd
+```
+
+### 测项 ④（P2 · 全部主力通过后）：合盖整机睡眠 S2Idle 10 秒安全实测
+沿用第十章测项 ⑥ 命令（`sudo sysctl -w debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10 && pmset sleepnow`），验完主力三项后单独执行。
+
 
 
 
