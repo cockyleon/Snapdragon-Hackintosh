@@ -312,6 +312,8 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
     __atomic_store_n(&self->fSystemSuspended, true, __ATOMIC_RELEASE);
     if (self->fTimer)
         self->fTimer->cancelTimeout();
+    if (self->fIrqSlot >= 0)
+        X1EHidIrqManager::instance().core.suspendSlot(self->fIrqSlot);
     if (self->fKeyboardStarted)
         self->fKeyboardStarted->releaseKeys();
     if (self->fDev && self->fAttention && attention(self)) {
@@ -319,17 +321,24 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
         for (int i = 0; i < 4 && attention(self); i++)
             (void)i2c_hid_step(self->fDev);
     }
+    /* Re-clear INTR_STATUS after draining in case raw status latched while draining. */
+    if (self->fIrqSlot >= 0)
+        X1EHidIrqManager::instance().core.suspendSlot(self->fIrqSlot);
     return kIOReturnSuccess;
 }
 
 IOReturn SnapI2CHIDBus::gatedPostWake(OSObject *owner, void *, void *, void *, void *)
 {
     auto *self = static_cast<SnapI2CHIDBus *>(owner);
-    __atomic_store_n(&self->fSystemSuspended, false, __ATOMIC_RELEASE);
     if (self->fDev && self->fAttention && attention(self)) {
         GeniBusLockGuard busGuard;
         for (int i = 0; i < 4 && attention(self); i++)
             (void)i2c_hid_step(self->fDev);
+    }
+    __atomic_store_n(&self->fSystemSuspended, false, __ATOMIC_RELEASE);
+    if (self->fIrqSlot >= 0) {
+        const bool canRearm = self->fIrqActive && (!self->fAttention || !attention(self));
+        (void)X1EHidIrqManager::instance().core.resumeSlot(self->fIrqSlot, ioNowUs(self), canRearm);
     }
     if (self->fTimer && !self->fStopping)
         self->fTimer->setTimeoutMS(5);

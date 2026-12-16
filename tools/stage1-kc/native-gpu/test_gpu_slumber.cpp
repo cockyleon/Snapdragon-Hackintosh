@@ -31,44 +31,54 @@ int main()
     // 1. Active rendering / ringBusy / swap / oppLock / DDR floor blocks runtime Slumber.
     {
         auto in = makeIdleInput();
-        in.idleDurationMs = 1000;
+        in.idleDurationMs = 5000;
         in.ringBusy = true;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
 
         in = makeIdleInput();
-        in.idleDurationMs = 1000;
+        in.idleDurationMs = 5000;
         in.swapActive = true;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
 
         in = makeIdleInput();
-        in.idleDurationMs = 1000;
+        in.idleDurationMs = 5000;
         in.computeActive = true;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
 
         in = makeIdleInput();
-        in.idleDurationMs = 1000;
+        in.idleDurationMs = 5000;
         in.oppLock = 1;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
 
         in = makeIdleInput();
-        in.idleDurationMs = 1000;
+        in.idleDurationMs = 5000;
         in.ddrBwFloorIdx = kDdrBwFloorBlockIdx;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
     }
 
-    // 2. Idle < 500 ms holds 300 MHz; >= 500 ms enters Slumber; displayOff enters immediately.
+    // 2. Idle < 3000 ms holds minOpp (avoids 6-12ms warm wake on short reading pauses);
+    //    >= 3000 ms enters Slumber; displayOff still enters immediately.
     {
+        static_assert(kDefaultIdleThresholdMs == 3000u, "expected 3000ms default slumber threshold");
         auto in = makeIdleInput();
-        in.idleDurationMs = 499;
+        in.idleDurationMs = 500;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
 
-        in.idleDurationMs = 500;
+        in.idleDurationMs = 2999;
+        assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
+
+        in.idleDurationMs = 3000;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kEnter);
 
         in = makeIdleInput();
         in.idleDurationMs = 10;
         in.displayOff = true;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kEnter);
+
+        assert(sanitizeIdleThresholdMs(0u) == kMinIdleThresholdMs);
+        assert(sanitizeIdleThresholdMs(500u) == 500u);
+        assert(sanitizeIdleThresholdMs(3000u) == 3000u);
+        assert(sanitizeIdleThresholdMs(99999u) == kMaxIdleThresholdMs);
     }
 
     // 3. Input pre-wake, submit wake, swap wake, compute wake, and DDR floor wake.

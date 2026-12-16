@@ -835,6 +835,10 @@ private:
     volatile uint32_t fFlipDoneSeq = 0; // copy thread: last main sequence handled
     volatile uint32_t fFlipDoneHw = 0;  // copy thread: 1 = that one was a DPU flip (wait for CTL_FLUSH), 0 = scanOut / copy
     bool fLatchPending = false, fLatchCompleting = false;
+    uint32_t fLatchSwapID = 0;          // swapID of main swap currently held for DPU latch (workloop-owned)
+    uint32_t fOnScreenSwapID = 0;       // swapID of main swap currently being scanned out on DPU (workloop-owned)
+    volatile uint64_t fLatchSwapIds = 0ULL; // atomic snapshot: (uint64_t(fOnScreenSwapID) << 32) | fLatchSwapID
+    uint64_t fWaitLatchSafeReleased = 0;    // non-blocking swap_wait calls released for retired triple-buffer frames
     uint64_t fGpuLateWork = 0;          // R2: main frames whose flip waited on GPU work submitted after swap_submit
     uint64_t fGpuFrameSkips = 0;
     uint32_t fLatchTicks = 0;
@@ -4240,6 +4244,28 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_open, CTLTYPE_INT | CTLFLAG_RD | CTL
                   nullptr, 0, x1eLidOpenSysctl, "I",
                   "X1E G-2b: Lenovo Yoga Slim 7x clamshell hall sensor GPIO 92 (1=open, 0=closed)");
 
+static int gX1ELidHidSuppress = 1;
+
+static int x1eLidHidSuppressSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1ELidHidSuppress, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val != 0 && val != 1)
+        return EINVAL;
+    __atomic_store_n(&gX1ELidHidSuppress, val, __ATOMIC_RELEASE);
+    if (val == 0) {
+        if (X1EPlatformShared *shared = x1ePlatformShared())
+            __atomic_store_n(&shared->lidClosed, 0u, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_hid_suppress, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eLidHidSuppressSysctl, "I",
+                  "Suppress internal keyboard/touchpad input while lid is physically closed (0=off escape hatch, 1=on)");
+
 static int x1eClamshellSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -4249,11 +4275,7 @@ static int x1eClamshellSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
         return err;
     if (val != 0 && val != 1)
         return EINVAL;
-    int prev = __atomic_exchange_n(&gX1EClamshellEnable, val, __ATOMIC_ACQ_REL);
-    if (prev != val && val == 0 && !x1e_sleep_enabled()) {
-        if (X1EPlatformShared *shared = x1ePlatformShared())
-            __atomic_store_n(&shared->lidClosed, 0u, __ATOMIC_RELEASE);
-    }
+    (void)__atomic_exchange_n(&gX1EClamshellEnable, val, __ATOMIC_ACQ_REL);
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_clamshell, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -4271,10 +4293,12 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
     const bool clamshellOn = (__atomic_load_n(&gX1EClamshellEnable, __ATOMIC_ACQUIRE) != 0) || x1e_sleep_enabled();
     const bool sleeping = (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u);
     const auto act = x1e_clamshell::step(gX1EClamshellState, clamshellOn, sleeping, curOpen != 0);
-    if (shared)
+    if (shared) {
+        const bool hidSup = (__atomic_load_n(&gX1ELidHidSuppress, __ATOMIC_ACQUIRE) != 0);
         __atomic_store_n(&shared->lidClosed,
-                         x1e_clamshell::isDebouncedClosed(gX1EClamshellState, clamshellOn) ? 1u : 0u,
+                         (hidSup && x1e_clamshell::isPhysicalLidClosed(gX1EClamshellState)) ? 1u : 0u,
                          __ATOMIC_RELEASE);
+    }
 
     if (act != x1e_clamshell::ClamshellAction::kNone) {
         if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
@@ -4372,12 +4396,15 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         const int lidOpen = x1eReadLidOpenRaw();
         __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
         const bool clamshellOn = (__atomic_load_n(&gX1EClamshellEnable, __ATOMIC_ACQUIRE) != 0) || x1e_sleep_enabled();
+        const bool wokeOpen = x1e_clamshell::resyncAfterWake(gX1EClamshellState, clamshellOn, lidOpen != 0);
         if (shared) {
+            const bool hidSup = (__atomic_load_n(&gX1ELidHidSuppress, __ATOMIC_ACQUIRE) != 0);
             __atomic_store_n(&shared->lidOpen, lidOpen ? 1u : 0u, __ATOMIC_RELEASE);
-            if (lidOpen)
-                __atomic_store_n(&shared->lidClosed, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&shared->lidClosed,
+                             (hidSup && x1e_clamshell::isPhysicalLidClosed(gX1EClamshellState)) ? 1u : 0u,
+                             __ATOMIC_RELEASE);
         }
-        if (x1e_clamshell::resyncAfterWake(gX1EClamshellState, clamshellOn, lidOpen != 0)) {
+        if (wokeOpen) {
             if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
                 rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened);
                 if (gX1EDisplay)
@@ -4494,10 +4521,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         uint32_t csEn = 0u;
         PE_parse_boot_argn("x1e-clamshell", &csEn, sizeof(csEn));
         __atomic_store_n(&gX1EClamshellEnable, csEn ? 1 : 0, __ATOMIC_RELEASE);
+        uint32_t lidHid = 1u;
+        PE_parse_boot_argn("x1e-lid-hid", &lidHid, sizeof(lidHid));
+        __atomic_store_n(&gX1ELidHidSuppress, lidHid ? 1 : 0, __ATOMIC_RELEASE);
         x1e_clamshell::reset(gX1EClamshellState);
     }
     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
     sysctl_register_oid(&sysctl__debug_x1e_clamshell);
+    sysctl_register_oid(&sysctl__debug_x1e_lid_hid_suppress);
     gX1ELidSysctlRegistered = true;
     (void)x1eReadLidOpenRaw();
     if (!gX1ESleepNotifier)
@@ -4902,6 +4933,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
             if (gX1ELidSysctlRegistered) {
+                sysctl_unregister_oid(&sysctl__debug_x1e_lid_hid_suppress);
                 sysctl_unregister_oid(&sysctl__debug_x1e_clamshell);
                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
                 gX1ELidSysctlRegistered = false;
@@ -5688,6 +5720,14 @@ IOReturn XnuDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned i
                 fWaitLatchReleased++;
                 return kIOReturnSuccess;
             }
+            const uint64_t ids = __atomic_load_n(&fLatchSwapIds, __ATOMIC_ACQUIRE);
+            const uint32_t latchId = static_cast<uint32_t>(ids & 0xFFFFFFFFu);
+            const uint32_t onScreenId = static_cast<uint32_t>(ids >> 32);
+            if (x1e_display_pacing::canReleaseRetiredSwapDuringLatch(swapID, latchId, onScreenId)) {
+                fWaitReleased++;
+                fWaitLatchSafeReleased++;
+                return kIOReturnSuccess;
+            }
             fWaitLatchHeld++;
         }
     }
@@ -5790,6 +5830,9 @@ IOReturn XnuDisplay::do_power_state_change_gated()
         return kIOReturnSuccess;
     if (!on) {
         if (fLatchPending) {
+            fLatchSwapID = 0u;
+            fOnScreenSwapID = 0u;
+            __atomic_store_n(&fLatchSwapIds, 0ULL, __ATOMIC_RELEASE);
             fLatchPending = false;
             __atomic_store_n(&fActiveCopySeq, 0u, __ATOMIC_RELEASE);
             fLatchCompleting = true;
@@ -5798,6 +5841,10 @@ IOReturn XnuDisplay::do_power_state_change_gated()
             swap_complete_gated();
             fCurrentSwapIsMain = false;
             fLatchCompleting = false;
+        } else {
+            fLatchSwapID = 0u;
+            fOnScreenSwapID = 0u;
+            __atomic_store_n(&fLatchSwapIds, 0ULL, __ATOMIC_RELEASE);
         }
         flushSwapInfoRing_gated();
     }
@@ -6576,7 +6623,8 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
 void XnuDisplay::program_hardware_gated()
 {
     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
-    const unsigned swapIdx = at<uint32_t>(swap, 980) % 16;
+    const uint32_t curSwapID = at<uint32_t>(swap, 980);
+    const unsigned swapIdx = curSwapID % 16;
     uint64_t &submitted = fSubmitTime[swapIdx];
     const uint64_t work = fSubmitWork[swapIdx];
     const uint64_t submittedAt = submitted;   // kept for the frame trace: the fence statistics below clear it
@@ -6703,12 +6751,26 @@ void XnuDisplay::program_hardware_gated()
             requestCopy(surface, false, work);
             if (latch) {
                 // R2: keep this swap current (the family programs no other) until the VBL tick sees its flip latched.
+                // Guard against WindowServer restart resetting swapID back to 1 while fOnScreenSwapID holds an old session's ID.
+                if (fOnScreenSwapID && curSwapID &&
+                    static_cast<uint32_t>(curSwapID - fOnScreenSwapID) >= 0x80000000u)
+                    fOnScreenSwapID = 0u;
                 fRefreshLeft = kRefreshTicks;
+                fLatchSwapID = curSwapID;
+                __atomic_store_n(&fLatchSwapIds,
+                                 (static_cast<uint64_t>(fOnScreenSwapID) << 32) | curSwapID,
+                                 __ATOMIC_RELEASE);
                 fLatchPending = true;
                 fLatchTicks = 0;
                 return;
             }
         }
+        if (curSwapID)
+            fOnScreenSwapID = curSwapID;
+        fLatchSwapID = 0u;
+        __atomic_store_n(&fLatchSwapIds,
+                         static_cast<uint64_t>(fOnScreenSwapID) << 32,
+                         __ATOMIC_RELEASE);
         fRefreshLeft = kRefreshTicks;
         fCurrentSwapIsMain = true;
         fSwapDoneTime = mach_absolute_time();
@@ -7288,9 +7350,9 @@ void XnuDisplay::publishDpuDiagProperties_gated()
                  gX1EPresentLatch, fLatchDone, fLatchHist[1], fLatchHist[2], fLatchHist[3],
                  fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork);
         setProperty("X1EPresentLatch", lb);
-        snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu relbuf=%llu",
+        snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu relbuf=%llu safeRel=%llu",
                  gX1ESwapWaitRelease, fWaitCalls, fWaitNonBlock, fWaitBusy, fWaitReleased,
-                 fWaitLatchReleased, fWaitLatchHeld, fRelbufSent);
+                 fWaitLatchReleased, fWaitLatchHeld, fRelbufSent, fWaitLatchSafeReleased);
         setProperty("X1ESwapWait", lb);
         setProperty("X1ERelbufInfoSent", fRelbufSent, 64);
         snprintf(lb, sizeof(lb), "on=%d hits=%llu misses=%llu saved=%llu",
@@ -8518,6 +8580,12 @@ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
     fLatchHist[fLatchTicks < 4 ? fLatchTicks : 3]++;
     if (fLatchTicks > fLatchMaxTicks)
         fLatchMaxTicks = fLatchTicks;
+    if (fLatchSwapID)
+        fOnScreenSwapID = fLatchSwapID;
+    fLatchSwapID = 0u;
+    __atomic_store_n(&fLatchSwapIds,
+                     static_cast<uint64_t>(fOnScreenSwapID) << 32,
+                     __ATOMIC_RELEASE);
     fLatchPending = false;
     __atomic_store_n(&fActiveCopySeq, 0u, __ATOMIC_RELEASE);
     fLatchCompleting = true;

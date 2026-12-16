@@ -15,9 +15,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
@@ -169,6 +171,7 @@ class X1ENVMeBlock : public IOBlockStorageDevice {
 
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     void free() override;
 
     IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
@@ -231,6 +234,8 @@ private:
     static void publishAfterBSD(void *arg, wait_result_t);
     static void logTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void panicFlushLog(void);
+    static IOReturn sleepWakeHandler(void *target, void *refCon, UInt32 messageType,
+                                     IOService *provider, void *messageArgument, vm_size_t argSize);
     static int eanReadSlotThunk(void *ctx, uint32_t slot, void *buf, uint32_t len);
     static int eanWriteSlotThunk(void *ctx, uint32_t slot, const void *buf, uint32_t len);
     int read_ean_slot(uint32_t slot, void *buf, uint32_t len);
@@ -243,6 +248,8 @@ private:
     uint32_t klog_seq_ = 0;
     uint32_t klog_last_pos_ = 0;
     bool klog_ready_ = false;
+    IONotifier *sleep_notifier_ = nullptr;
+    volatile uint32_t sleeping_ = 0;
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
@@ -375,8 +382,70 @@ X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
 {
     auto *self = OSDynamicCast(X1ENVMeBlock, owner);
     if (self) {
-        self->flush_klog(false);
+        if (__atomic_load_n(&self->sleeping_, __ATOMIC_ACQUIRE) == 0u) {
+            self->flush_klog(false);
+        }
         sender->setTimeoutMS(3000);
+    }
+}
+
+IOReturn
+X1ENVMeBlock::sleepWakeHandler(void *target, void *, UInt32 messageType,
+                               IOService *, void *messageArgument, vm_size_t)
+{
+    auto *self = static_cast<X1ENVMeBlock *>(target);
+    if (!self) {
+        if (messageArgument &&
+            (messageType == kIOMessageCanSystemSleep ||
+             messageType == kIOMessageSystemWillSleep ||
+             messageType == kIOMessageSystemWillPowerOn)) {
+            acknowledgeSleepWakeNotification(messageArgument);
+        }
+        return kIOReturnSuccess;
+    }
+
+    switch (messageType) {
+    case kIOMessageCanSystemSleep:
+        if (messageArgument) {
+            acknowledgeSleepWakeNotification(messageArgument);
+        }
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillSleep: {
+        // Pause periodic 3 s klog writes, persist pre-sleep klog, and issue one NVMe FLUSH
+        // under the leaf io_lock_ (all I/O is synchronous under io_lock_, so acquiring it drains
+        // any in-flight command without blocking subsequent late APFS writes).
+        __atomic_store_n(&self->sleeping_, 1u, __ATOMIC_RELEASE);
+        self->flush_klog(false);
+        if (self->write_enabled_ && self->io_lock_) {
+            IOLockLock(self->io_lock_);
+            const uint32_t csts = self->bar_.r32(kCSTS);
+            int st = -2;
+            if (csts != 0xffffffffu && !(csts & kCSTS_CFS) && (csts & kCSTS_RDY)) {
+                SQE fl = {};
+                fl.cdw0 = 0x00; // NVMe Flush
+                fl.nsid = 1;
+                st = self->submit(self->io_, fl, nullptr);
+            }
+            IOLockUnlock(self->io_lock_);
+            IOLog("[x1e-nvme] WillSleep flush rc=%d\n", st);
+        }
+        if (messageArgument) {
+            acknowledgeSleepWakeNotification(messageArgument);
+        }
+        return kIOReturnSuccess;
+    }
+    case kIOMessageSystemWillPowerOn:
+        __atomic_store_n(&self->sleeping_, 0u, __ATOMIC_RELEASE);
+        if (messageArgument) {
+            acknowledgeSleepWakeNotification(messageArgument);
+        }
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemHasPoweredOn:
+        __atomic_store_n(&self->sleeping_, 0u, __ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    default:
+        return kIOReturnSuccess;
     }
 }
 
@@ -888,6 +957,9 @@ X1ENVMeBlock::start(IOService *provider)
         return false;
     }
     setup_klog_ring();
+    if (!sleep_notifier_) {
+        sleep_notifier_ = registerPrioritySleepWakeInterest(&X1ENVMeBlock::sleepWakeHandler, this, nullptr);
+    }
     publishResource("X1ENVMeRaw", this);
 
     OSDictionary *protocol = OSDictionary::withCapacity(2);
@@ -1028,8 +1100,23 @@ X1ENVMeBlock::callPlatformFunction(const OSSymbol *functionName, bool waitForFun
 }
 
 void
+X1ENVMeBlock::stop(IOService *provider)
+{
+    if (sleep_notifier_) {
+        sleep_notifier_->remove();
+        sleep_notifier_ = nullptr;
+    }
+    __atomic_store_n(&sleeping_, 0u, __ATOMIC_RELEASE);
+    IOBlockStorageDevice::stop(provider);
+}
+
+void
 X1ENVMeBlock::free()
 {
+    if (sleep_notifier_) {
+        sleep_notifier_->remove();
+        sleep_notifier_ = nullptr;
+    }
     bounce_.release();
     prp_list_.release();
     io_.release();

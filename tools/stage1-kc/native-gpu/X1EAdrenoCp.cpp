@@ -876,7 +876,8 @@ static void ringEmit(const uint32_t *words, uint32_t count)
 }
 
 static bool ringSubmitAndWait(volatile uint32_t *gpu, volatile uint32_t *smmu,
-                              const uint32_t *words, uint32_t count, const char *label)
+                              const uint32_t *words, uint32_t count, const char *label,
+                              bool quiet = false)
 {
     uint32_t fence = static_cast<uint32_t>(++gCp.seqno);
     ringEmit(words, count);
@@ -893,14 +894,19 @@ static bool ringSubmitAndWait(volatile uint32_t *gpu, volatile uint32_t *smmu,
     __asm__ volatile("dsb sy" ::: "memory");
     gpuWr(gpu, kRegCpRbWptr, gCp.wptr[0]);
 
-    for (unsigned t = 0; t < 2000u; t++) {
+    uint32_t pollUs = 0u;
+    for (unsigned t = 0; t < 2018u; t++) {
         uint32_t done = gCp.memptrs[0].cpu[1];
         if (done == fence) {
-            IOLog("[x1e-gpu] CP[%s] FENCE=%u DONE (%u00us) rptr=%u wptr=%u RBBM=%#x\n",
-                  label, fence, t, gCp.memptrs[0].cpu[0], gCp.wptr[0], gpuRd(gpu, kRegRbbmStatus));
+            if (!quiet) {
+                IOLog("[x1e-gpu] CP[%s] FENCE=%u DONE (%uus) rptr=%u wptr=%u RBBM=%#x\n",
+                      label, fence, pollUs, gCp.memptrs[0].cpu[0], gCp.wptr[0], gpuRd(gpu, kRegRbbmStatus));
+            }
             return true;
         }
-        IODelay(100);
+        const uint32_t stepUs = (t < 20u) ? 10u : 100u;
+        IODelay(stepUs);
+        pollUs += stepUs;
     }
 
     IOLog("[x1e-gpu] CP[%s] TIMEOUT fence=%u got=%u rptr=%u hw_rptr=%u wptr=%u RBBM=%#x INT0=%#x CP_FLT=%#x CB0_FSR=%#x\n",
@@ -1111,7 +1117,8 @@ static void attachGpuIrq(volatile uint32_t *gpuVa)
 static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
                                        volatile uint32_t *smmuVa,
                                        volatile uint32_t *gmuCoreVa,
-                                       bool isRecovery)
+                                       bool isRecovery,
+                                       bool isSlumberWake = false)
 {
     // A740 / X1-85 hw_init
     gpuWr(gpuVa, kRegGbifHalt, 0); (void)gpuRd(gpuVa, kRegGbifHalt);
@@ -1135,7 +1142,7 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
         // Activate GPU-side LLCC system cache tagging (SCID=9 = LLCC_GPU) inside GX GPU MMIO.
         gpuWr(gpuVa, kRegGbifScacheCntl1, kGbifScacheCntl1Scid9);
         gpuWr(gpuVa, kRegGbifScacheCntl0, kGbifScacheCntl0Scid9);
-        if (!isRecovery) {
+        if (!isRecovery && !isSlumberWake) {
             IOLog("[x1e-gpu] LLCC GPU SCID=9 active: GBIF_SCACHE_CNTL0=%#x CNTL1=%#x\n",
                   gpuRd(gpuVa, kRegGbifScacheCntl0), gpuRd(gpuVa, kRegGbifScacheCntl1));
         }
@@ -1229,7 +1236,7 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
         static_cast<uint32_t>(kIovaPwrup >> 32),
         1u << 31,
     };
-    if (!ringSubmitAndWait(gpuVa, smmuVa, cpInit, 10u, isRecovery ? "REC_ME_INIT" : "ME_INIT"))
+    if (!ringSubmitAndWait(gpuVa, smmuVa, cpInit, 10u, isRecovery ? "REC_ME_INIT" : "ME_INIT", isSlumberWake))
         return false;
 
     // Submit real hardware CP_MEM_WRITE (0x3d) into scratch buffer!
@@ -1242,12 +1249,14 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
         static_cast<uint32_t>(kIovaScratch >> 32),
         magic,
     };
-    if (!ringSubmitAndWait(gpuVa, smmuVa, wrCmd, 4u, isRecovery ? "REC_MEM_WRITE" : "MEM_WRITE"))
+    if (!ringSubmitAndWait(gpuVa, smmuVa, wrCmd, 4u, isRecovery ? "REC_MEM_WRITE" : "MEM_WRITE", isSlumberWake))
         return false;
 
     uint32_t got = gCp.scratch.cpu[0];
-    IOLog("[x1e-gpu] *** GPU HARDWARE PM4 EXECUTION (%s): scratch=%#x (expect %#x -> %s) ***\n",
-          isRecovery ? "RECOVERY" : "BOOT", got, magic, (got == magic) ? "MATCH!" : "MISMATCH");
+    if (!isSlumberWake || got != magic) {
+        IOLog("[x1e-gpu] *** GPU HARDWARE PM4 EXECUTION (%s): scratch=%#x (expect %#x -> %s) ***\n",
+              isRecovery ? "RECOVERY" : (isSlumberWake ? "SLUMBER_WAKE" : "BOOT"), got, magic, (got == magic) ? "MATCH!" : "MISMATCH");
+    }
     return (got == magic);
 }
 
@@ -1397,7 +1406,7 @@ static bool wakeFromSlumberLocked()
 
     const uint64_t tWakeStartUs = nowUs();
     bool coldFallback = false;
-    if (!x1eGmuPowerUpFromSlumber(6u, &coldFallback)) {
+    if (!x1eGmuPowerUpFromSlumber(7u, &coldFallback)) {
         __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
@@ -1405,10 +1414,10 @@ static bool wakeFromSlumberLocked()
     const uint64_t curSeq = gCp.seqno;
     const uint32_t curSeq32 = static_cast<uint32_t>(curSeq);
 
-    bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, false);
+    bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, false, true);
     if (ok && gCp.zapLoaded) {
         uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
-        ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0");
+        ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0", true);
     }
     if (!ok) {
         IOLog("[x1e-gpu] Slumber wake CP/Ring init FAILED\n");
@@ -1442,7 +1451,7 @@ static bool wakeFromSlumberLocked()
                 static_cast<uint32_t>(post0), static_cast<uint32_t>(post0 >> 32), 11u | (3u << 20),
                 pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,
             };
-            ringSubmitAndWait(gpu, smmu, primeRing0, 22u, "SLUMBER_PREEMPT_PRIME");
+            ringSubmitAndWait(gpu, smmu, primeRing0, 22u, "SLUMBER_PREEMPT_PRIME", true);
             initPreemptPagesLocked();
         }
         gCp.preempt.reset(0u, true);

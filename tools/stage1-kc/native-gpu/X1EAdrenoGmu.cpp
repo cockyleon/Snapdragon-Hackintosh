@@ -589,8 +589,9 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
     // Ring HOST2GMU doorbell bit 0
     gmuWr(gGmu.gmuCore.va, kHost2GmuIntrSet, 1u);
 
-    // Poll response queue for matching ACK (up to 100 ms, matching UniXNU GpuPowerProbe)
-    for (unsigned t = 0; t < 1000u; t++) {
+    // Poll response queue for matching ACK (up to ~100 ms; 10us fast-poll for first 20 iterations)
+    uint32_t pollUs = 0u;
+    for (unsigned t = 0; t < 1018u; t++) {
         drainDbg();
         uint32_t ridx = qRsp->read_index;
         uint32_t rwidx = qRsp->write_index;
@@ -608,8 +609,8 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
             if (rId != 100u /* HFI_F2H_MSG_ERROR */ && retHdr == hdrWord) {
                 gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 1u);
                 if (verbose || errCode != 0) {
-                    IOLog("[x1e-gpu] HFI[%s] ACK ok (id=%u seq=%u err=%#x time=%u00us)\n",
-                          label, rId, seq, errCode, t);
+                    IOLog("[x1e-gpu] HFI[%s] ACK ok (id=%u seq=%u err=%#x time=%uus)\n",
+                          label, rId, seq, errCode, pollUs);
                 }
                 if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
                 return errCode == 0;
@@ -618,7 +619,9 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
                 IOLog("[x1e-gpu] HFI[%s] ERROR msg code=%#x\n", label, retHdr);
             }
         }
-        IODelay(100);
+        const uint32_t stepUs = (t < 20u) ? 10u : 100u;
+        IODelay(stepUs);
+        pollUs += stepUs;
     }
 
     uint32_t ao = gmuRd(gGmu.gmuCore.va, kGmuAoHostIntrStatus);
@@ -715,20 +718,21 @@ static bool bootGmuCm3AndHfi(bool reloadFirmware, bool verbose)
     // Release Cortex-M3 from reset!
     gmuWr(gGmu.gmuCore.va, kGmuCm3SysReset, 0u);
 
-    // Poll CM3_FW_INIT_RESULT (up to 50 ms)
+    // Poll CM3_FW_INIT_RESULT (up to ~50 ms; 10us fast-poll for first 20 iterations)
     uint32_t mask = (fwVer <= 0x20010004u) ? 0xFFFFFFFFu : 0x1FFu;
     uint32_t expect = (fwVer <= 0x20010004u) ? 0xBABEFACEu : 0x100u;
     uint32_t initRes = 0;
     bool fwReady = false;
     unsigned elapsedUs = 0;
-    for (unsigned i = 0; i < 500u; i++) {
+    for (unsigned i = 0; i < 518u; i++) {
         initRes = gmuRd(gGmu.gmuCore.va, kGmuCm3FwInitResult);
         if ((initRes & mask) == expect) {
             fwReady = true;
-            elapsedUs = i * 100u;
             break;
         }
-        IODelay(100);
+        const unsigned stepUs = (i < 20u) ? 10u : 100u;
+        IODelay(stepUs);
+        elapsedUs += stepUs;
     }
     if (verbose || !fwReady) {
         uint32_t smmuFsr = rd32(gGmu.smmu.va, 0x21000u + 0x58u); // CB1 FSR
@@ -743,18 +747,20 @@ static bool bootGmuCm3AndHfi(bool reloadFirmware, bool verbose)
         return false;
     }
 
-    // Start HFI controller
+    // Start HFI controller (10us fast-poll for first 20 iterations)
     gmuWr(gGmu.gmuCore.va, kGmuHfiCtrlInit, 1u);
     uint32_t hfiStat = 0;
     bool hfiReady = false;
-    for (unsigned i = 0; i < 500u; i++) {
+    elapsedUs = 0;
+    for (unsigned i = 0; i < 518u; i++) {
         hfiStat = gmuRd(gGmu.gmuCore.va, kGmuHfiCtrlStatus);
         if (hfiStat & 1u) {
             hfiReady = true;
-            elapsedUs = i * 100u;
             break;
         }
-        IODelay(100);
+        const unsigned stepUs = (i < 20u) ? 10u : 100u;
+        IODelay(stepUs);
+        elapsedUs += stepUs;
     }
     if (verbose || !hfiReady) {
         IOLog("[x1e-gpu] GMU HFI ctrl: %s (%u us) STATUS=%#x\n",
@@ -1126,15 +1132,16 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
     gmuWr(gGmu.gmuCore.va, kHost2GmuIntrSet, 1u << 30);
     bool oobAck = false;
     unsigned elapsedUs = 0;
-    for (unsigned i = 0; i < 500u; i++) {
+    for (unsigned i = 0; i < 518u; i++) {
         uint32_t g2h = gmuRd(gGmu.gmuCore.va, kGmu2HostIntrInfo);
         if (g2h & (1u << 31)) {
             gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 1u << 31);
             oobAck = true;
-            elapsedUs = i * 100u;
             break;
         }
-        IODelay(100);
+        const unsigned stepUs = (i < 20u) ? 10u : 100u;
+        IODelay(stepUs);
+        elapsedUs += stepUs;
     }
 
     uint32_t gxAfter = rd32(gpuccVa, kCcGxGdscr);
@@ -1235,9 +1242,9 @@ static void gpuDcvsThread(void *, wait_result_t)
     const uint32_t initAllowedMax = computeMaxAllowedOpp();
     uint32_t minOpp = (__atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE) > 0) ? 1u : 2u; // G-2a: default 390 MHz (2) when Slumber disabled
     uint32_t maxOpp = initAllowedMax;
-    uint32_t wakeOpp = 6u; // 800 MHz wake boost target
+    uint32_t wakeOpp = 7u; // 925 MHz (bw=7, ACV=0) wake boost target
     uint32_t targetPct = static_cast<uint32_t>(__atomic_load_n(&gX1EGpuDcvsTarget, __ATOMIC_RELAXED)); // 35%: responsive UI ramp with smooth 4-tier ladder
-    uint32_t swapFloorOpp = static_cast<uint32_t>(__atomic_load_n(&gX1EGpuDcvsSwapOpp, __ATOMIC_RELAXED)); // 3 (550 MHz) floor during passive desktop swaps
+    uint32_t swapFloorOpp = static_cast<uint32_t>(__atomic_load_n(&gX1EGpuDcvsSwapOpp, __ATOMIC_RELAXED)); // 5 (744 MHz, bw=5, ACV=0) floor during active desktop swaps
     PE_parse_boot_argn("x1e-gpu-dcvs-min", &minOpp, sizeof(minOpp));
     PE_parse_boot_argn("x1e-gpu-dcvs-max", &maxOpp, sizeof(maxOpp));
     PE_parse_boot_argn("x1e-gpu-dcvs-target", &targetPct, sizeof(targetPct));
@@ -1371,7 +1378,7 @@ static void gpuDcvsThread(void *, wait_result_t)
                 } else {
                     uint64_t inputAgeNs = 0ULL;
                     absolutetime_to_nanoseconds(now - lastIn, &inputAgeNs);
-                    inputActive = (inputAgeNs <= 250000000ULL);
+                    inputActive = (inputAgeNs <= 450000000ULL);
                 }
             }
         }
@@ -1481,7 +1488,7 @@ static void gpuDcvsThread(void *, wait_result_t)
             static_cast<uint32_t>(rtTarget),
             static_cast<uint32_t>(rtSwapOpp),
             static_cast<uint32_t>(rtLock),
-            80000000ULL,  // 80 ms swap hold (fast drop to 300 MHz after animation ends)
+            150000000ULL, // 150 ms swap hold (covers full 90 Hz UI transitions before dropping to idle floor)
             60000000ULL,  // 60 ms idle floor
             50000000ULL   // 50 ms wake boost
         };
@@ -1578,12 +1585,12 @@ static void gpuDcvsThread(void *, wait_result_t)
 
 volatile int32_t gX1EGpuOppLock = 0;
 volatile int32_t gX1EGpuDcvsTarget = 35;
-volatile int32_t gX1EGpuDcvsSwapOpp = 3;
-volatile int32_t gX1EGpuAnimOpp = 5;
+volatile int32_t gX1EGpuDcvsSwapOpp = 5;
+volatile int32_t gX1EGpuAnimOpp = 7;
 volatile int32_t gX1EGpuComputeBoost = 0;
 volatile int32_t gX1EDdrBwFloor = 1;
 volatile int32_t gX1EGpuSlumberMode = 1;
-volatile int32_t gX1EGpuSlumberMs = 500;
+volatile int32_t gX1EGpuSlumberMs = 3000;
 volatile int32_t gX1EGpuOcMaxOpp = 0;
 
 uint32_t x1eGmuGetMaxAllowedOpp()
@@ -1761,7 +1768,7 @@ void x1eGmuStartDcvs()
     uint32_t ddrFloorArg = 1u;
     PE_parse_boot_argn("x1e-ddr-bw-floor", &ddrFloorArg, sizeof(ddrFloorArg));
     __atomic_store_n(&gX1EDdrBwFloor, ddrFloorArg ? 1 : 0, __ATOMIC_RELEASE);
-    uint32_t animOppArg = static_cast<uint32_t>(__atomic_load_n(&gX1EGpuAnimOpp, __ATOMIC_RELAXED)); // 5 (744 MHz, bw=5, ACV=0)
+    uint32_t animOppArg = static_cast<uint32_t>(__atomic_load_n(&gX1EGpuAnimOpp, __ATOMIC_RELAXED)); // 7 (925 MHz, bw=7, ACV=0)
     PE_parse_boot_argn("x1e-gpu-anim-opp", &animOppArg, sizeof(animOppArg));
     if (animOppArg > maxAllowed) animOppArg = maxAllowed;
     __atomic_store_n(&gX1EGpuAnimOpp, static_cast<int32_t>(animOppArg), __ATOMIC_RELEASE);

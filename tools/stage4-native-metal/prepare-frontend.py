@@ -711,6 +711,29 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
         }
     }"""
     text = replace_once(text, old_bga, new_bga)
+    # Relax G4e Sidecar UBWC 4.0 scanout FourCC check: macOS 27.3 WindowServer main 2944x1840
+    # scanout IOSurface uses '&BGA' (0x26424741) in addition to 'BGRA' (0x42475241).
+    old_ubwc_fourcc = """            IOSurfaceGetWidth(iosurface) == 2944u && IOSurfaceGetHeight(iosurface) == 1840u &&
+            surfFourCC == 0x42475241u /* 'BGRA' */ &&
+            (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB)) {"""
+    new_ubwc_fourcc = """            IOSurfaceGetWidth(iosurface) == 2944u && IOSurfaceGetHeight(iosurface) == 1840u &&
+            (surfFourCC == 0x42475241u /* 'BGRA' */ || surfFourCC == 0x26424741u /* '&BGA' */) &&
+            (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB)) {"""
+    text = replace_once(text, old_ubwc_fourcc, new_ubwc_fourcc)
+    # 64x thread_local throttle for x1e_ws_async_commit check to avoid per-commit clock_gettime traps.
+    old_ws_async_clk = """            static std::atomic<uint64_t> sWsAsyncLastCheckNs{0ULL};
+            static std::atomic<uint32_t> sWsAsyncMode{0u};
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const uint64_t lastNs = sWsAsyncLastCheckNs.load(std::memory_order_relaxed);
+            if (lastNs == 0ULL || (nowNs - lastNs) >= 2000000000ULL) {"""
+    new_ws_async_clk = """            static std::atomic<uint64_t> sWsAsyncLastCheckNs{0ULL};
+            static std::atomic<uint32_t> sWsAsyncMode{0u};
+            static thread_local uint32_t sWsAsyncTick = 0u;
+            const uint64_t lastNs = sWsAsyncLastCheckNs.load(std::memory_order_relaxed);
+            const uint64_t nowNs = (lastNs == 0ULL || (sWsAsyncTick++ & 63u) == 0u)
+                ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : lastNs;
+            if (lastNs == 0ULL || (nowNs - lastNs) >= 2000000000ULL) {"""
+    text = replace_once(text, old_ws_async_clk, new_ws_async_clk)
     old_desc_fmt = "    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);"
     new_desc_fmt = "    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)x1e_xr10_remap_pixel_format(desc.pixelFormat));"
     if text.count(old_desc_fmt) < 1:

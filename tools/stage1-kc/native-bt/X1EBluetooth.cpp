@@ -15,9 +15,11 @@
 #endif
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/libkern.h>
@@ -138,6 +140,15 @@ struct BtState {
     uint32_t irqWindowCount = 0;
     uint32_t workerPending = 0;
     uint32_t lastOpenGen = 0;
+
+    // S2Idle sleep/wake quiesce state
+    volatile uint32_t b2LoopActive = 0;
+    volatile uint32_t sleepRequested = 0;
+    volatile uint32_t workerParked = 0;
+    IONotifier *sleepNotifier = nullptr;
+    uint64_t sleepEntries = 0;
+    uint64_t sleepWakes = 0;
+    uint64_t sleepParkTimeouts = 0;
 
     // Backpressure staging for host RX frames when /dev/cu.BLTH FIFO is temporarily full
     uint8_t hostPending[kHostPendingMax];
@@ -313,17 +324,20 @@ void wakeWorker()
 
 void btTtyWakeCb(void *)
 {
-    wakeWorker();
+    if (!__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE))
+        wakeWorker();
 }
 
 void btTtyOpenCb(void *, uint32_t)
 {
-    wakeWorker();
+    if (!__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE))
+        wakeWorker();
 }
 
 void btCoexNotifyCb(uint32_t)
 {
-    wakeWorker();
+    if (!__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE))
+        wakeWorker();
 }
 
 void btUartIrq(void *)
@@ -348,7 +362,66 @@ void btUartIrq(void *)
         __atomic_store_n(&gBt.irqStormFallback, true, __ATOMIC_RELEASE);
     }
 
-    wakeWorker();
+    if (!__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE))
+        wakeWorker();
+}
+
+void btResumeFromSleep()
+{
+    if (__atomic_exchange_n(&gBt.sleepRequested, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        __atomic_add_fetch(&gBt.sleepWakes, 1ULL, __ATOMIC_RELAXED);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gBt.sleepRequested)));
+        wakeWorker();
+    }
+}
+
+IOReturn btSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
+                            void *messageArgument, vm_size_t)
+{
+    switch (messageType) {
+    case kIOMessageCanSystemSleep:
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillSleep: {
+        __atomic_store_n(&gBt.sleepRequested, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gBt.sleepEntries, 1ULL, __ATOMIC_RELAXED);
+        wakeWorker();
+        bool canTouchGeni = true;
+        if (__atomic_load_n(&gBt.b2LoopActive, __ATOMIC_ACQUIRE) != 0u) {
+            bool parked = false;
+            for (int i = 0; i < 200; i++) {
+                if (__atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE) != 0u) {
+                    parked = true;
+                    break;
+                }
+                IOSleep(1);
+            }
+            if (!parked) {
+                __atomic_add_fetch(&gBt.sleepParkTimeouts, 1ULL, __ATOMIC_RELAXED);
+                // Avoid concurrent RMW on GENI registers while worker is still active;
+                // worker disables RX IRQ itself as soon as it reaches the park point.
+                canTouchGeni = false;
+            }
+        }
+        if (canTouchGeni && gBt.se6.va && gBt.uart.initialized)
+            x1e_geni_uart_set_rx_irq(&gBt.uart, false);
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
+    }
+    case kIOMessageSystemWillPowerOn:
+        btResumeFromSleep();
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemHasPoweredOn:
+        btResumeFromSleep();
+        return kIOReturnSuccess;
+    default:
+        return kIOReturnSuccess;
+    }
 }
 
 int h4EmitToUart(void *, const uint8_t *data, size_t len)
@@ -610,7 +683,24 @@ void runB2Loop()
     uint8_t rxChunk[512];
     uint8_t txChunk[512];
 
+    __atomic_store_n(&gBt.b2LoopActive, 1u, __ATOMIC_RELEASE);
+
     for (;;) {
+        if (__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE) != 0u) {
+            x1e_geni_uart_set_rx_irq(&gBt.uart, false);
+            __atomic_store_n(&gBt.workerParked, 1u, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE) != 0u) {
+                assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gBt.sleepRequested)), THREAD_UNINT);
+                if (__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE) == 0u) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                    break;
+                }
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+            __atomic_store_n(&gBt.workerParked, 0u, __ATOMIC_RELEASE);
+            continue;
+        }
+
         bool didWork = false;
 
         if (X1EPlatformShared *shared = x1ePlatformShared()) {
@@ -659,6 +749,9 @@ void runB2Loop()
         flushPendingHostRx();
 
         if (didWork)
+            continue;
+
+        if (__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE) != 0u)
             continue;
 
         if (gBt.irqAttached && !__atomic_load_n(&gBt.irqStormFallback, __ATOMIC_ACQUIRE)) {
@@ -896,7 +989,8 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "le_scan: reports=%u unique=%u hw_err=%u ibs_skip=%u\n"
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
-        "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n",
+        "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n"
+        "sleep: req=%u parked=%u entries=%llu wakes=%llu timeouts=%llu\n",
         gBt.mode, gBt.status, gBt.lastError, gBt.loopbackErr, gBt.uart.baud, gBt.radioPublished ? 1u : 0u,
         gBt.gpll0Vote, gBt.vote2Before, gBt.vote2After,
         gBt.qupHwVer, gBt.seFwRev, (gBt.seFwRev >> 8) & 0xFFu, gBt.geniIos,
@@ -930,7 +1024,12 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.h4.coex_enabled ? 1u : 0u, gBt.h4.coex_2g_active ? 1u : 0u,
         gBt.h4.stats.coex_scan_clamped, gBt.h4.stats.coex_reconfigs,
         gBt.h4.stats.last_scan_int_eff, gBt.h4.stats.last_scan_win_eff,
-        gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw);
+        gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw,
+        __atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gBt.sleepEntries, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBt.sleepWakes, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBt.sleepParkTimeouts, __ATOMIC_RELAXED));
     if (n < 0)
         n = 0;
     if (static_cast<size_t>(n) > sizeof(buf))
@@ -990,6 +1089,9 @@ public:
             x1e_bt_tty_init(btTtyWakeCb, btTtyOpenCb, btlogC, nullptr);
         }
 
+        if (gBt.mode >= 2 && !gBt.sleepNotifier)
+            gBt.sleepNotifier = registerPrioritySleepWakeInterest(btSleepWakeHandler, nullptr, nullptr);
+
         thread_t th = THREAD_NULL;
         if (kernel_thread_start(workerThread, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL)
             thread_deallocate(th);
@@ -997,6 +1099,25 @@ public:
             x1ebt_log("failed to start worker thread\n");
 
         return true;
+    }
+
+    void stop(IOService *provider) override
+    {
+        if (gBt.sleepNotifier) {
+            gBt.sleepNotifier->remove();
+            gBt.sleepNotifier = nullptr;
+        }
+        btResumeFromSleep();
+        IOService::stop(provider);
+    }
+
+    void free() override
+    {
+        if (gBt.sleepNotifier) {
+            gBt.sleepNotifier->remove();
+            gBt.sleepNotifier = nullptr;
+        }
+        IOService::free();
     }
 };
 

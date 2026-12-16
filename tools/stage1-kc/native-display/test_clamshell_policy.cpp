@@ -26,6 +26,8 @@ int main()
         X1EClamshellState s;
         reset(s);
         CHECK(!s.published);
+        CHECK(!s.physInitialized);
+        CHECK(!isPhysicalLidClosed(s));
         CHECK(!isDebouncedClosed(s, true));
         CHECK(!isDebouncedClosed(s, false));
     }
@@ -121,6 +123,74 @@ int main()
         CHECK(step(s, true, false, false) == ClamshellAction::kClosed);
         CHECK(!resyncAfterWake(s, true, false));
         CHECK(isDebouncedClosed(s, true));
+        CHECK(isPhysicalLidClosed(s));
+    }
+
+    // 6. Decoupled physical lid tracking: with enabled=false (userspace x1e-lidd mode),
+    //    no IOPMrootDomain actions are emitted, yet isPhysicalLidClosed() debounces accurately.
+    {
+        X1EClamshellState s;
+        reset(s);
+        // First sample open -> physInitialized=true, open, kNone.
+        CHECK(step(s, false, false, true) == ClamshellAction::kNone);
+        CHECK(!s.published);
+        CHECK(s.physInitialized);
+        CHECK(!isPhysicalLidClosed(s));
+        CHECK(!isDebouncedClosed(s, false));
+
+        // 2-tick close glitch rejected.
+        CHECK(step(s, false, false, false) == ClamshellAction::kNone);
+        CHECK(step(s, false, false, false) == ClamshellAction::kNone);
+        CHECK(!isPhysicalLidClosed(s));
+        CHECK(step(s, false, false, true) == ClamshellAction::kNone);
+        CHECK(!isPhysicalLidClosed(s));
+
+        // 3 consecutive closed ticks -> physical lid closed, still no IOPMrootDomain event.
+        CHECK(step(s, false, false, false) == ClamshellAction::kNone);
+        CHECK(step(s, false, false, false) == ClamshellAction::kNone);
+        CHECK(step(s, false, false, false) == ClamshellAction::kNone);
+        CHECK(isPhysicalLidClosed(s));
+        CHECK(!s.published);
+        CHECK(!isDebouncedClosed(s, false));
+
+        // 2-tick open glitch rejected.
+        CHECK(step(s, false, false, true) == ClamshellAction::kNone);
+        CHECK(step(s, false, false, true) == ClamshellAction::kNone);
+        CHECK(isPhysicalLidClosed(s));
+        CHECK(step(s, false, false, false) == ClamshellAction::kNone);
+        CHECK(isPhysicalLidClosed(s));
+
+        // 3 consecutive open ticks -> physical lid open.
+        CHECK(step(s, false, false, true) == ClamshellAction::kNone);
+        CHECK(step(s, false, false, true) == ClamshellAction::kNone);
+        CHECK(step(s, false, false, true) == ClamshellAction::kNone);
+        CHECK(!isPhysicalLidClosed(s));
+    }
+
+    // 7. Disabling IOPMrootDomain reporting while lid is closed preserves physical closed state
+    //    (zero momentary HID leak), and resyncAfterWake with enabled=false updates physical state.
+    {
+        X1EClamshellState s;
+        reset(s);
+        CHECK(step(s, true, false, false) == ClamshellAction::kInitClosed);
+        CHECK(isPhysicalLidClosed(s));
+
+        // Dynamic toggle 1 -> 0 while closed emits kDisabled once, clears published, keeps phys closed.
+        CHECK(step(s, false, false, false) == ClamshellAction::kDisabled);
+        CHECK(!s.published);
+        CHECK(!isDebouncedClosed(s, false));
+        CHECK(isPhysicalLidClosed(s));
+
+        // System sleep pauses physical transitions too.
+        CHECK(step(s, false, true, true) == ClamshellAction::kNone);
+        CHECK(step(s, false, true, true) == ClamshellAction::kNone);
+        CHECK(step(s, false, true, true) == ClamshellAction::kNone);
+        CHECK(isPhysicalLidClosed(s));
+
+        // Post-wake resync while enabled=false updates physical state to open, returns false.
+        CHECK(!resyncAfterWake(s, false, true));
+        CHECK(!isPhysicalLidClosed(s));
+        CHECK(!s.published);
     }
 
     if (gFailures != 0) {

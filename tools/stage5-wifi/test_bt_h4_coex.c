@@ -550,14 +550,15 @@ static void test_case11_2035_before_2036_cached_replay(void)
     CHECK(rd_le16(ctx.uart_tx.data[3] + 1u) == 0x2039u);
 }
 
-// Case 12: Apple Sunrise (chipset 0x1388 / SRS_7923) multiplexed 0xFDD0 VSCs & 0xFC1A BD_ADDR
+// Case 12: Apple Sunrise multiplexed 0xFDD0 VSCs (BCM_4355 via 0x85) & 0xFC1A BD_ADDR
 static void test_case12_sunrise_fdd0_vsc_shim(void)
 {
     struct x1e_bt_h4 h4;
     struct mock_ctx ctx;
     init_fixture(&h4, &ctx);
 
-    // 12a. 0xFDD0 [01 17] (_SRS_ReadVerboseConfigVersionInfo) -> status=0x00 + {01 17 23 79 01}
+    // 12a. 0xFDD0 [01 17] (_SRS_ReadVerboseConfigVersionInfo) -> status=0x00 + {01 17 85 79 01}
+    //      bluetoothd callback 0x100195b08 reads b[0]=0x85 -> chipset 0x0e (BCM_4355).
     const uint8_t srs_ver[6] = {0x01u, 0xD0u, 0xFDu, 0x02u, 0x01u, 0x17u};
     x1e_bt_h4_feed_tx(&h4, srs_ver, sizeof(srs_ver));
     CHECK(ctx.uart_tx.count == 0u);
@@ -565,10 +566,12 @@ static void test_case12_sunrise_fdd0_vsc_shim(void)
     CHECK(ctx.host_rx.lens[0] == 12u);
     const uint8_t exp_ver[12] = {
         0x04u, 0x0Eu, 0x09u, 0x01u, 0xD0u, 0xFDu, 0x00u,
-        0x01u, 0x17u, 0x23u, 0x79u, 0x01u
+        0x01u, 0x17u, 0x85u, 0x79u, 0x01u
     };
     CHECK(memcmp(ctx.host_rx.data[0], exp_ver, sizeof(exp_ver)) == 0);
-    CHECK(rd_le16(ctx.host_rx.data[0] + 9u) == 0x7923u);
+    CHECK(ctx.host_rx.data[0][9] == 0x85u);
+    CHECK(rd_le16(ctx.host_rx.data[0] + 9u) == 0x7985u);
+    CHECK(ctx.host_rx.data[0][11] == 0x01u);
     CHECK(h4.stats.last_vsc_opcode == 0xFDD0u);
 
     // 12b. 0xFDD0 [07 04 ...] (_SRS_WriteWBSEnable) -> status=0x00 + {07 04}
@@ -609,36 +612,67 @@ static void test_case12_sunrise_fdd0_vsc_shim(void)
     CHECK(ctx.host_rx.lens[4] == 9u);
     CHECK(ctx.host_rx.data[4][6] == 0x01u && ctx.host_rx.data[4][7] == 0x04u && ctx.host_rx.data[4][8] == 0x0Fu);
 
-    // 12f. Edge cases: 0xFDD0 with plen < 2 (plen == 0 and plen == 1) -> status=0x01, payload=0 (no OOB read)
+    // 12f. Real-machine post-init Sunrise VSCs observed after BCM_4355 (0x85) match:
+    //      [06 17] (_SRS_WriteLELocalSupportedFeatures, len=11) &
+    //      [06 01] (_SRS_LEAddIrk / BD_VSC_LE_META_ADD_IRK_TO_LIST, len=25)
+    //      Both use _SRS_GenericEventParser (0x1000a6a38) and require exact 2-byte subopcode echo.
+    const uint8_t srs_le_feat[15] = {
+        0x01u, 0xD0u, 0xFDu, 11u,
+        0x06u, 0x17u, 0x01u, 0xFFu, 0xF9u, 0x01u, 0xFFu, 0xF9u, 0x00u, 0x00u, 0x00u
+    };
+    x1e_bt_h4_feed_tx(&h4, srs_le_feat, sizeof(srs_le_feat));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 6u);
+    CHECK(ctx.host_rx.lens[5] == 9u);
+    const uint8_t exp_le_feat[9] = {
+        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x01u, 0x06u, 0x17u
+    };
+    CHECK(memcmp(ctx.host_rx.data[5], exp_le_feat, sizeof(exp_le_feat)) == 0);
+
+    const uint8_t srs_add_irk[29] = {
+        0x01u, 0xD0u, 0xFDu, 25u,
+        0x06u, 0x01u, 0xB5u, 0x9Eu, 0x58u, 0xBBu, 0x81u, 0xFBu, 0xDBu, 0x3Du, 0x96u, 0x71u,
+        0x5Au, 0x29u, 0x30u, 0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u, 0x00u
+    };
+    x1e_bt_h4_feed_tx(&h4, srs_add_irk, sizeof(srs_add_irk));
+    CHECK(ctx.uart_tx.count == 0u);
+    CHECK(ctx.host_rx.count == 7u);
+    CHECK(ctx.host_rx.lens[6] == 9u);
+    const uint8_t exp_add_irk[9] = {
+        0x04u, 0x0Eu, 0x06u, 0x01u, 0xD0u, 0xFDu, 0x01u, 0x06u, 0x01u
+    };
+    CHECK(memcmp(ctx.host_rx.data[6], exp_add_irk, sizeof(exp_add_irk)) == 0);
+
+    // 12g. Edge cases: 0xFDD0 with plen < 2 (plen == 0 and plen == 1) -> status=0x01, payload=0 (no OOB read)
     const uint8_t srs_len0[4] = {0x01u, 0xD0u, 0xFDu, 0x00u};
     const uint8_t srs_len1[5] = {0x01u, 0xD0u, 0xFDu, 0x01u, 0x01u};
     x1e_bt_h4_feed_tx(&h4, srs_len0, sizeof(srs_len0));
     x1e_bt_h4_feed_tx(&h4, srs_len1, sizeof(srs_len1));
     CHECK(ctx.uart_tx.count == 0u);
-    CHECK(ctx.host_rx.count == 7u);
-    CHECK(ctx.host_rx.lens[5] == 7u && ctx.host_rx.data[5][6] == 0x01u);
-    CHECK(ctx.host_rx.lens[6] == 7u && ctx.host_rx.data[6][6] == 0x01u);
+    CHECK(ctx.host_rx.count == 9u);
+    CHECK(ctx.host_rx.lens[7] == 7u && ctx.host_rx.data[7][6] == 0x01u);
+    CHECK(ctx.host_rx.lens[8] == 7u && ctx.host_rx.data[8][6] == 0x01u);
 
-    // 12g. Runtime debug.x1e_bt_vsc_rule precedence (default=00, explicit fdd0 synth/pass, reset)
+    // 12h. Runtime debug.x1e_bt_vsc_rule precedence (default=00, explicit fdd0 synth/pass, reset)
     CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "default=00") == 0);
     const uint8_t srs_cid[6] = {0x01u, 0xD0u, 0xFDu, 0x02u, 0x01u, 0x13u};
     x1e_bt_h4_feed_tx(&h4, srs_cid, sizeof(srs_cid));
-    CHECK(ctx.host_rx.count == 8u && ctx.host_rx.lens[7] == 9u);
-    CHECK(ctx.host_rx.data[7][6] == 0x00u && ctx.host_rx.data[7][7] == 0x01u && ctx.host_rx.data[7][8] == 0x13u);
+    CHECK(ctx.host_rx.count == 10u && ctx.host_rx.lens[9] == 9u);
+    CHECK(ctx.host_rx.data[9][6] == 0x00u && ctx.host_rx.data[9][7] == 0x01u && ctx.host_rx.data[9][8] == 0x13u);
 
-    CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "fdd0=00:0117227902") == 0);
+    CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "fdd0=00:0117b87902") == 0);
     x1e_bt_h4_feed_tx(&h4, srs_ver, sizeof(srs_ver));
-    CHECK(ctx.host_rx.count == 9u && ctx.host_rx.lens[8] == 12u);
-    CHECK(rd_le16(ctx.host_rx.data[8] + 9u) == 0x7922u && ctx.host_rx.data[8][11] == 0x02u);
+    CHECK(ctx.host_rx.count == 11u && ctx.host_rx.lens[10] == 12u);
+    CHECK(rd_le16(ctx.host_rx.data[10] + 9u) == 0x79B8u && ctx.host_rx.data[10][11] == 0x02u);
 
     CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "fdd0=pass") == 0);
     x1e_bt_h4_feed_tx(&h4, srs_ver, sizeof(srs_ver));
     CHECK(ctx.uart_tx.count == 1u && ctx.uart_tx.lens[0] == sizeof(srs_ver));
-    CHECK(ctx.host_rx.count == 9u);
+    CHECK(ctx.host_rx.count == 11u);
 
     CHECK(x1e_bt_h4_apply_vsc_cmd(&h4, "reset") == 0);
     x1e_bt_h4_feed_tx(&h4, srs_ver, sizeof(srs_ver));
-    CHECK(ctx.host_rx.count == 10u && memcmp(ctx.host_rx.data[9], exp_ver, sizeof(exp_ver)) == 0);
+    CHECK(ctx.host_rx.count == 12u && memcmp(ctx.host_rx.data[11], exp_ver, sizeof(exp_ver)) == 0);
 }
 
 int main(void)

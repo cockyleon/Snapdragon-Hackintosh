@@ -832,7 +832,7 @@ SEGADDRS_JSON="$SEG_JSON" DVM_DIR="$DVM" \
   python3 "$ROOT/tools/stage1-kc/kc_build_x1e.py" \
   "$KC27_BIN" "$KC_KERNEL" "$KC_OUT" \
   --keep "${KEEP_KEXTS[@]}" "${EXTRA_DI[@]}" \
-  --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" "$BT_OUT/X1EBluetooth.json" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
+  --native "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$BT_OUT/X1EBluetooth.json" "$DISP_OUT/X1EGopDisplay.json" "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$WIFI_OUT/X1EWifi.json" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
 
 grep -E "Unresolv|Error|not defined|lack|wrote|Traceback|vtable slot|conflict" "$WORK/kc-build${KCONF_SUFFIX}.log" | cut -c1-240 || true
 # DarwinBoot 要求 KC 顶层与 com.apple.kernel 成员的 cpusubtype 完全相同（1.3 首测 Load Error 的原因）

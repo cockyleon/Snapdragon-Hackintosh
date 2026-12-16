@@ -26,7 +26,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/debug.h>
@@ -579,8 +581,103 @@ volatile uint32_t gMsiIrqEmpty = 0;
 uint32_t gMsiReadback = 0;
 uint64_t gMsiRouter = 0;
 
+// S2Idle sleep/wake coordination (silences PCIe4 DWC iMSI INTID 173 across S2Idle).
+volatile uint32_t gWifiWorkerLoopActive = 0;
+volatile uint32_t gWifiSleepRequested = 0;
+volatile uint32_t gWifiWorkerParked = 0;
+IONotifier *gWifiSleepNotifier = nullptr;
+volatile uint64_t gWifiSleepEntries = 0;
+volatile uint64_t gWifiSleepWakes = 0;
+volatile uint64_t gWifiSleepParkTimeouts = 0;
+
+void msiMaskForSleep()
+{
+    if (!gDbi.va)
+        return;
+    // Only mask via 0x82C; keep 0x828 (ENABLE) intact so DWC continues latching
+    // any CE/WMI MSI arriving during sleep into 0x830 instead of dropping it.
+    gDbi.w32(0x82C, 0xffffffffu); // mask all group 0 vectors -> silence GIC INTID 173
+    const uint32_t stale = gDbi.r32(0x830);
+    if (stale) {
+        gDbi.w32(0x830, stale);   // W1C drop level line before sleep
+        __atomic_fetch_or(&gMsiPending, stale, __ATOMIC_RELEASE);
+    }
+}
+
+void msiRestoreAfterWake()
+{
+    if (!gDbi.va)
+        return;
+    const uint32_t stale = gDbi.r32(0x830);
+    if (stale) {
+        gDbi.w32(0x830, stale);
+        __atomic_fetch_or(&gMsiPending, stale, __ATOMIC_RELEASE);
+    }
+    if (!__atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE)) {
+        gDbi.w32(0x828, 0xffffffffu); // ensure group 0 enabled
+        gDbi.w32(0x82C, 0u);          // unmask group 0
+    }
+    // Force a one-shot rescan of all vectors after wake (lx_irq_raise tolerates spurious kicks).
+    __atomic_fetch_or(&gMsiPending, 0xffffu, __ATOMIC_RELEASE);
+    wifiWake();
+}
+
+void wifiResumeFromSleep()
+{
+    if (__atomic_exchange_n(&gWifiSleepRequested, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        __atomic_add_fetch(&gWifiSleepWakes, 1ULL, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&gWifiWorkerLoopActive, __ATOMIC_ACQUIRE) == 0u)
+            msiRestoreAfterWake();
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWifiSleepRequested)));
+        wifiWake();
+    }
+}
+
+IOReturn wifiSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
+                              void *messageArgument, vm_size_t)
+{
+    switch (messageType) {
+    case kIOMessageCanSystemSleep:
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillSleep:
+        __atomic_store_n(&gWifiSleepRequested, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gWifiSleepEntries, 1ULL, __ATOMIC_RELAXED);
+        wifiWake();
+        if (__atomic_load_n(&gWifiWorkerLoopActive, __ATOMIC_ACQUIRE) != 0u) {
+            bool parked = false;
+            for (int i = 0; i < 200; i++) {
+                if (__atomic_load_n(&gWifiWorkerParked, __ATOMIC_ACQUIRE) != 0u) {
+                    parked = true;
+                    break;
+                }
+                IOSleep(1);
+            }
+            if (!parked)
+                __atomic_add_fetch(&gWifiSleepParkTimeouts, 1ULL, __ATOMIC_RELAXED);
+        }
+        msiMaskForSleep();
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillPowerOn:
+        wifiResumeFromSleep();
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemHasPoweredOn:
+        wifiResumeFromSleep();
+        return kIOReturnSuccess;
+    default:
+        return kIOReturnSuccess;
+    }
+}
+
 void msiIrq(void *)
 {
+    const bool sleeping = (__atomic_load_n(&gWifiSleepRequested, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t status = gDbi.r32(0x830);
     if (status) {
         gDbi.w32(0x830, status); // W1C: drop level line before EOI
@@ -588,7 +685,7 @@ void msiIrq(void *)
         __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
         __atomic_fetch_or(&gMsiIrqBits, status, __ATOMIC_RELAXED);
         __atomic_add_fetch(&gMsiIrqCount, 1ULL, __ATOMIC_RELAXED);
-    } else {
+    } else if (!sleeping) {
         const uint32_t empty = gMsiIrqEmpty + 1u;
         gMsiIrqEmpty = empty;
         if (empty > 100000u) {
@@ -596,6 +693,10 @@ void msiIrq(void *)
             __atomic_store_n(&gMsiAttached, false, __ATOMIC_RELEASE);
             gMsiStormFallback = true;
         }
+    }
+    if (sleeping) {
+        gDbi.w32(0x82C, 0xffffffffu);
+        return;
     }
     wifiWake();
 }
@@ -1322,7 +1423,8 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         "tx: refused=%llu wakes=%llu skipped=%llu %s\n"
         "txq: q=%u/%u peak=%u/%uK enq=%llu deq=%llu full=%llu down=%llu avg_batch=%llu.%llu nd_busy=%llu nd_full=%llu nd_peak=%llu\n"
         "rx: %s\n"
-        "rings: %s\n",
+        "rings: %s\n"
+        "sleep: req=%u parked=%u entries=%llu wakes=%llu timeouts=%llu\n",
         gWantIrq, attached ? 1u : 0u, gMsiStormFallback ? 1u : 0u, 32u + kWifiMsiSpi, gMsiReadback,
         static_cast<unsigned long long>(gMsiRouter), static_cast<unsigned long long>(irqTotal), irqBits, irqEmpty,
         static_cast<unsigned long long>(gMsiSeen),
@@ -1353,7 +1455,12 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         static_cast<unsigned long long>(avgBatchTenths % 10ULL),
         static_cast<unsigned long long>(txq.netdev_busy), static_cast<unsigned long long>(txq.netdev_qfull),
         static_cast<unsigned long long>(txq.netdev_peak_packets),
-        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)");
+        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)",
+        __atomic_load_n(&gWifiSleepRequested, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWifiWorkerParked, __ATOMIC_ACQUIRE),
+        static_cast<unsigned long long>(__atomic_load_n(&gWifiSleepEntries, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gWifiSleepWakes, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gWifiSleepParkTimeouts, __ATOMIC_RELAXED)));
     if (n <= 0)
         return;
     const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
@@ -1436,7 +1543,31 @@ void worker(void *, wait_result_t)
     uint32_t reportedFrames = 0;
     uint64_t lastPermille = 0, lastCpuMs = 0, lastStepMs = 0, lastMaxStepUs = 0, lastRounds = 0, lastYields = 0, lastIrqsDelta = 0;
     uint32_t lastFramesDelta = 0;
+    __atomic_store_n(&gWifiWorkerLoopActive, 1u, __ATOMIC_RELEASE);
     for (;;) {
+        if (__atomic_load_n(&gWifiSleepRequested, __ATOMIC_ACQUIRE) != 0u) {
+            // Drain any queued AWDL sleep quiesce (posted by X1EWifiAwdl's normal sleep interest)
+            // with a strict 20 ms bound before masking PCIe4 DWC iMSI and parking.
+            const uint64_t drainDeadline = nowNs() + 20000000ULL;
+            for (int d = 0; d < 8 && nowNs() < drainDeadline; d++) {
+                if (!nw_wifi_step())
+                    break;
+            }
+            msiMaskForSleep();
+            __atomic_store_n(&gWifiWorkerParked, 1u, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gWifiSleepRequested, __ATOMIC_ACQUIRE) != 0u) {
+                assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWifiSleepRequested)), THREAD_UNINT);
+                if (__atomic_load_n(&gWifiSleepRequested, __ATOMIC_ACQUIRE) == 0u) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                    break;
+                }
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+            __atomic_store_n(&gWifiWorkerParked, 0u, __ATOMIC_RELEASE);
+            msiRestoreAfterWake();
+            sliceStarted = nowNs();
+            continue;
+        }
         const uint64_t stepBegan = nowNs();
         const int busy = nw_wifi_step();
         const uint64_t stepNs = nowNs() - stepBegan;
@@ -1604,6 +1735,8 @@ class X1EWifi : public IOService {
     OSDeclareDefaultStructors(X1EWifi)
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
 };
 OSDefineMetaClassAndStructors(X1EWifi, IOService)
 
@@ -1669,6 +1802,8 @@ bool X1EWifi::start(IOService *provider)
     gEvents.rx_flush = evRxFlush;
     gEvents.rx_packet = evRxPacket;
     gEvents.link_update = x1e_a80211_link_update;
+    if (!gWifiSleepNotifier)
+        gWifiSleepNotifier = registerPrioritySleepWakeInterest(wifiSleepWakeHandler, nullptr, nullptr);
     thread_t th = nullptr;
     if (kernel_thread_start(worker, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
@@ -1676,6 +1811,25 @@ bool X1EWifi::start(IOService *provider)
         xlog("worker thread start failed\n");
     }
     return true;
+}
+
+void X1EWifi::stop(IOService *provider)
+{
+    if (gWifiSleepNotifier) {
+        gWifiSleepNotifier->remove();
+        gWifiSleepNotifier = nullptr;
+    }
+    wifiResumeFromSleep();
+    IOService::stop(provider);
+}
+
+void X1EWifi::free()
+{
+    if (gWifiSleepNotifier) {
+        gWifiSleepNotifier->remove();
+        gWifiSleepNotifier = nullptr;
+    }
+    IOService::free();
 }
 
 extern "C" {

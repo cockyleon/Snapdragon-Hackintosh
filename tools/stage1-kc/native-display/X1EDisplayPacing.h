@@ -169,4 +169,20 @@ inline uint64_t absToContinuous(uint64_t absTs, uint64_t nowAbs, uint64_t nowCon
     return (absTs > UINT64_MAX - asleep) ? UINT64_MAX : (absTs + asleep);
 }
 
+// Precise triple-buffer swap_wait(timeout=0) release while a newer main swap waits for DPU latch:
+// Allows releasing ONLY a swapID strictly older than the currently scanning-out frame (onScreenSwapID),
+// while keeping both the scanning-out frame (onScreenSwapID) and the pending-latch frame (latchSwapID)
+// protected as busy (zero scanout overwrite / zero flicker). Uses unsigned half-range comparison for
+// 32-bit swapID wrap-around safety and rejects 0 / uninitialized states.
+inline bool canReleaseRetiredSwapDuringLatch(uint32_t swapID,
+                                             uint32_t latchSwapID,
+                                             uint32_t onScreenSwapID) {
+    if (swapID == 0u || latchSwapID == 0u || onScreenSwapID == 0u)
+        return false;
+    if (swapID == latchSwapID || swapID == onScreenSwapID)
+        return false;
+    const uint32_t age = onScreenSwapID - swapID;
+    return age > 0u && age < 0x80000000u;
+}
+
 }  // namespace x1e_display_pacing

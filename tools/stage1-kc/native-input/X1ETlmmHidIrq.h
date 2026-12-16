@@ -112,6 +112,8 @@ public:
         volatile bool registered = false;
         volatile bool armed = false;
         volatile bool fallenBack = false;
+        volatile bool suspended = false;
+        bool wasArmedBeforeSleep = false;
         uint64_t irqCount = 0;
         uint64_t missCount = 0;
         uint32_t consecMisses = 0;
@@ -189,7 +191,8 @@ public:
         if (!__atomic_load_n(&s.registered, __ATOMIC_ACQUIRE) || !s.regs)
             return false;
         if (__atomic_load_n(&stormTripped, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&s.fallenBack, __ATOMIC_ACQUIRE))
+            __atomic_load_n(&s.fallenBack, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&s.suspended, __ATOMIC_ACQUIRE))
             return false;
 
         s.regs[kX1ETlmmRegIntrStatus / 4u] = 0u;
@@ -214,6 +217,45 @@ public:
         x1e_tlmm_barrier();
     }
 
+    /* Idempotent sleep mask: disables TLMM INTR_CFG and clears INTR_STATUS so INTID 240
+     * cannot spuriously wake S2Idle (and blocks armSlot() until resumeSlot()). */
+    void suspendSlot(int idx)
+    {
+        if (idx < 0 || idx >= kMaxSlots)
+            return;
+        Slot &s = slots[idx];
+        if (!__atomic_load_n(&s.registered, __ATOMIC_ACQUIRE) || !s.regs)
+            return;
+        if (!__atomic_exchange_n(&s.suspended, true, __ATOMIC_ACQ_REL)) {
+            s.wasArmedBeforeSleep = __atomic_load_n(&s.armed, __ATOMIC_ACQUIRE);
+        }
+        __atomic_store_n(&s.armed, false, __ATOMIC_RELEASE);
+        s.regs[kX1ETlmmRegIntrCfg / 4u] = s.maskedCfg;
+        s.regs[kX1ETlmmRegIntrStatus / 4u] = 0u;
+        x1e_tlmm_barrier();
+    }
+
+    /* Idempotent wake restore: clears suspended flag and stale INTR_STATUS, optionally
+     * re-arming the pin immediately if it was armed prior to sleep and attention is idle. */
+    bool resumeSlot(int idx, uint64_t nowUs, bool allowRearm)
+    {
+        if (idx < 0 || idx >= kMaxSlots)
+            return false;
+        Slot &s = slots[idx];
+        if (!__atomic_load_n(&s.registered, __ATOMIC_ACQUIRE) || !s.regs)
+            return false;
+        if (!__atomic_exchange_n(&s.suspended, false, __ATOMIC_ACQ_REL))
+            return false;
+        const bool shouldRearm = allowRearm && s.wasArmedBeforeSleep;
+        s.wasArmedBeforeSleep = false;
+        __atomic_store_n(&s.consecMisses, 0u, __ATOMIC_RELAXED);
+        s.regs[kX1ETlmmRegIntrStatus / 4u] = 0u;
+        x1e_tlmm_barrier();
+        if (shouldRearm)
+            return armSlot(idx, nowUs);
+        return false;
+    }
+
     void unregisterSlot(int idx)
     {
         if (idx < 0 || idx >= kMaxSlots)
@@ -221,6 +263,8 @@ public:
         Slot &s = slots[idx];
         if (!__atomic_load_n(&s.registered, __ATOMIC_ACQUIRE))
             return;
+        __atomic_store_n(&s.suspended, false, __ATOMIC_RELEASE);
+        s.wasArmedBeforeSleep = false;
         disarmSlot(idx);
         if (s.regs) {
             s.regs[kX1ETlmmRegIntrCfg / 4u] = s.origCfg;

@@ -723,8 +723,10 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                         // Command Complete payload[0..1] to echo [subopcode1, subopcode2] even on
                         // error status, otherwise bluetoothd drops the CC and hits 16s STATUS 621 timeout.
                         if (frame[4] == 0x01u && frame[5] == 0x17u) {
-                            // _SRS_ReadVerboseConfigVersionInfo -> chip_id=0x7923 (SRS_7923 / 0x1388) + ver=0x01.
-                            static const uint8_t kSrsVerboseCfg[5] = {0x01u, 0x17u, 0x23u, 0x79u, 0x01u};
+                            // _SRS_ReadVerboseConfigVersionInfo: bluetoothd callback 0x100195b08 maps
+                            // payload[2] (b[0]) -> chipset ID; 0x85 selects 0x0e (BCM_4355), passing
+                            // LEHardwareModel::setChipset() while keeping Model 5000 BT 5.0 ext-adv flags.
+                            static const uint8_t kSrsVerboseCfg[5] = {0x01u, 0x17u, 0x85u, 0x79u, 0x01u};
                             st = 0x00u;
                             pl = kSrsVerboseCfg;
                             pl_len = sizeof(kSrsVerboseCfg);

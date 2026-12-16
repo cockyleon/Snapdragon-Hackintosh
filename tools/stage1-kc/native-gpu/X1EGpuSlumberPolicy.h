@@ -37,7 +37,7 @@ enum class X1EGpuSlumberAction : uint32_t {
     kWake  = 2u,
 };
 
-static constexpr uint32_t kDefaultIdleThresholdMs = 500u;
+static constexpr uint32_t kDefaultIdleThresholdMs = 3000u;
 static constexpr uint32_t kMinIdleThresholdMs     = 100u;
 static constexpr uint32_t kMaxIdleThresholdMs     = 10000u;
 static constexpr uint32_t kMaxConsecutiveFailures = 3u;

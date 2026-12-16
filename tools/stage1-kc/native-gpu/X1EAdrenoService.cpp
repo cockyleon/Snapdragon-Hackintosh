@@ -8,6 +8,7 @@
 #include "X1EAdrenoCp.h"
 #include "X1EAdrenoGmu.h"
 #include "X1EAdrenoPreempt.h"
+#include "X1EGpuSlumberPolicy.h"
 #include "NativeAdrenoABI.h"
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
@@ -2026,6 +2027,14 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber,
                   x1eGpuSlumberSysctl, "I",
                   "X1E G-2a: GMU Slumber power collapse (0=off/wake, 1=auto, 2=force-enter now)");
 
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_ms,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  const_cast<int32_t *>(&gX1EGpuSlumberMs),
+                  (static_cast<int>(x1e_slumber::kMinIdleThresholdMs) << 16) |
+                      static_cast<int>(x1e_slumber::kMaxIdleThresholdMs),
+                  x1eGpuDcvsSysctl, "I",
+                  "X1E G-2a: GMU Slumber idle threshold in ms (100..10000)");
+
 static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp;
@@ -2176,6 +2185,7 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_llcc);
         sysctl_register_oid(&sysctl__debug_x1e_llcc_probe);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_ms);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_stats);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_batch);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_contig2m_alloc);
