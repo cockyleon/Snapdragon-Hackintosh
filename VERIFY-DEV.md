@@ -633,8 +633,8 @@ bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/macos/check-als.sh
 
 ### 测项 ⑥：显卡性能释放 & 动画流畅度 vs 风扇静音平衡（`f8bad14` + `b321971`）
 ```bash
-# 1. 检查新默认值（target=35, anim_opp=5=744MHz, swap_opp=3=550MHz, preempt=1, slumber=1）
-sysctl debug.x1e_gpu_dcvs_target debug.x1e_gpu_anim_opp debug.x1e_gpu_swap_opp debug.x1e_gpu_preempt debug.x1e_gpu_slumber
+# 1. 检查新默认值（target=35, anim_opp=5=744MHz, dcvs_swap_opp=3=550MHz, preempt=1, slumber=1）
+sysctl debug.x1e_gpu_dcvs_target debug.x1e_gpu_anim_opp debug.x1e_gpu_dcvs_swap_opp debug.x1e_gpu_preempt debug.x1e_gpu_slumber
 
 # 2. 在打开 Mission Control / 窗口缩放 / 浏览器平滑滚动 / Electron 动画场景时，观察：
 #    - dmesg 中 [x1e-gpu] perf(5s) 的 maps mean 应从 387 us 暴降至 ~5-20 us
@@ -673,6 +673,95 @@ sysctl debug.x1e_ec_fan debug.x1e_tsens debug.x1e_gpu_status debug.x1e_gpu_slumb
 4. **【P1 · 摄像头系统集成】**：内核与 SoftISP 已完全实机跑通；为 `X1ECamera.systemextension` 补一个最小宿主 App 壳（`X1ECameraHost.app`，内嵌 `Contents/Library/SystemExtensions/` 并调用 `OSSystemExtensionManager`），解决 `ras_VerifyDesignatedRequirement` 拒签问题，使 Photo Booth / FaceTime / 浏览器直接枚举并使用内置摄像头。
 5. **【P1 · iCloud 照片同步卡「正在与 iCloud 同步…」】**：实机日志实锤 `cloudphotod` 提交同步任务 `com.apple.cloudphotod.sync.discretionary` 依赖 `BGSystemTaskScheduler → com.apple.duetactivityscheduler`（`/usr/libexec/dasd`）；因当前 `config/unixnu.toml` 的 `k27-deny-exec` 屏蔽了 `/usr/libexec/dasd`（被 `x1e-absentd` 秒断 XPC），每次同步立即报 `NSCocoaErrorDomain 4097 / BGSystemTaskSchedulerErrorDomain Code=3` 并无限退避（`20s→40s→80s`）。回 Linux 改 `unixnu.toml` 撤 `bt_pcie_srs=1` 时同步测试放行 `/usr/libexec/dasd`（观察 CPU/功耗是否正常）或排查 `dasd` 最小依赖。
 6. **【P2 · 合盖整机睡眠】**：后续单独排查并评估实验性 S2Idle（`x1e-sleep=1`）合盖睡眠与稳定唤醒。
+
+---
+
+## 十、2026-12-16 第五轮实机复测清单（全部 6 项修复与 S2Idle 审计已入 KC / `unixnu.toml`）
+
+> **部署步骤**：
+> 1. 在 Linux 侧执行单行命令部署新版 `kc-x1e.macho` + `.adt` + `.gpuaddon` + `unixnu.toml`（`args` 长度 **327 / 1023 字节**，单启动项 `macOS 27`，不改 `BootOrder`）：
+> ```bash
+> sudo bash ~/Snapdragon-Hackintosh/tools/deploy-esp.sh --esp /boot
+> ```
+> 2. 进 macOS 27.3 后，先同步一下 macOS 侧仓库（若未同步，也可直接从已部署的 Linux 仓同步或 `git pull`）再按以下顺序逐项验收：
+
+### 测项 ①（P0）：蓝牙 UART H4 恢复 + 原生 BT 5.0 扩展广播 & AirDrop「所有人」（`e97d317`）
+- **核心原理**：原版 macOS 27.3 `bluetoothd` 的 `getTransport()` 按空格顺序解析 `kern.bootargs`；`bt_pcie_srs=1 bt-transport-override=1` 让 `LEHardwareModel` 启用 Model `5000`（`enableBTSpecAdvertisingSets=1`、`enableExtendedAdvertising=1`、`enableExtendedScanHCI=1`、`maxAdvHandles=8`、`enableAtomicScanEnable=0`），紧随其后的 `bt-transport-override=1` 将 HCI 传输层覆写回 `1`（UART H4），彻底绕过 `AppleSunriseBluetooth` 寻服失败，同时跳过 Broadcom `0xFD48/0xFD47`！
+```bash
+# 1. 确认 boot-args 顺序正确且 bluetoothd 使用 H4 UART 无崩溃重启
+sysctl kern.bootargs
+log show --last 3m --predicate 'process == "bluetoothd" && (eventMessage CONTAINS "transport override" || eventMessage CONTAINS "HCI Transport" || eventMessage CONTAINS "enableBTSpecAdvertisingSets" || eventMessage CONTAINS "Server.LE.Advertise" || eventMessage CONTAINS "AppleSunriseBluetooth" || eventMessage CONTAINS "0xfd48")' --style compact | tail -n 50
+
+# 2. 检查 HCI 抓包中已使用标准 BT 5.0 扩展广播（0x2035/0x2036/0x2037/0x2039）与扩展扫描（0x2041/0x2042），无 0x0C/0xFD48
+sysctl -b debug.x1e_bt_hci_log | grep -E "0x2035|0x2036|0x2037|0x2039|0x2041|0x2042|0xfd48|st=0x0c" | tail -n 40
+
+# 3. 实测 AirDrop：本机与 iPhone 均切「所有人」，双向测试互相发现与传输文件
+```
+
+### 测项 ②（P1）：自动亮度 & 原彩显示开箱即用（`36122d6`）
+- **改动摘要**：`x1e-als-auto` 默认改为 `1`，开机 ADSP stage 12 完成后自动拉起 FastRPC + QMI_SNS，无需再手动写 `sysctl`。
+```bash
+# 开机后无需手动 sysctl，直接检查全链路是否已自动上线
+sysctl debug.x1e_als_auto debug.x1e_fastrpc_status debug.x1e_sns_status debug.x1e_als_status
+bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/macos/check-als.sh" --watch 10
+```
+- **预期**：`debug.x1e_als_auto: 1`，`x1e_fastrpc_status` 出现 `wr>0 ram>0 err=0`，`x1e_sns_status` 出现 `seen=[registry:1,color:1]`，`x1e_als_status` 出现 `reports>0` 且遮挡/打光屏幕自动调光。
+
+### 测项 ③（P1）：GPU DCVS 默认参数对齐（`36122d6`）
+```bash
+sysctl debug.x1e_gpu_dcvs_target debug.x1e_gpu_anim_opp debug.x1e_gpu_dcvs_swap_opp debug.x1e_gpu_preempt debug.x1e_gpu_slumber
+```
+- **预期**：`dcvs_target=35`、`anim_opp=5`（744 MHz）、`dcvs_swap_opp=3`（550 MHz）、`preempt=1`、`slumber=1`。
+
+### 测项 ④（P1）：内置摄像头 `X1ECameraHost.app` 系统扩展激活（`1ee6338`）
+- **改动摘要**：将 `com.x1e.camera.extension.systemextension` 嵌入 `/Applications/X1ECameraHost.app/Contents/Library/SystemExtensions/`，经 `OSSystemExtensionManager` 正式激活（取代被 `ras_VerifyDesignatedRequirement` 拒签的独立 LaunchDaemon）。
+```bash
+# 1. 本机编译并安装 /Applications/X1ECameraHost.app（会自动清理旧 LaunchDaemon 并开 developer mode）
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/stage1-kc/native-camera/userspace"
+bash ./build-camera-macos.sh
+sudo bash ./install-camera-macos.sh
+
+# 2. 以当前普通登录用户身份激活系统扩展（不要加 sudo！）
+/Applications/X1ECameraHost.app/Contents/MacOS/X1ECameraHost --activate
+# 若提示需要用户批准，前往「系统设置 → 通用 → 登录项与扩展 → 相机扩展」允许 X1ECameraHost
+
+# 3. 验收扩展状态与 AVFoundation 枚举，并打开 Photo Booth / FaceTime 实测
+systemextensionsctl list
+x1e-cam-tool --list --probe
+open -a "Photo Booth"
+```
+
+### 测项 ⑤（P1）：相册 iCloud 照片同步（`98999fd` — 放行 `/usr/libexec/dasd`）
+```bash
+# 1. 确认 dasd 已正常拉起运行，且未出现异常高 CPU 占用
+pgrep -fl dasd
+ps -o pid,pcpu,rss,comm -p "$(pgrep -x dasd)" 2>/dev/null || true
+
+# 2. 打开「照片」应用，观察底部状态是否走出「正在与 iCloud 同步…」并开始真实拉取/上传，检查无 BGST Code=3 报错
+open -a Photos
+sleep 5
+log show --last 2m --predicate 'process == "cloudphotod" && (eventMessage CONTAINS "BGSystemTaskScheduler" || eventMessage CONTAINS "4097" || eventMessage CONTAINS "sync")' --style compact | tail -n 30
+```
+
+### 测项 ⑥（P2 · 可选实验性安全实测）：合盖整机睡眠 S2Idle（`98999fd` + `0038-x1e-s2idle-system-sleep.patch`）
+> **安全说明**：开机默认保持 **`x1e-sleep=0`**（不影响前 5 项验收）。S2Idle 内核已内置 **ARM SBSA 45s/90s 硬件看门狗护航** 与 **`debug.x1e_sleep_max` 定时自唤醒**，本轮并已补齐睡眠期暂停 GLINK/电池轮询防 ADSP IPCC 误唤醒。建议全部主力功能验完后再按以下步骤由浅入深实测：
+```bash
+# 步骤 A：先做 10 秒限时自动唤醒测试（即使不碰按键也会在 10 秒后自动醒来）
+sudo sysctl -w debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10
+sysctl machdep.x1e_sleep
+pmset sleepnow
+# 等待 10 秒自动唤醒后，立即检查唤醒原因、显示、键鼠、Wi-Fi、蓝牙、音频是否正常：
+sysctl machdep.x1e_sleep debug.x1e_gpu_slumber_stats debug.x1e_tsens debug.x1e_ec_fan
+sudo dmesg | grep -E "x1e-sleep|x1e-clamshell|x1e-gpu" | tail -n 25
+
+# 步骤 B：若 10 秒定时唤醒完全稳定，再测试合盖进 S2Idle + 开盖唤醒（先保留 60 秒安全上限）：
+sudo sysctl -w debug.x1e_sleep_max=60
+# 合盖等待 15 秒再掀盖，检查 machdep.x1e_sleep 的 last_reason 是否为 lid(3)
+
+# 随时回退为纯息屏模式（免重启）：
+sudo sysctl -w debug.x1e_sleep_enable=0 debug.x1e_sleep_max=0
+```
+
 
 
 
