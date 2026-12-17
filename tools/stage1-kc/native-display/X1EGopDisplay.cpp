@@ -10807,7 +10807,8 @@ IOReturn XnuDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes 
 // The mode of a color and a timing element (the IDs published above); AppleParavirtDisplay's block takes the timing's active size.
 IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
-    if (colorID != kColorID || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
+    const bool validColor = (colorID == kColorID) || (fDpu10BitEnabled && colorID == kColorID + 1u);
+    if (!validColor || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
         return kIOReturnBadArgument;
     uint32_t hz = fTimingHz[timingID - kTimingID];
     if (fPanel) {

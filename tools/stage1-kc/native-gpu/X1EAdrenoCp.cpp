@@ -1814,7 +1814,16 @@ static void servicePreemptLocked()
         } else if (act == x1e_gpu::PreemptAction::Nudge) {
             nudgePreemptYieldLocked(hwWptr);
         } else if (act == x1e_gpu::PreemptAction::TimeoutDead) {
+            const uint32_t stuckLoaded = gCp.preempt.loadedRing;
             markPreemptDeadLocked("switch-timeout-1s");
+            if (stuckLoaded != 0u || (cntl & 1u)) {
+                const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                const bool recOk = recoverHungGpuLocked("preempt-switch-timeout");
+                if (curFsr != 0u || !recOk) {
+                    __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                    updateSharedStatus();
+                }
+            }
             return;
         }
     }
@@ -2599,9 +2608,12 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                     if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                         IOLockLock(gCp.lock);
                         if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                            updateSharedStatus();
-                            recoverHungGpuLocked("fence-timeout-irq");
+                            const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                            const bool recOk = recoverHungGpuLocked("fence-timeout-irq");
+                            if (curFsr != 0u || !recOk) {
+                                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                                updateSharedStatus();
+                            }
                         }
                         IOLockUnlock(gCp.lock);
                     }
@@ -2668,9 +2680,12 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                 if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                     IOLockLock(gCp.lock);
                     if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                        __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                        updateSharedStatus();
-                        recoverHungGpuLocked("fence-timeout-poll");
+                        const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                        const bool recOk = recoverHungGpuLocked("fence-timeout-poll");
+                        if (curFsr != 0u || !recOk) {
+                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                            updateSharedStatus();
+                        }
                     }
                     IOLockUnlock(gCp.lock);
                 }
