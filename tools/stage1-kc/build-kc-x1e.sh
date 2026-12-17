@@ -120,7 +120,7 @@ BT_DIR="$ROOT/tools/stage1-kc/native-bt"
 BT_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EBluetooth"
 export BT_DIR BT_OUT
 mkdir -p "$BT_OUT"
-if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
+if [[ "$DARWIN_VERSION" == 27.3.0 || "${X1E_ENABLE_CDSP:-1}" == "1" ]]; then
   CDSP_DIR="$ROOT/tools/stage1-kc/native-cdsp"
   CDSP_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ECdspNpu"
   export CDSP_DIR CDSP_OUT
@@ -865,7 +865,7 @@ compile_obj(bt_dir / "X1EBluetooth.cpp", bt_cpp_obj, extra_flags=[f"-I{bt_dir}"]
     }
 }, indent=2) + "\n")
 
-if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
+if os.environ.get("CDSP_DIR"):
     # Stage 6 N1+: X1ECdspNpu (clean-room Hexagon CDSP 45 TOPS NPU PAS + GLINK FastRPC + APPS SMMU driver)
     cdsp_dir = Path(os.environ["CDSP_DIR"]).resolve()
     cdsp_out = Path(os.environ["CDSP_OUT"]).resolve()
@@ -986,7 +986,7 @@ EXTRA_DI=(
 
 KC_OUT="$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho"
 EXTRA_NATIVE=()
-if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
+if [[ -n "${CDSP_OUT:-}" && -f "$CDSP_OUT/X1ECdspNpu.json" ]]; then
   EXTRA_NATIVE+=("$CDSP_OUT/X1ECdspNpu.json")
 fi
 if [[ -n "${X1E_CAMERA_LINUX:-}" ]]; then
