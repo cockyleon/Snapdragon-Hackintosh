@@ -1215,5 +1215,111 @@ sudo sysctl -w debug.x1e_sleep_enable=0
 # 2) 增量重编 Metal 前端（同时吃上上游 prepare-air-sources.py 的 AIR X1EFcCache + 我们的 &BGA Sidecar UBWC）
 cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/stage4-native-metal"
 bash ./rebuild-frontend-local-mac.sh --install
+bash ./sync-shared-air-cache.sh || true
 ```
+
+#### 测项 ⑦（P1）：GPU 90 Hz 动画卡顿 vs Linux（Hyprland）差距排查与免重启 A/B 提速实测
+
+> **背景定位（2026-12-17 审计结论）**：Adreno X1-85 裸跑分并不差（Metal 20,999 / OpenCL 15,984 / GPU 带宽 97 GB/s），但实际桌面动画体感不如 Omarchy Linux（Hyprland），主要由以下 4 点叠加：
+> 1. **`dev` 为静音/防闪烁主动收紧了默认参数**：① `x1e-gpu-preempt=1`（上游为 `3`），导致普通前台 App 与 WindowServer 挤在同一条 Ring 0 排队；② DCVS 默认 `target=35% / anim_opp=7 (925 MHz) / swap_opp=5 (744 MHz)`（上游为 `20% / 10 (1175 MHz) / 9 (1000 MHz)`），起手前几帧仍在爬频爬带宽；③ 亮屏开启 `x1e-gpu-slumber=1`（上游为 `0`），停顿 3 s 后单次唤醒耗 `5.3–5.9 ms`，吃掉 90 Hz（11.11 ms）半帧预算（且第七轮存在 35% 失败率，第八轮 `c8a446a` 刚修完待验）；
+> 2. **新版 Metal 前端与两项减负项尚未生效**：含 AIR `X1EFcCache` 与 `&BGA` Sidecar UBWC 的新版前端尚未 `--install`，且 `debug.x1e_dpu_ubwc`（内置屏压缩扫描输出）与 `/Library/GPUBundles/x1e_ws_async_commit`（智能异步提交）默认均为 `0`；
+> 3. **底层算力利用率与系统负载差异**：FP32/FP16 ALU 实测 1.16/1.19 TFLOPS 仍远低于理论峰值（3.84/7.68 TFLOPS），且 macOS 27 Liquid Glass 多层实时毛玻璃+阴影负载远高于 Hyprland。
+
+> **前置条件**：请先完成上方测项 ⑥ 第 2 步（`rebuild-frontend-local-mac.sh --install` + `sync-shared-air-cache.sh`），再按顺序逐档做免重启 A/B 体感与遥测对比：
+
+```bash
+# 0) 记录当前默认档基线（建议先测 30 秒 Mission Control / 拖毛玻璃窗 / 多 App 切换 + Electron 打字）
+sysctl debug.x1e_gpu_preempt debug.x1e_gpu_xring_sync debug.x1e_gpu_xring_stats \
+       debug.x1e_gpu_slumber debug.x1e_gpu_slumber_ms debug.x1e_gpu_slumber_stats \
+       debug.x1e_gpu_dcvs_target debug.x1e_gpu_anim_opp debug.x1e_gpu_dcvs_swap_opp \
+       debug.x1e_dpu_ubwc debug.x1e_ec_fan debug.x1e_tsens
+ioreg -r -c XnuDisplay -d 1 | grep -E "X1EPresentLatch|X1ESwapWait|X1EDpuUbwc"
+
+# 1) A/B 档位 A（定位抢占与首帧唤醒）：仅启用 WindowServer 独占 Ring 0 + 跨环同步 + 关闭亮屏 Slumber
+#    重点观察：① 多 App 并发/切窗动画是否立刻变丝滑；② Electron/Antigravity 连续打字 15 秒是否零闪烁且 xring_stats 有 hit/raw>0
+sudo sysctl -w debug.x1e_gpu_preempt=3 debug.x1e_gpu_xring_sync=1 debug.x1e_gpu_slumber=0
+sysctl debug.x1e_gpu_xring_stats
+
+# 2) A/B 档位 B（完整对齐上游 90 FPS 流畅优先档）：在档位 A 基础上拉高 DCVS 地板与响应灵敏度
+#    重点观察：调度中心 / 缩放 / 毛玻璃拖窗起手帧是否接近 Linux 顺滑度，同时记录风扇 RPM 与 SoC 温度代价
+sudo sysctl -w debug.x1e_gpu_dcvs_target=20 debug.x1e_gpu_anim_opp=10 debug.x1e_gpu_dcvs_swap_opp=8
+
+# 3) A/B 档位 C（可选，未接外接 DP 屏时热测）：开启 WS 智能异步提交 + 内置屏 Sidecar UBWC 4.0 扫描输出
+#    注意：若出现花屏或冻屏，立即执行下方回退命令！
+echo 1 | sudo tee /Library/GPUBundles/x1e_ws_async_commit
+sudo sysctl -w debug.x1e_dpu_ubwc=2
+ioreg -r -c XnuDisplay -d 1 | grep -E "X1EDpuUbwc|X1EPresentLatch|X1ESwapWait"
+
+# 4) 记录各档位下的风扇/温度/掉帧与可选量化帧率（t3+ 掉帧计数、xring 统计、6 层帧节拍）
+sysctl debug.x1e_gpu_xring_stats debug.x1e_ec_fan debug.x1e_tsens
+ioreg -r -c XnuDisplay -d 1 | grep -E "X1EPresentLatch|X1EDpuUbwc"
+# （可选量化对比）python3 "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/perf-suite/ui_smoothness_6layer.py" --help
+
+# 5) 随时一键恢复当前默认静音档（免重启回退）
+sudo sysctl -w debug.x1e_gpu_slumber=1 \
+               debug.x1e_gpu_dcvs_target=35 \
+               debug.x1e_gpu_anim_opp=7 \
+               debug.x1e_gpu_dcvs_swap_opp=5 \
+               debug.x1e_gpu_preempt=1 \
+               debug.x1e_dpu_ubwc=0
+sudo rm -f /Library/GPUBundles/x1e_ws_async_commit
+```
+
+- **判读与后续固化决策**：
+  - 若 **档位 A**（`preempt=3` + `slumber=0`）已基本消除卡顿且 Electron 打字零闪烁 → 确认卡顿主因是 Ring 0 排队与 5–6 ms Slumber 唤醒抖动，可回 Linux 将 `preempt=3` 恢复默认、或仅在息屏触发 Slumber；
+  - 若 **档位 B** 比档位 A 明显更跟手 → 按实测风扇/温度接受度折中固化 `anim_opp`（如 8–10）/ `swap_opp`（如 6–8）/ `dcvs_target`（如 20–25）；
+  - 若 **档位 C**（`x1e_ws_async_commit=1` + `x1e_dpu_ubwc=2`）稳定且 `ubwcFlips>0, err0=0, err1=0, fb=0` → 后续补齐回退保护后再评估默认开启。
+
+---
+
+## 十七、2026-12-17 第八轮实机验收结果与第九轮回 Linux 接手清单
+
+> **实机环境**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB），macOS 27.3（`26C60`），`dev` @ `a282a12`（`legacy` KC profile / `Darwin Kernel Version 25.5.0`），90 Hz。
+
+### 1. 第八轮 7 项验收结果汇总
+
+| 测项 | 实机结论 | 关键实测证据与定位 |
+|---|---|---|
+| **① 蓝牙彻底毕业（`02b79d1`）** | **✅ 通过（协议与稳态全绿）** | 零手动 `sysctl` 覆盖：`bluetoothd` 长期稳定运行零重启循环，`Chipset: BCM_4355`、`Transport: UART`、`State: On`，已配对 AirPods 正常识别；`debug.x1e_bt_hci_log` 零错误，实锤命中 `0xfdd0 [04 01] TRANSLATED -> 0x2042 en=1 dup=1(raw=2)`、`RX CC op=0xfdd0 st=0x00 [01 d0 fd 00 04 01]` 与 `0xFDD0` 白名单回显。 |
+| **② GPU Slumber & `X1ESwapWait`（`c8a446a`）** | **✅ 通过（`fail` 归零）** | 连续多次开机实测 `debug.x1e_gpu_slumber_stats`: `mode=1 slumber=0 gx=1 entries=1 wakes=1 warm=1 cold=0 fail=0(pd=0,pu=0,ring=0,err=0) skip=0 last_wake_us=4294`；第七轮 35% 失败率（`fail=97`）已彻底清零。 |
+| **③ XNU `nullfs` + `volfs`（`9de101a`/`126e16d`）** | **✅ 通过** | `lsvfs` 实机输出确认 `nullfs` 已编入内核并成功注册。 |
+| **④ 上游电池与 `AppleSMC` 守护（`a05a538`）** | **⚠️ 守护生效，电池健康最大容量受限于不可写 NVRAM** | 已部署 `/usr/local/libexec/x1e-smc-boot.sh` 与 `/Library/LaunchDaemons/com.x1e.smc-enable.plist`，每次开机自动执行 `debug.x1e_smc: 0 -> 1`，`AppleSMC` / `AppleSmartBatteryPack` / `AppleSmartBatteryBank` 全部注册上线。但 `powerd` 报错 `[batteryHealthStoragePersistent] Failed to write raw data to NVRAM (status=0xe00002ca)`，因当前平台 `IODTNVRAM` 不可写（`kIOReturnIOError`），导致「最大容量」停在 `—`、`Condition` 报 `Service Recommended`。 |
+| **⑤ 方案 A 上游独立 `X1ECamera` + `'usb '` CMIO（`a05a538`）** | **✅ 完全毕业** | `systemextensionsctl list` 显示 `com.x1e.camera.sysext.Extension (0.1/1) X1E Camera [activated enabled]`；`debug.x1e_camera_status` 实测抓帧 `chip id=0x5602, pll0 locked, c4 stopped after 13 frame(s), late 0, max gap 68 ms`；AVFoundation 发现 `X1E FaceTime HD Camera (AVCaptureDeviceTypeExternal)`，物理隐私开关切换无任何 `WindowServer` `CASecureIndicatorLayer` 崩溃。 |
+| **⑥-1 10 秒安全 S2Idle 睡眠（`test-s2idle.sh`）** | **❌ 触发直接重启（已对照上游 Issue #1 确认阶段）** | 2026-12-17 02:56 执行 `pmset sleepnow`（`debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10`）直接触发重启，`DiagnosticReports` 无 panic 报告。代码侧头号嫌疑为 `0038-x1e-s2idle-system-sleep.patch` 在首次进睡眠时才映射并直接读写 `SPMI 0x0C400000` / `SBSA GWDT 0x1C850000` 触发 EL2/TZ SError 硬复位。同步查阅上游 **Issue #1**（`sqlsec`，2026-12-16）确认：上游同样走 `0038` S2Idle 路线且目前仍保持 `sleep_enable=0` 默认关闭，连续三轮合盖/开盖与唤醒后各子系统恢复尚未跑通。 |
+| **⑥-2 新版 Metal 前端 + 共享 AIR 缓存** | **✅ 通过** | 新版 `NativeAdrenoMetalV2.bundle`（含上游 `X1EFcCache` + `&BGA` Sidecar UBWC）已安装并经重启由 `WindowServer` 加载（`x1e-free-wakeup: enabled at 90 Hz`、`nmv2-air-cache q=192 writable=192 cold=0`），共享缓存 `/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3` 同步 2,493 文件 / 17 MB。 |
+| **⑥-3 相册 Live Photo 播完变白根治（`5ccb76b`）** | **✅ 完全修复** | **根因**：HDR Live Photo 播完 8-bit SDR `.mov` 切回全分辨率 HDR 静态图时，CoreImage 拼接的 `headroomToneMap + hdr_volume_clip` Metal kernel 名长达 368–405 字符，被 `nm_air_metallib_list_functions` 的 `NmAirFunctionDesc::name[256]` 截断为 255 字符，导致 `[lib newFunctionWithName:]` 返回 `nil`（`[com.apple.coreimage:compile] Metal function creation/specialization failed: (null)`），CoreImage 静默跳过写入 `IOSurface` 致图层透明、在浅色模式下透出纯白背景（同期排查到的 93 次 `VTMTSComputeFunction` `IR3 spill-matrix` 超限仅由竖拍 `VTPixelRotationSession 420f→420f` 触发，实测会干净回退 CPU 正确出图、仅增 ~155 ms 延迟，非变白原因）。<br>**修复与实测**：在 `tools/stage4-native-metal/prepare-frontend.py` 改由 `_newLibraryFromMetallibNSData:error:` 直调 `nm::air::parse_mtlb` 保留完整 `std::string` 函数名并本机重编安装；回归验证 368 字符 `MTLFunction` 查找与 494 字符 CoreImage `CIToneMapHeadroom` `IOSurface` 渲染与 CPU 逐像素一致（`avgRGB=(172.2, 174.9, 195.3)`，`untouched=0`），「照片」App 实测播放 Live Photo 后不再变白。 |
+| **⑦ GPU 90 Hz A/B 实测 + 菜单栏档位切换器** | **✅ 根因定性（`preempt=3` 正式淘汰，日常保持 `preempt=1`）** | 1) 已将免密码实时档位切换（利用内核 `CTLFLAG_ANYBODY` sysctl）集成至菜单栏 `X1EHud.app`（`极凉省电 / 静音均衡 / 流畅均衡 / 90 FPS 上游地板 / 满血 1250M` + 高级微调子菜单）；<br>2) 实测档位 A（`preempt=3 + xring_sync=1 + slumber=0`）反重力/Electron 仍立刻复现闪烁，且同期抓到实锤遥测：**`debug.x1e_gpu_xring_stats: mode=1 hit=20778 raw=0 war=0 waw=0 waitUs=0`**——证明跨环表 100% 正常工作且 Ring 1 在 WindowServer 合成前均已退休，闪烁根因并非跨环缺 fence，而在 **Ring 1 自身 A7xx Level-1 抢占切换/缓存失效路径**；<br>3) 改用 `preempt=1` + 关 Slumber + 拉高 DCVS（`[流]`/`[90]`）确有流畅度提升且零闪烁，但在高并发前台（`WindowServer 44%` + `Antigravity 50%` + `Photos/VTDecoder 54%` + 18.3 W 快充）下会推满 `83.5°C / 4,200 RPM`；因此**日常默认继续固化 `[默]`（`preempt=1, slumber=1, target=35%, anim=7, swap=5`）**，按需通过 `X1EHud` 菜单栏手动切换。 |
+
+---
+
+### 2. 上游 Hexagon CDSP NPU 同步与未加载原因核实
+
+- **源码已同步，无上游漏合提交**：2026-12-17 `git fetch upstream` 确认 `upstream/main` 仍在 `b7eb8dd`（已在 `a05a538` 完整合入 `dev`）。内核驱动 `tools/stage1-kc/native-cdsp/`（`X1ECdspNpu` + `H11ANEIn` + `ANEDriver`）、用户态与 Hexagon 载荷 `tools/cdsp-npu/` 以及本机固件 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/qccdsp8380.mbn` 均已就绪。
+- **当前系统未加载 NPU（`debug.x1e_cdsp_*` 为 `unknown oid`）的原因**：
+  1. `tools/stage1-kc/build-kc-x1e.sh`（第 123、868、989 行）将 `X1ECdspNpu` 严格门控在 `X1E_KC_PROFILE=26C60` / `26C60-control`（`DARWIN_VERSION=27.3.0`）；本轮构建使用默认 `legacy` profile（`DARWIN_VERSION=25.5.0`），故 KC 未编入该驱动；
+  2. 配套 DSP 载荷 `build/cdsp-npu/libx1e_npu_skel.so`（需 Linux 带 Hexagon 后端的 Clang 编译）及 macOS 侧 `libcdsprpc.dylib` / `x1e-npud` / `x1e-aned`（`tools/cdsp-npu/build.sh` + `ane_system/install-aned.sh`）尚未构建部署。
+
+---
+
+### 3. 第九轮回 Linux 精准接手清单
+
+1. **【P0 · S2Idle 深度睡眠排障（对照上游 Issue #1 路线）】**：
+   - 先复现一次 S2Idle 重启并**重启后直接进 Linux（不要先回 macOS 覆盖日志环）**，执行 `sudo tools/fetch-xnu-log.sh` 拿到精确崩溃/复位现场；
+   - 重点排查 `patches/xnu-x1e/0038-x1e-s2idle-system-sleep.patch` 中 `x1e_s2idle_hw_setup()` / `x1e_gwdt_arm_for_sleep()` 首次访问 `SPMI 0x0C400000` 与 `SBSA GWDT 0x1C850000` 是否触碰 EL2/TZ 保护区（建议拆分 `debug.x1e_sleep_stage` 分阶段干跑验证，先保单次 10 s 定时唤醒零重启）；
+   - 单次 S2Idle 跑通后，按上游 Issue #1 验收路线连续跑 3 轮合盖/开盖，核对内屏、输入、环境光/自动亮度、80% 充电上限重下发与待机耗电。
+2. **【P1 · GPU 抢占恢复与输入死锁修复（吸收上游 Issue #15 & PR #17）】**：
+   - 核查上游 **Issue #15**：`X1EAdrenoCp.cpp` 抢占超时恢复前无条件递增 `gCp.faults`（`fault_epoch`）会触发 `NativeMetal` 持续报 `StaleGeneration` 永久卡死 `WindowServer`（应仅在 `SMMU CB0_FSR != 0` 或恢复失败时递增 `gCp.faults`，且 `TimeoutDead` 在 `loadedRing != 0` 时调用 `recoverHungGpuLocked()`）；
+   - 同步关注上游 **PR #17**（`SnapI2CHID` Caps Lock LED ABBA 锁序死锁修复）；
+   - 维持 `x1e-gpu-preempt=1` 默认值，后续若需彻底修复 `preempt=3` 下 Electron 闪烁，直接排查 `X1EAdrenoCp.cpp` Ring 1 Level-1 抢占 save/restore 与 `CCU_INVALIDATE_COLOR` 顺序（无需再怀疑跨环 IOSurface fence）。
+3. **【P1 · 电池健康「最大容量」与「建议维修」根治（反汇编 `powerd` 实锤，改 3 行 ADT）】**：
+   - 反汇编 macOS 27.3 `/System/Library/CoreServices/powerd.bundle/powerd`（`BHPersistentStorage::nvramRawDataWrite:` `0x100001e9c`）实锤：
+     1. `powerd` 固定把电池健康字典写入 Apple System NVRAM GUID：`IORegistryEntrySetCFProperty(IODeviceTree:/options, "40A0DDD2-77F8-4392-B4A3-1E7304206516:battery-health", rawData)`，只要返回非零就直接报 `0xe00002ca`（`kIOReturnIOError`），并完全忽略随后的 `IONVRAM-SYNCNOW-PROPERTY` 返回值；
+     2. 实机 `ioreg -r -c IODTNVRAM` 显示 `"SystemUsed" = 0`、仅有 `options-common` 而**缺少 `options-system`**；根因在 `tools/stage1-kernel/build_x1e_adt.py` 的 `empty_nvram_proxy()` 只建了 CHRP `common` 分区，漏建了 `system` 分区；
+   - **Linux 修复**：对照 XNU 源码树 `iokit/Kernel/IODTNVRAM.cpp` 确认 CHRP v1 `system` 分区头格式（`0x70` + `"system"`），在 `build_x1e_adt.py` `empty_nvram_proxy()` 中为 `system` 分区分配 2048 字节（重算 Adler-32 并同步更新 `verify_stage1.py`），重生成 `.adt` 即可让 `powerd` 正常写入并显示 `Condition: Normal` 与真实最大容量（本机当前 `8476 / 9067 = 93%`）。
+4. **【P2 · 按需切换 `26C60` Profile 并启用 Hexagon CDSP NPU 实验】**：
+   - 准备 27.3 IPSW 的 `build/26C60/kc-26C60-vma2.bin`（SHA-256 `96d4d0ca...`）与 `build/xnu-x1e/26C60/efi/kc-x1e.macho.trustcache`；
+   - 执行 `X1E_KC_PROFILE=26C60 tools/stage1-kc/build-kc-x1e.sh` 并用 `sudo tools/deploy-esp.sh --kc-profile 26C60` 部署（保留 `legacy` 回退）；
+   - 在 Linux 用带 Hexagon 后端的 Clang 运行 `bash tools/cdsp-npu/build.sh` 生成 `libx1e_npu_skel.so`，回 macOS 运行 `bash tools/cdsp-npu/build.sh` 编出 `libcdsprpc.dylib` / `x1e-npud` / `x1e-aned` 后按需试用 `ane_system/install-aned.sh`（配套 `rollback-aned.sh`）。
+
+
 
