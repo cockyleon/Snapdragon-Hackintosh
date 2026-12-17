@@ -1321,5 +1321,76 @@ sudo rm -f /Library/GPUBundles/x1e_ws_async_commit
    - 执行 `X1E_KC_PROFILE=26C60 tools/stage1-kc/build-kc-x1e.sh` 并用 `sudo tools/deploy-esp.sh --kc-profile 26C60` 部署（保留 `legacy` 回退）；
    - 在 Linux 用带 Hexagon 后端的 Clang 运行 `bash tools/cdsp-npu/build.sh` 生成 `libx1e_npu_skel.so`，回 macOS 运行 `bash tools/cdsp-npu/build.sh` 编出 `libcdsprpc.dylib` / `x1e-npud` / `x1e-aned` 后按需试用 `ane_system/install-aned.sh`（配套 `rollback-aned.sh`）。
 
+---
+
+## 十八、2026-12-18 第九轮 Linux 构建交付与回 macOS 验收清单
+
+> **构建交付摘要（P0 S2Idle 暂缓等待上游，其余 P1/P2 全量完成）**：
+> - `6a75abb`：**电池健康 NVRAM `system` 分区**（`build_x1e_adt.py` 补齐 CHRP v1 `system@0x840` 2048 B + `verify_stage1.py` CHRP 全分区遍历校验，`ALL STAGE 1 OFFLINE CHECKS PASSED`）；
+> - `b785c48`：**上游 Issue #15 + PR #17**（`X1EAdrenoCp.cpp` 抢占超时复位 Ring 0 与条件递增 `gCp.faults` 防 `StaleGeneration` 锁死 `WindowServer`；`X1EGopDisplay.cpp` 放行 10-bit `kColorID + 1`；`SnapI2CHID` 无环锁序 `WL_i -> L_hid -> gGeniBusLock` + 保留合盖防误触与 TLMM IRQ 睡眠静音；`build-ath12k-objs.py` 自动回退 `clang`）；
+> - `142d970`：**Hexagon CDSP 45 TOPS NPU 在 `legacy` Profile 启用**（`build-kc-x1e.sh` 放开 `X1E_ENABLE_CDSP=1` 默认编入 `X1ECdspNpu`/`H11ANEIn`/`ANEDriver`，0 问题槽；Linux 侧已用 `clang 23.1.5` Hexagon 后端编出 `build/cdsp-npu/libx1e_npu_skel.so` 130 KiB 并预置到 macOS `/usr/local/lib/dsp/libx1e_npu_skel.so`）；
+> - **宿主全套单测全绿**：`test_hid_lock_order`（ASan/UBSan + TSan）、`test_tlmm_hid_irq`、`test_trackpad`、`test_cdsp_host`、`test_bt_h4_coex`（409 项）、`test_gpu_{dcvs,pt_2m,route2,slumber}`、`test_scanout_fences`、`test_audio_periods`；
+> - **部署校验**：`config/unixnu.toml` 单项 `macOS 27`（`args` `340/1023` 字节），已通过 `sudo tools/deploy-esp.sh --esp /boot` SHA-256 校验落盘。
+
+### 回 macOS 验收步骤（按顺序执行）
+
+#### 测项 ①（P1）：电池健康 NVRAM `system` 分区与最大容量
+```bash
+# 1) 确认 IODTNVRAM 已激活 options-system 且 SystemUsed > 0
+ioreg -r -c IODTNVRAM -d 2 | grep -E "options-system|options-common|SystemUsed|CommonUsed|battery-health"
+# 2) 确认 powerd 不再报 Failed to write raw data to NVRAM (0xe00002ca)
+log show --last 5m --predicate 'process == "powerd" AND eventMessage CONTAINS[c] "batteryHealth"' --style compact | tail -n 20
+# 3) 查看系统电池状态（预期 Condition: Normal，系统设置 -> 电池 -> 电池健康显示约 93% 最大容量）
+system_profiler SPPowerDataType | head -n 35
+```
+
+#### 测项 ②（P1）：`SnapI2CHID` 锁序无环化（Caps Lock LED）与 GPU 抢占恢复稳定性
+```bash
+# 1) 连续快速按 Caps Lock 20+ 次同时滑动触控板、打字，确认零输入卡死/内核挂起，合盖防误触正常
+# 2) 检查 GPU 状态（默认仍保持 preempt=1 静音均衡档，fail=0）
+sysctl debug.x1e_gpu_preempt debug.x1e_gpu_slumber_stats
+```
+
+#### 测项 ③（P2）：Hexagon CDSP 45 TOPS NPU 分步拉起与生效验收
+```bash
+# === 第 1 步：验证内核 X1ECdspNpu 已上线并拉起 CDSP 固件 ===
+sysctl debug.x1e_cdsp_fw debug.x1e_cdsp_pas_status debug.x1e_cdsp_stats
+# 预期 fw=1（对应 /private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf}）
+# 手动触发 PAS 拉起（1=仅探测，2=完整拉起 CDSP + GLINK + Root PD 监听器）：
+sudo sysctl -w debug.x1e_cdsp_pas=2
+sysctl debug.x1e_cdsp_pas_status debug.x1e_cdsp_stats
+# 预期看到 stage=4 / glinkUp=1 / rootPdStage>0（若失败请记录 pas_status 原文）
+
+# === 第 2 步：在 macOS 编译用户态 RPC / 守护进程并跑 NPU 基准测试 ===
+# 注意：先确认 macOS 侧仓库与 Linux 同步，且 /usr/local/lib/dsp/libx1e_npu_skel.so 已存在（Linux 已预拷）
+ls -lh /usr/local/lib/dsp/libx1e_npu_skel.so
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh"
+bash tools/cdsp-npu/build.sh
+sudo install -d -o root -g wheel -m 755 /usr/local/lib /usr/local/libexec
+sudo install -o root -g wheel -m 755 build/cdsp-npu/libcdsprpc.dylib /usr/local/lib/libcdsprpc.dylib
+sudo install -o root -g wheel -m 755 build/cdsp-npu/x1e-npud /usr/local/libexec/x1e-npud
+sudo install -o root -g wheel -m 755 build/cdsp-npu/x1e-aned /usr/local/libexec/x1e-aned
+sudo codesign --force --sign - --entitlements tools/cdsp-npu/ane_system/x1e-aned.entitlements /usr/local/libexec/x1e-aned
+
+# 编译并跑独立 Hexagon HMX/HVX 基准（验证 DSP 载荷实际执行）：
+clang -arch arm64 -O2 tools/cdsp-npu/x1e_npu_bench.c /usr/local/lib/libcdsprpc.dylib -o /tmp/x1e_npu_bench
+/tmp/x1e_npu_bench
+sysctl debug.x1e_cdsp_stats
+
+# === 第 3 步（可选实验）：接入系统 CoreML / ANE（支持随时一键回退） ===
+# 1) 打开 0040 的非桌面进程合成 Apple chip-id（让 CoreML / E5RT / Vision 识别 ANE）
+sudo sysctl -w debug.x1e_ane_chipid=1
+# 2) 安装并拉起 x1e-aned 替代系统 com.apple.aned / com.apple.aneuserd
+bash tools/cdsp-npu/ane_system/install-aned.sh
+# 3) 观察日志与调用计数（打开「照片」实况文本 / CoreML 任务）
+tail -n 30 /var/log/x1e-aned.log
+sysctl debug.x1e_ane_chipid_hits debug.x1e_ane_trace debug.x1e_cdsp_stats
+
+# 若实验出现异常，随时一键回退到系统默认 CPU/GPU 推理：
+# bash tools/cdsp-npu/ane_system/rollback-aned.sh
+# sudo sysctl -w debug.x1e_ane_chipid=0
+```
+
+
 
 
