@@ -121,6 +121,23 @@ def check_adt(adt_path: Path):
     nvram = chosen["nvram-proxy-data"]
     assert bank_size == 8192 and len(nvram) == 8192
     assert struct.unpack_from("<I", nvram, 16)[0] == zlib.adler32(nvram[20:])
+    parts = {}
+    off = 0
+    while off < len(nvram):
+        sig, cksum, blocks, raw_name = struct.unpack_from("<BBH12s", nvram, off)
+        assert sig == 0x70, f"bad CHRP sig at {off}: {sig:#x}"
+        s = sig + sum(nvram[off + 2 : off + 16])
+        while s > 255:
+            s = (s & 255) + (s >> 8)
+        assert cksum == s, f"bad CHRP cksum at {off}: {cksum:#x} != {s:#x}"
+        part_len = blocks * 16
+        assert part_len >= 16 and off + part_len <= len(nvram)
+        name = raw_name.split(b"\0", 1)[0].decode("ascii")
+        parts[name] = (off + 16, part_len - 16)
+        off += part_len
+    assert off == len(nvram), f"CHRP partitions did not span bank: {off} != {len(nvram)}"
+    assert parts.get("common") == (0x30, 2048), f"unexpected common partition: {parts.get('common')}"
+    assert parts.get("system") == (0x840, 2048), f"unexpected system partition: {parts.get('system')}"
 
     cpus = root["children"]["cpus"]["children"]
     assert len(cpus) == 12
