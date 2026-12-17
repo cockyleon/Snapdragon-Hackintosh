@@ -610,7 +610,22 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
         int32_t finalRc = commitRc;
         BOOL allRetired = allSubmittedFencesRetired;
 """)
-    mtlb_marker = """    if (st != NM_AIR_OK || !funcs || count == 0) {
+    mtlb_hdr_marker = '#define NM_V2_HAS_AIR_COMPILER 1\n#include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"'
+    text = replace_once(text, mtlb_hdr_marker, mtlb_hdr_marker + """
+#if __has_include(<air_to_nir/mtlb_parser.hpp>)
+#include <air_to_nir/mtlb_parser.hpp>
+#define NM_V2_HAS_MTLB_PARSER 1
+#elif __has_include("../../cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp")
+#include "../../cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp"
+#define NM_V2_HAS_MTLB_PARSER 1
+#else
+#define NM_V2_HAS_MTLB_PARSER 0
+#endif""")
+    mtlb_marker = """    NmAirFunctionDesc *funcs = nullptr;
+    uint32_t count = 0;
+    const NmAirStatus st = nm_air_metallib_list_functions(
+        (const uint8_t *)compactData.bytes, compactData.length, 0, &funcs, &count);
+    if (st != NM_AIR_OK || !funcs || count == 0) {
         if (funcs) nm_air_metallib_free_functions(funcs);
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -644,7 +659,49 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
         return nil;
     }
     return lib;"""
-    text = replace_once(text, mtlb_marker, """    if (st != NM_AIR_OK || (count > 0 && !funcs)) {
+    text = replace_once(text, mtlb_marker, """#if NM_V2_HAS_MTLB_PARSER
+    // Parse MTLB directly via nm::air::parse_mtlb to preserve untruncated std::string function
+    // names (NmAirFunctionDesc::name is char[256], which truncates CoreImage HDR tone-map
+    // stitched kernel names >255 chars and causes newFunctionWithName: -> nil).
+    nm::air::MtlbArchive arc;
+    std::string mtlbErr;
+    if (!nm::air::parse_mtlb((const uint8_t *)compactData.bytes, compactData.length, false, arc, mtlbErr)) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                   [NSString stringWithFormat:@"nm::air::parse_mtlb failed: %s", mtlbErr.c_str()]);
+        }
+        return nil;
+    }
+    NMV2Library *lib = [[NMV2Library alloc] init];
+    lib->_device = (id<MTLDevice>)self;
+    lib->_metallibData = compactData;
+    lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:arc.functions.size()];
+    for (const auto &entry : arc.functions) {
+        if (entry.name.empty()) continue;
+        NSString *fnName = [[NSString alloc] initWithBytes:entry.name.data()
+                                                    length:entry.name.size()
+                                                  encoding:NSUTF8StringEncoding];
+        if (!fnName || fnName.length == 0) continue;
+        NMV2Function *fn = [[NMV2Function alloc] init];
+        fn->_device = (id<MTLDevice>)self;
+        fn->_name = fnName;
+        fn->_metallibData = lib->_metallibData;
+        switch (entry.type) {
+            case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
+            case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
+            case NM_AIR_STAGE_COMPUTE:  fn->_functionType = MTLFunctionTypeKernel; break;
+            default:                    fn->_functionType = MTLFunctionTypeVisible; break;
+        }
+        memcpy(fn->_bitCodeHash, entry.sha256, 32);
+        lib->_functions[fnName] = fn;
+    }
+    return lib;
+#else
+    NmAirFunctionDesc *funcs = nullptr;
+    uint32_t count = 0;
+    const NmAirStatus st = nm_air_metallib_list_functions(
+        (const uint8_t *)compactData.bytes, compactData.length, 0, &funcs, &count);
+    if (st != NM_AIR_OK || (count > 0 && !funcs)) {
         if (funcs) nm_air_metallib_free_functions(funcs);
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -673,7 +730,8 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
         lib->_functions[fnName] = fn;
     }
     if (funcs) nm_air_metallib_free_functions(funcs);
-    return lib;""")
+    return lib;
+#endif""")
     old_bga = """    if (surfFourCC == 0x26424741u /* '&BGA' */ && planeCount == 1 && plane == 0 && bpr >= 16u && (bpr % 16u) == 0u &&
         (rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm_sRGB)) {
         const size_t pw = IOSurfaceGetWidth(iosurface);
