@@ -692,7 +692,7 @@ bool X1EEthernet::start(IOService *provider)
     }
     fInterface->setProperty(
         "NativeSandboxGrantProcess",
-        "airportd,sharingd,wifivelocityd,wifip2pd,rapportd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd,symptomsd,nesessionmanager,UserEventAgent");
+        "airportd,eapolclient,sharingd,wifivelocityd,wifip2pd,rapportd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd,symptomsd,nesessionmanager,UserEventAgent");
     fInterface->registerService(kIOServiceSynchronous);
 
     const uint8_t *m = fAddress.bytes;

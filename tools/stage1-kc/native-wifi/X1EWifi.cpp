@@ -58,6 +58,7 @@ int x1e_a80211_kernel(unsigned long cmd, void *req, void *buffer, uint32_t capac
 bool x1e_a80211_board_join_allowed(void);
 void x1e_a80211_board_join_started(bool keyed);
 void x1e_a80211_scan_done(void);
+void x1e_a80211_assoc_done(int result);
 void x1e_a80211_connect_done(int result);
 void x1e_a80211_link_lost(int reason);
 void x1e_a80211_link_update(const struct nw_wifi_status *status);
@@ -839,6 +840,11 @@ void evScanDone()
 // W5: en0 attachment (filled by ethAttach further down).
 extern X1EWifiEthernetOps gEth;
 extern volatile bool gEthAttached;
+void evAssocDone(int r)
+{
+    xlog("assoc done: %d (802.1X associated, awaiting EAP)\n", r);
+    x1e_a80211_assoc_done(r);
+}
 void evConnectDone(int r)
 {
     xlog("connect done: %d (%s)\n", r, r == NW_RES_OK ? "port authorized, en0 link up" : "failed");
@@ -1018,7 +1024,7 @@ const char *opName(unsigned op)
                                 "SET_PORT", "TX_EAPOL", "SET_OPERSTATE", "GET_CHANNELS", "REPORT_RESULT", "SEND_MGMT"};
     static const char *ev[] = {"READY", "SCAN_STARTED", "SCAN_DONE", "AUTH_FRAME", "ASSOC_RESULT", "DISCONNECTED",
                                "RX_EAPOL", "EAPOL_STATUS", "JOIN_REQUEST", "DISCONNECT_REQUEST", "POWER_REQUEST",
-                               "SCAN_REQUEST", "AUTH_TIMEOUT", "ASSOC_TIMEOUT", "WIRELESS_EVENT"};
+                               "SCAN_REQUEST", "AUTH_TIMEOUT", "ASSOC_TIMEOUT", "WIRELESS_EVENT", "PMK_UPDATE"};
     if (op < sizeof(cmd) / sizeof(cmd[0]))
         return cmd[op];
     if (op >= 0x100 && op - 0x100 < sizeof(ev) / sizeof(ev[0]))
@@ -1802,6 +1808,7 @@ bool X1EWifi::start(IOService *provider)
     gEvents.rx_flush = evRxFlush;
     gEvents.rx_packet = evRxPacket;
     gEvents.link_update = x1e_a80211_link_update;
+    gEvents.assoc_done = evAssocDone;
     if (!gWifiSleepNotifier)
         gWifiSleepNotifier = registerPrioritySleepWakeInterest(wifiSleepWakeHandler, nullptr, nullptr);
     thread_t th = nullptr;
