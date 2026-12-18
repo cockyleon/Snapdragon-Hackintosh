@@ -304,7 +304,8 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
                            int32_t clientId, uint32_t handle, uint32_t sc,
                            const X1ECdspPackArg *args,
                            uint32_t timeoutMs,
-                           int32_t *outDspRet)
+                           int32_t *outDspRet,
+                           int32_t ownerClientId = -1)
 {
     if (!gMux.lock || !x1e_cdsp_pas::gPas.glinkChanUp || !x1e_cdsp_pas::gPas.frpcChan)
         return -ENOTCONN;
@@ -324,7 +325,7 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
                 | ((static_cast<uint64_t>(i + 1u) & 0xFFULL) << 8)
                 | (static_cast<uint64_t>(pdMode) & 0xFFULL);
             gMux.slots[i].ctx = ctx;
-            gMux.slots[i].ownerClientId = clientId;
+            gMux.slots[i].ownerClientId = (ownerClientId >= 0) ? ownerClientId : clientId;
             __atomic_store_n(&gMux.slots[i].done, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gMux.slots[i].used, 1u, __ATOMIC_RELEASE);
             break;
@@ -1287,7 +1288,7 @@ void X1ECdspUserClient::cleanupClient()
     }
 
     if (fLock) {
-        for (unsigned w = 0; w < 100u; ++w) {
+        for (unsigned w = 0; w < 1200u; ++w) {
             IOLockLock(fLock);
             const uint32_t mask = fCtrlSlotMask;
             IOLockUnlock(fLock);
@@ -1602,20 +1603,19 @@ IOReturn X1ECdspUserClient::handleBufAlloc(IOExternalMethodArguments *args)
     }
 
     uint64_t dspIova = 0ULL, mappedBytes = 0ULL;
-    if (fSmmu.mapDescriptor(bmd, aligned, (aligned >= 0x200000ULL) ? 0x200000u : 4096u, &dspIova, &mappedBytes) != 0) {
-        bmd->complete(kIODirectionInOut);
-        bmd->release();
-        return kIOReturnNoMemory;
-    }
-
     IOLockLock(fLock);
     ClientBuf *slot = allocBufSlotLocked();
     if (!slot) {
         IOLockUnlock(fLock);
-        fSmmu.unmapIova(dspIova, mappedBytes);
         bmd->complete(kIODirectionInOut);
         bmd->release();
         return kIOReturnNoResources;
+    }
+    if (fSmmu.mapDescriptor(bmd, aligned, (aligned >= 0x200000ULL) ? 0x200000u : 4096u, &dspIova, &mappedBytes) != 0) {
+        IOLockUnlock(fLock);
+        bmd->complete(kIODirectionInOut);
+        bmd->release();
+        return kIOReturnNoMemory;
     }
     slot->inUse        = true;
     slot->imported     = false;
@@ -1741,22 +1741,21 @@ IOReturn X1ECdspUserClient::handleBufImport(IOExternalMethodArguments *args)
     }
 
     uint64_t dspIova = 0ULL, mappedBytes = 0ULL;
-    if (fSmmu.mapDescriptor(imd, aligned, (aligned >= 0x200000ULL) ? 0x200000u : 4096u, &dspIova, &mappedBytes) != 0) {
-        imd->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
-        imd->release();
-        if (surfObj) surfObj->release();
-        return kIOReturnNoMemory;
-    }
-
     IOLockLock(fLock);
     ClientBuf *slot = allocBufSlotLocked();
     if (!slot) {
         IOLockUnlock(fLock);
-        fSmmu.unmapIova(dspIova, mappedBytes);
         imd->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
         imd->release();
         if (surfObj) surfObj->release();
         return kIOReturnNoResources;
+    }
+    if (fSmmu.mapDescriptor(imd, aligned, (aligned >= 0x200000ULL) ? 0x200000u : 4096u, &dspIova, &mappedBytes) != 0) {
+        IOLockUnlock(fLock);
+        imd->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
+        imd->release();
+        if (surfObj) surfObj->release();
+        return kIOReturnNoMemory;
     }
     slot->inUse        = true;
     slot->imported     = true;
@@ -1884,7 +1883,9 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
     }
     IOLockUnlock(fLock);
 
-    for (uint32_t i = 0; i < inBufs; ++i) {
+    // Clean & invalidate ALL zero-copy buffers (both inBufs and outBufs) BEFORE DSP invoke
+    // so dirty CPU cache lines (e.g. memset(out, 0)) cannot later be flushed back over DSP output.
+    for (uint32_t i = 0; i < nbufs; ++i) {
         if (zcMds[i]) cleanMdCache(zcMds[i], zcLens[i]);
     }
 
@@ -1901,7 +1902,9 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
     const bool isLst = ((in->handle == X1E_CDSP_HANDLE_LISTENER && mid == 4u) ||
                         (in->handle == 7u && mid == 6u));
     int32_t dspRet = -1;
-    const uint32_t tout = in->timeoutMs ? in->timeoutMs : 15000u;
+    // Reverse-RPC listener next2 with timeoutMs==0 waits indefinitely (woken by cleanupClient)
+    // so idle sessions never recycle ctrlSlot while DSP still holds slotIova.
+    const uint32_t tout = isLst ? in->timeoutMs : (in->timeoutMs ? in->timeoutMs : 15000u);
     const int rc = muxSubmitInvoke(!isLst, false, fPdMode, currentFastRpcTid(),
                                    slotVa, slotIova, kCtrlSlotBytes,
                                    fClientId, in->handle, in->sc, packArgs, tout, &dspRet);
@@ -2105,21 +2108,20 @@ IOReturn X1ECdspUserClient::handleMemMap(IOExternalMethodArguments *args)
         }
         cleanMdCache(bmd, aligned);
 
-        if (fSmmu.mapDescriptor(bmd, aligned, (aligned >= 0x200000ULL) ? 0x200000u : 4096u,
-                                &dspIova, &mappedBytes) != 0) {
-            bmd->complete(kIODirectionInOut);
-            bmd->release();
-            return kIOReturnNoMemory;
-        }
-
         IOLockLock(fLock);
         ClientBuf *slot = allocBufSlotLocked();
         if (!slot) {
             IOLockUnlock(fLock);
-            fSmmu.unmapIova(dspIova, mappedBytes);
             bmd->complete(kIODirectionInOut);
             bmd->release();
             return kIOReturnNoResources;
+        }
+        if (fSmmu.mapDescriptor(bmd, aligned, (aligned >= 0x200000ULL) ? 0x200000u : 4096u,
+                                &dspIova, &mappedBytes) != 0) {
+            IOLockUnlock(fLock);
+            bmd->complete(kIODirectionInOut);
+            bmd->release();
+            return kIOReturnNoMemory;
         }
         slot->inUse          = true;
         slot->imported       = false;
@@ -2173,7 +2175,7 @@ IOReturn X1ECdspUserClient::handleMemMap(IOExternalMethodArguments *args)
             uint64_t vaddr;
             int32_t  num;
             uint32_t pad;
-        } req = { fClientId, useFlags, in->vaddrIn, static_cast<int32_t>(sizeof(page)), 0u };
+        } req = { fClientId, useFlags, 0ULL, static_cast<int32_t>(sizeof(page)), 0u };
         uint64_t rspVaddr = 0ULL;
         X1ECdspPackArg mArgs[3]{};
         mArgs[0] = { &req,      sizeof(req),      0, 0, 0, 0, 0 };
@@ -2183,7 +2185,7 @@ IOReturn X1ECdspUserClient::handleMemMap(IOExternalMethodArguments *args)
                                 slotVa, slotIova, kCtrlSlotBytes,
                                 0, X1E_CDSP_HANDLE_INIT,
                                 x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_MMAP, 2u, 1u, 0u, 0u),
-                                mArgs, 5000u, outDsp);
+                                mArgs, 5000u, outDsp, fClientId);
         if (outVa) *outVa = rspVaddr;
         return r;
     };
@@ -2209,7 +2211,7 @@ IOReturn X1ECdspUserClient::handleMemMap(IOExternalMethodArguments *args)
                                 slotVa, slotIova, kCtrlSlotBytes,
                                 0, X1E_CDSP_HANDLE_INIT,
                                 x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_MEM_MAP, 3u, 1u, 0u, 0u),
-                                mArgs, 5000u, outDsp);
+                                mArgs, 5000u, outDsp, fClientId);
         if (outVa) *outVa = rspVaddr;
         return r;
     };
@@ -2347,7 +2349,7 @@ IOReturn X1ECdspUserClient::handleMemUnmap(IOExternalMethodArguments *args)
                              slotVa, slotIova, kCtrlSlotBytes,
                              0, X1E_CDSP_HANDLE_INIT,
                              x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_MUNMAP, 1u, 0u, 0u, 0u),
-                             &uArg, 5000u, &dspRet);
+                             &uArg, 5000u, &dspRet, fClientId);
     } else {
         struct __attribute__((packed)) {
             int32_t  client_id;
@@ -2360,7 +2362,7 @@ IOReturn X1ECdspUserClient::handleMemUnmap(IOExternalMethodArguments *args)
                              slotVa, slotIova, kCtrlSlotBytes,
                              0, X1E_CDSP_HANDLE_INIT,
                              x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_MEM_UNMAP, 1u, 0u, 0u, 0u),
-                             &uArg, 5000u, &dspRet);
+                             &uArg, 5000u, &dspRet, fClientId);
     }
     releaseCtrlSlot(cslot);
 
@@ -2369,12 +2371,12 @@ IOReturn X1ECdspUserClient::handleMemUnmap(IOExternalMethodArguments *args)
           static_cast<unsigned long long>(mapLen), rc, static_cast<uint32_t>(dspRet),
           usedInitMmap ? "INIT_MUNMAP" : "INIT_MEM_UNMAP");
 
-    if (bufId) {
+    if (bufId && rc == 0 && dspRet == 0) {
         IOLockLock(fLock);
         if (ClientBuf *b = findBufLocked(bufId)) {
             b->dspMapped   = false;
             b->dspMapVaddr = 0ULL;
-            if (kernelOwned && rc == 0 && dspRet == 0)
+            if (kernelOwned)
                 releaseBufLocked(b);
         }
         IOLockUnlock(fLock);

@@ -477,7 +477,7 @@ static void *userpd_listener_main(void *arg)
     ops.mem_unmap  = lst_mem_unmap;
 
     uint32_t ret_rctx = 0u, ret_res = 0xFFFFFFFFu, ret_out_len = 0u;
-    while (sess->lst_running) {
+    while (__atomic_load_n(&sess->lst_running, __ATOMIC_ACQUIRE)) {
         uint32_t in0[4]  = { ret_rctx, ret_res, ret_out_len, LST_IN_WIRE_CAP };
         uint32_t out0[4] = { 0u, 0u, 0u, 0u };
         x1e_npu_arg_t args[4] = {
@@ -486,13 +486,14 @@ static void *userpd_listener_main(void *arg)
             { out0, sizeof(out0), 0u, 0u },
             { in_dma.buf_id ? NULL : in_wire, LST_IN_WIRE_CAP, in_dma.buf_id, 0u },
         };
+        /* Wait indefinitely (timeout_ms=0): kernel wakes next2 with -ECONNRESET on close,
+         * avoiding 2.5s idle timeout recycling ctrlSlot while DSP still holds slotIova. */
         int nrc = invoke_direct_raw(sess, lst_h,
                                     X1E_NPU_SCALARS_MAKE(next2_m, 2u, 2u),
-                                    args, 2500u);
+                                    args, 0u);
         if (nrc == -ETIMEDOUT) {
-            /* Kernel increments gMux.invokeTimeout whenever next2 hits its 2500ms idle poll. */
             __atomic_fetch_add(&sess->lst_poll_timeouts, 1ULL, __ATOMIC_RELAXED);
-            if (sess->lst_running) continue;
+            if (__atomic_load_n(&sess->lst_running, __ATOMIC_ACQUIRE)) continue;
             break;
         }
         if (nrc != 0) {
@@ -762,24 +763,28 @@ void x1e_npu_close(x1e_npu_session_t *s)
     }
     int started = s->lst_started;
     if (started) {
-        s->lst_running = 0;
+        __atomic_store_n(&s->lst_running, 0, __ATOMIC_RELEASE);
     }
-    if (s->conn) {
-        IOServiceClose(s->conn);
-        s->conn = MACH_PORT_NULL;
+    /* Close the IOKit user client to trigger kernel cleanupClient() -> INIT_RELEASE +
+     * wake any blocked next2 listener RPC with -ECONNRESET; keep s->conn intact until
+     * after lst_thread exits (or handle invalid port gracefully inside lst_thread). */
+    io_connect_t conn = s->conn;
+    if (conn) {
+        IOServiceClose(conn);
     }
+    int exited = 1;
     if (started) {
         struct timeval tv;
         gettimeofday(&tv, NULL);
         struct timespec ts;
-        ts.tv_sec  = tv.tv_sec + 3;
+        ts.tv_sec  = tv.tv_sec + 5;
         ts.tv_nsec = tv.tv_usec * 1000;
         pthread_mutex_lock(&s->lst_lock);
         while (!s->lst_exited) {
             if (pthread_cond_timedwait(&s->lst_cond, &s->lst_lock, &ts) == ETIMEDOUT)
                 break;
         }
-        int exited = s->lst_exited;
+        exited = s->lst_exited;
         pthread_mutex_unlock(&s->lst_lock);
         if (exited) {
             pthread_join(s->lst_thread, NULL);
@@ -787,6 +792,11 @@ void x1e_npu_close(x1e_npu_session_t *s)
             pthread_detach(s->lst_thread);
         }
         s->lst_started = 0;
+    }
+    s->conn = MACH_PORT_NULL;
+    if (!exited) {
+        /* Avoid UAF if listener thread is still stuck in a kernel call. */
+        return;
     }
     pthread_cond_destroy(&s->lst_cond);
     pthread_mutex_destroy(&s->lst_lock);

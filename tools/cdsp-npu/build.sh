@@ -15,6 +15,7 @@ case "$(uname -s)" in
       -framework CoreFoundation -framework IOKit -install_name /usr/local/lib/libcdsprpc.dylib \
       -o "$out/libcdsprpc.dylib"
     clang -arch arm64 -O2 npud/x1e_npud.c "$out/libcdsprpc.dylib" -o "$out/x1e-npud"
+    clang -arch arm64 -O2 x1e_npu_bench.c "$out/libcdsprpc.dylib" -o "$out/x1e_npu_bench"
     clang++ -arch arm64 -std=c++17 -O2 -DACCELERATE_NEW_LAPACK -fobjc-arc ane_system/x1e_aned.mm \
       -framework Foundation -framework IOSurface -framework IOKit -framework CoreFoundation \
       -framework Accelerate -o "$out/x1e-aned"

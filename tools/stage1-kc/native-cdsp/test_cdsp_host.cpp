@@ -82,6 +82,13 @@ static void test_iova_and_pt() {
     assert(pt.l3_va[0][l2_pre][510] == 0ULL);
     assert(pt.l3_va[0][l2_post][1] == 0ULL);
 
+    // Unmapping across an unaligned empty 1 GiB L1 gap into a mapped L1[2] page must not overshoot.
+    assert(x1e_cdsp_pt_map_contig_run(&pt, 0x80000000u, 0x90500000ULL, 0x1000ULL) == 0);
+    assert(pt.l2_va[1] == nullptr);
+    assert(pt.l3_va[2][0][0] == (0x90500000ULL | X1E_CDSP_PT_PAGE_WB_IS));
+    assert(x1e_cdsp_pt_unmap_range(&pt, 0x7FFFE000u, 0x4000ULL) == 0);
+    assert(pt.l3_va[2][0][0] == 0ULL);
+
     for (int i = 0; i < 4; ++i) {
         free(pt.l3_va[i]);
         free(pt.l3_pa[i]);

@@ -318,7 +318,8 @@ int x1e_cdsp_pt_unmap_range(X1ECdspPt *pt, uint32_t iova, uint64_t bytes) {
         const uint32_t l3_idx = (uint32_t)((cur_va >> 12) & 0x1FFULL);
         if (l1_idx >= 4u) return -22;
         if (!pt->l2_va[l1_idx]) {
-            const uint64_t step = (rem < 0x40000000ULL) ? rem : 0x40000000ULL;
+            const uint64_t to_l1 = 0x40000000ULL - (cur_va & 0x3FFFFFFFULL);
+            const uint64_t step = (rem < to_l1) ? rem : to_l1;
             cur_va += step;
             rem    -= step;
             continue;
