@@ -1434,6 +1434,55 @@ sudo sysctl -w debug.x1e_ane_chipid=1
 bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/cdsp-npu/ane_system/install-aned.sh"
 ```
 
+---
+
+## 二十、2026-12-18 第十轮 macOS 实机验收结果与第十一轮 Linux 接手清单
+
+### 1. 第十轮实机验收结果汇总
+
+- **电池健康 & NVRAM（`ArmDTPlatform::excludeList("('options')")`）**：✅ **完全通过并毕业**
+  - `ioreg -p IODeviceTree -n options -w0`：`IODeviceTree:/options` 正确指向 `<class IODTNVRAM>`，不再被空壳 `IOPlatformDevice` 遮蔽，下挂 `options-system` 与 `options-common`；
+  - `IODTNVRAM` 实测：`SystemUsed = 830`、`CommonUsed = 75`；`01:battery-health` 已写入（`Present=Yes, Write=42, Size=193`），`backlight-nits` / `current-network` / `preferred-networks` / `fmm-computer-name` 等系统 NVRAM 键亦同步恢复正常写入；
+  - `powerd` 日志：开机以来零 `Failed to write` / `0xe00002c*` 错误；
+  - `system_profiler SPPowerDataType`：`Cycle Count: 64`、**`Condition: Normal`**、**`Maximum Capacity: 94%`**。
+- **全子系统回归**：✅ **全部正常无退化**
+  - GPU（`preempt=1`, `slumber fail=0`, `xring to=0`, `WindowServer` 稳定）、HID（`debug.x1e_hid_irq=2`）、音频 ADSP（`st=12 readyMs=266`）、蓝牙（`BCM_4355` 开启）、摄像头（`X1E FaceTime HD Camera` 上线）、`X1EEAN` 上线。
+- **Hexagon CDSP NPU**：⚠️ **CDSP 与 `libc++` 均已打通，User PD 命中固件/shell 版本错配**
+  - `sudo sysctl -w debug.x1e_cdsp_pas=2` **56 ms 一次性拉起**（`st=11`, `glinkUp=1`, `rootPdStage=5`），Root PD 已成功加载 `/usr/local/lib/dsp/` 中的 `libc++.so.1` 与 `libc++abi.so.1`（`opensOk=2`, `last="libc++abi.so.1"`），上轮 `miss="libc++.so.1"` 已解决；
+  - 运行 `x1e_npu_bench` 时，`x1e_npu_open(unsigned=1)` 触发 `INIT_CREATE_ATTR` 报错：
+    - 用户态：`x1e_npu_open(unsigned=1) rc=-2147482289 in 29.85 ms`
+    - 内核日志：`[x1e-cdsp] INIT_CREATE_ATTR failed cid=100 comm=x1e-npu-1331 rc=0 dsp=0x8000054f fsr=0x400`
+  - GLINK 通信与 SMMU 均无错误（`invOk=15, invErr=0, invTo=0`；`fsr=0x400` 仅表示 AArch64 页表格式位 `FORMAT=2`，无 fault 位），是 CDSP QuRT 主动返回 **`0x8000054f`（`AEE_EQURTBADASID`）** 拒绝拉起 User PD。
+  - **实测二进制版本串定位根因**（与上游版本一致，属 Windows `DriverStore` 分包更新 + 多版本目录残留导致的同机混搭）：
+    - 当前加载的 CDSP 固件 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/qccdsp8380.mbn`：**`CDSP.HT.2.9.c1-00075-HAMOA-1`**（**2025-09-05** 编译，与上游 `X1ECdspPas.h` 默认 `fwMode=1` 指定的 `LENOVO 83ED 00075` 完全一致）；
+    - 第十轮提取到 `/usr/local/lib/dsp/` 的 `fastrpc_shell_unsigned_3` / `fastrpc_shell_3`：**`CDSP.HT.2.9.c2-00033-HAMOA-1`**（**2024-04-12** 编译，出厂早期版本）；
+    - 两者相差 17 个月且分属 `c1` / `c2` 不同分支，触发 QuRT 版本/ASID 校验失败（`0x8000054f`）。
+
+### 2. 第十一轮回 Linux 精准接手清单（无需重编内核与 macOS 工具）
+
+0. **【同步仓库】**：本轮已通过 `git push --force-with-lease origin dev` 清理了 12 月 16 日 rebase 到上游 `b7eb8dd` 前遗留的远端旧分叉（8 个旧提交内容已全部包含在当前 `dev` 中）。若 Linux 侧为独立克隆目录，切回 Linux 后请直接对齐远端（勿再 merge 旧分叉）：
+   ```bash
+   git fetch origin && git reset --hard origin/dev
+   ```
+1. **【P1 · 对齐同源 CDSP 固件与 `fastrpc_shell_unsigned_3`】**：
+   - 挂载本机 Windows 分区，全局扫描全部 `fastrpc_shell_unsigned_3`、`fastrpc_shell_3`、`qccdsp8380.mbn`、`cdsp_dtbs.elf` 并核对版本串：
+     ```bash
+     find /mnt/win/Windows/System32 -iname "fastrpc_shell_unsigned_3" -o -iname "fastrpc_shell_3" -o -iname "qccdsp8380.mbn" | while read -r f; do
+       echo "=== $f ==="
+       strings "$f" | grep -m1 "CDSP\.HT\."
+     done
+     ```
+   - 优先方案：若 Windows 分区中存在与 **`CDSP.HT.2.9.c1-00075-HAMOA-1`** 同源（或同 `c1` 分支 2025 年新版）的 `fastrpc_shell_unsigned_3` / `fastrpc_shell_3` / `libc++.so.1` / `libc++abi.so.1`，直接覆盖更新至 macOS `/usr/local/lib/dsp/`（`root:wheel 0644`）；
+   - 备选方案：若 Windows 分区无 `c1-00075` 配套 shell，核查是否存在同源成套固件+shell（或从高通/联想同代驱动包获取与 `c1-00075` 匹配的 `fastrpc_shell_unsigned_3`，亦或确认 `fwMode=0` 对应 `generic CDSP.HT.2.9.c1-00094` 路线）。
+2. **回 macOS 复测步骤**：
+   ```bash
+   sudo sysctl -w debug.x1e_cdsp_pas=2
+   "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/build/cdsp-npu/x1e_npu_bench"
+   sysctl debug.x1e_cdsp_stats
+   ```
+   - 确认 `x1e_npu_bench` 全程通过并出分后，再按需决定是否开启可选的 CoreML / ANE 系统桥接（`debug.x1e_ane_chipid=1` + `tools/cdsp-npu/ane_system/install-aned.sh`，随时可用 `rollback-aned.sh` 还原）。
+
+
 
 
 
