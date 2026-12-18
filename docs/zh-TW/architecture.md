@@ -31,11 +31,11 @@
 | 電源 | 0002、0020（重設追蹤）、0028、0029（開機卡住看門狗）、0038（S2Idle） |
 | 效能 | 0024（UI 關鍵執行緒群組）、0025（熱路徑快取與 idle）、0033、0037 |
 
-### 睡眠階段 1 診斷（2026-12-19 實測未通過）
+### 睡眠階段 1 診斷（根電源域回呼已修正，待實機複測）
 
 系統睡眠預設關閉。前一版螢幕熄滅後 GPU 從 Slumber 恢復時，命令處理器初始化逾時。僅在 `debug.x1e_sleep_enable=1` 且 `debug.x1e_sleep_stage=1` 時，驅動程式阻止 GPU 自動及強制斷電，保留暫停提交與恢復通知。階段 1 只檢查通知往返，跳過定時 WFI。睡眠檢查點在一般執行緒環境中持有 NVMe I/O 鎖，寫入原有的 iSC 日誌區。
 
-KC `92add15f0435` 實測仍然黑畫面。日誌記錄了 `gpu-skip-collapse` 和 `clients-up`，缺少 `clients-down`、`clients-only` 和 `gpu-post`。離線核對發現根電源域的 `powerChangeDone()` 回呼辨識有誤，修正效果待實機驗證。請暫停睡眠測試。若遇黑畫面，直接重新啟動進入 Linux，執行 `sudo bash tools/fetch-xnu-log.sh`，避免再次進入 macOS 覆寫日誌。
+KC `92add15f0435` 實測黑畫面是因為 arm64e PAC 下 `IOService::PMinit()` 的 `OSMemberFunctionCast` 比較傳回相同虛函式跳板，導致 `IOPMrootDomain` 漏設 `fPCDFunctionOverride` 並跳過 `powerChangeDone()`。目前已於 `IOService::PMinit()` 針對 `IS_ROOT_DOMAIN` 顯式設定 `fPCDFunctionOverride`（保留其他裝置與呼叫保護），並於 `IOPMrootDomain` 補充 `pmrd-wake-req`、`tasks-resumed`、`pmrd-on-done` 檢查點，待 KC `cb2d9c8d6af8` 實機單測階段 1 驗證。若遇黑畫面，直接重新啟動進入 Linux，執行 `sudo bash tools/fetch-xnu-log.sh`，避免再次進入 macOS 覆寫日誌。
 
 ## 原生驅動程式（`tools/stage1-kc/`）
 

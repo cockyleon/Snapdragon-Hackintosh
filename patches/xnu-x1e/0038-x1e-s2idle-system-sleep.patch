@@ -184,7 +184,7 @@ index 278be13..d31f21f 100644
  
  static bool
 diff --git i/iokit/Kernel/IOPMrootDomain.cpp w/iokit/Kernel/IOPMrootDomain.cpp
-index 4b42199..3435f2d 100644
+index 4b42199..49456b0 100644
 --- i/iokit/Kernel/IOPMrootDomain.cpp
 +++ w/iokit/Kernel/IOPMrootDomain.cpp
 @@ -529,6 +529,12 @@ enum {
@@ -200,7 +200,23 @@ index 4b42199..3435f2d 100644
  static IORootParent *   gPatriarch;
  static IONotifier *     gSysPowerDownNotifier = NULL;
  static UInt32           gSleepOrShutdownPending = 0;
-@@ -3214,6 +3220,11 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+@@ -1180,7 +1186,14 @@ void
+ IOPMrootDomain::updateConsoleUsers(void)
+ {
+ 	IOService::updateConsoleUsers(NULL, kIOMessageSystemHasPoweredOn);
+-	updateTasksSuspend(kTasksSuspendUnsuspended, kTasksSuspendNoChange);
++	const bool resumed = updateTasksSuspend(kTasksSuspendUnsuspended, kTasksSuspendNoChange);
++#if defined(__arm64__) && defined(BCM2837)
++	if (resumed && x1e_sleep_enabled()) {
++		x1e_sleep_checkpoint("tasks-resumed");
++	}
++#else
++	(void)resumed;
++#endif
+ }
+ 
+ bool
+@@ -3214,6 +3227,11 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
  		}
  #endif
  
@@ -212,7 +228,7 @@ index 4b42199..3435f2d 100644
  		getPlatform()->sleepKernel();
  
  		// The CPU(s) are off at this point,
-@@ -3393,6 +3404,23 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+@@ -3393,6 +3411,23 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
  		timeSinceReset = ml_get_time_since_reset();
  		kdebugTrace(kPMLogSystemWake, 0, (uintptr_t)(timeSinceReset >> 32), (uintptr_t) timeSinceReset);
  
@@ -236,7 +252,31 @@ index 4b42199..3435f2d 100644
  		if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
  			wranglerTickled = true;
  			fullWakeReason = kFullWakeReasonLocalUser;
-@@ -3776,6 +3804,11 @@ IOPMrootDomain::tellChangeDown( unsigned long stateNum )
+@@ -3433,6 +3468,11 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 		}
+ 		WAKEEVENT_UNLOCK();
+ 
++#if defined(__arm64__) && defined(BCM2837)
++		if (x1e_sleep_enabled()) {
++			x1e_sleep_checkpoint("pmrd-wake-req");
++		}
++#endif
+ 		changePowerStateWithTagToPriv(newState, kCPSReasonWake);
+ 		break;
+ 	}
+@@ -3452,6 +3492,11 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 		// state since the changePowerStateToPriv() issued at the tail
+ 		// end of SLEEP_STATE case should take care of that.
+ 		if (getPowerState() == ON_STATE) {
++#if defined(__arm64__) && defined(BCM2837)
++			if (x1e_sleep_enabled()) {
++				x1e_sleep_checkpoint("pmrd-on-done");
++			}
++#endif
+ 			changePowerStateWithTagToPriv(ON_STATE, kCPSReasonWake);
+ 		}
+ 		break;
+@@ -3776,6 +3821,11 @@ IOPMrootDomain::tellChangeDown( unsigned long stateNum )
  	    getPowerStateString((uint32_t) getPowerState()), getPowerStateString((uint32_t) stateNum));
  
  	if (SLEEP_STATE == stateNum) {
@@ -248,7 +288,7 @@ index 4b42199..3435f2d 100644
  		// Legacy apps were already told in the full->dark transition
  		if (!ignoreTellChangeDown) {
  			tracePoint( kIOPMTracePointSleepApplications );
-@@ -4012,6 +4045,11 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+@@ -4012,6 +4062,11 @@ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
  
  		tracePoint( kIOPMTracePointWakeApplications );
  		tellClients( kIOMessageSystemHasPoweredOn );
@@ -260,7 +300,7 @@ index 4b42199..3435f2d 100644
  	} else if (stateNum == AOT_STATE) {
  		if (getPowerState() == AOT_STATE) {
  			// Sleep was cancelled by idle cancel or revert
-@@ -7809,7 +7847,11 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+@@ -7809,7 +7864,11 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
  	// Conditions that prevent idle and demand system sleep.
  
  	do {
@@ -272,6 +312,29 @@ index 4b42199..3435f2d 100644
  			err = kPMConfigPreventSystemSleep;
  			break;
  		}
+diff --git i/iokit/Kernel/IOServicePM.cpp w/iokit/Kernel/IOServicePM.cpp
+index dfb7a2d..848297c 100644
+--- i/iokit/Kernel/IOServicePM.cpp
++++ w/iokit/Kernel/IOServicePM.cpp
+@@ -513,6 +513,18 @@ IOService::PMinit( void )
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
+ 		}
++#if defined(__arm64__) && defined(BCM2837) && \
++    !__has_builtin(__builtin_load_member_function_pointer) && \
++    __has_feature(ptrauth_member_function_pointer_type_discrimination)
++		// Without Apple clang's __builtin_load_member_function_pointer,
++		// OSMemberFunctionCast returns the same virtual thunk for every
++		// receiver, so the comparison above never detects overrides.
++		// Explicitly mark the root domain so IOPMrootDomain::powerChangeDone()
++		// runs on sleep/wake while leaving other devices and call guards intact.
++		if (IS_ROOT_DOMAIN) {
++			fPCDFunctionOverride = true;
++		}
++#endif
+ 
+ #if PM_VARS_SUPPORT
+ 		IOPMprot * prot = new IOPMprot;
 diff --git i/osfmk/arm64/x1e_s2idle.c w/osfmk/arm64/x1e_s2idle.c
 new file mode 100644
 index 0000000..0a28b6c

@@ -31,11 +31,11 @@ The baseline is macOS-DroidVM's k27 tree (xnu-12377, commit `2681bf7`); patches 
 | Power | 0002, 0020 (reset trace), 0028, 0029 (boot-hang watchdog), 0038 (S2Idle) |
 | Performance | 0024 (UI-critical thread groups), 0025 (hot-path caching and idle), 0033, 0037 |
 
-### Stage 1 sleep diagnostics (hardware test failed on 2026-12-19)
+### Stage 1 sleep diagnostics (root-domain override fixed, retest pending)
 
 System sleep is disabled by default. On the previous build, GPU command processor initialization timed out during recovery from Slumber after the display turned off. With both `debug.x1e_sleep_enable=1` and `debug.x1e_sleep_stage=1`, the driver prevents automatic and forced GPU power collapse while retaining the submission pause and resume notifications. Stage 1 tests the notification round trip and skips timed WFI. Sleep checkpoints take the NVMe I/O lock in thread context before writing to the existing iSC log range.
 
-The display stayed black on KC `92add15f0435`. The log contains `gpu-skip-collapse` and `clients-up` but lacks `clients-down`, `clients-only`, and `gpu-post`. Offline inspection found that the kernel failed to detect the root power domain’s `powerChangeDone()` override. A fix still needs hardware validation. Pause sleep testing. After a hang, boot directly into Linux and run `sudo bash tools/fetch-xnu-log.sh` before another macOS boot overwrites the log.
+KC `92add15f0435` stayed black because `IOService::PMinit()` compared `OSMemberFunctionCast` virtual thunks under arm64e PAC without `__builtin_load_member_function_pointer`, leaving `fPCDFunctionOverride` unset on `IOPMrootDomain` and skipping `powerChangeDone()`. `IOService::PMinit()` now explicitly sets `fPCDFunctionOverride` for `IS_ROOT_DOMAIN` while preserving other devices and call guards, and `IOPMrootDomain` adds `pmrd-wake-req`, `tasks-resumed`, and `pmrd-on-done` checkpoints. Stage 1 retest on KC `cb2d9c8d6af8` is pending hardware verification. After a hang, boot directly into Linux and run `sudo bash tools/fetch-xnu-log.sh` before another macOS boot overwrites the log.
 
 ## Native drivers (`tools/stage1-kc/`)
 

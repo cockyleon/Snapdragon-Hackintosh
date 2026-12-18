@@ -1,6 +1,6 @@
 # `dev` 分支（`226d5a9`）本次构建改动记录与六项特性逐项验收清单
 
-> **睡眠暂停测试（2026-12-19）** KC `92add15f0435` 阶段 1 黑屏，已强制重启。详见[第二十八节实测与排查](#s2idle-92add15f0435)。保留睡眠默认关闭，暂勿重跑任何旧版脚本或继续后续阶段。
+> **睡眠阶段 1 修复待复测（2026-12-19）** 已修复 `IOService::PMinit()` 在 arm64e PAC 下漏置根电源域 `fPCDFunctionOverride` 的问题，并构建部署新 KC `cb2d9c8d6af8`（默认仍关闭睡眠）。详见[第二十九节修复与复测清单](#s2idle-cb2d9c8d6af8)；请勿使用旧版脚本，先单测阶段 1。
 
 > 构建时间：2026-12-15  
 > 内核分支：`origin/dev` @ `226d5a9`  
@@ -2058,3 +2058,41 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
 ```
 
 保留完整日志，记录最后出现的检查点。重点查 `gpu-pre`、`gpu-skip-collapse`、`clients-down`、`clients-only`、`gpu-post`、`gpu-post-done` 和 `clients-up`。若见 `gpu-already-asleep` 或 `gpu-wake-failed`，单独记录 GPU 状态。若本版无法启动，抓取日志后可在 Linux 项目根目录用 `sudo bash build/s2idle-92add15f0435/backup-20261219-001148/rollback.sh` 校验并恢复上版启动载荷。
+
+---
+
+<a id="s2idle-cb2d9c8d6af8"></a>
+
+## 二十九、2026-12-19 S2Idle 阶段 1 修复构建（KC `cb2d9c8d6af8`，待实机单测）
+
+### 1. 根因修复与改动摘要（`patches/xnu-x1e/0038-x1e-s2idle-system-sleep.patch`）
+1. **修复根电源域 `powerChangeDone()` 漏调（`iokit/Kernel/IOServicePM.cpp`）**：
+   - 在启用 `HAS_APPLE_PAC` 且缺少 Apple Clang `__builtin_load_member_function_pointer` 的 arm64e 构建下，`OSMetaClassBase::_ptmf2ptf(self, func)` 忽略 `self` 直接返回重新签名的虚函数跳板，导致 `IOService::PMinit()` 的 `OSMemberFunctionCast` 比较恒等、跳过设置 `fPCDFunctionOverride`。
+   - 新增 `#if defined(__arm64__) && defined(BCM2837) && !__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination)` 保护分支，仅对 `IS_ROOT_DOMAIN` 显式置 `fPCDFunctionOverride = true`；完全保留其他设备原行为及 `all_done()` 中的 `fParentsKnowState` / `assertPMDriverCall` 保护。
+2. **补充根电源域回调与用户任务恢复检查点（`iokit/Kernel/IOPMrootDomain.cpp`）**：
+   - `IOPMrootDomain::powerChangeDone()`：`SLEEP_STATE` 唤醒请求前新增 `pmrd-wake-req`，`ON_STATE` 回调完成新增 `pmrd-on-done`；
+   - `IOPMrootDomain::updateConsoleUsers()`：`updateTasksSuspend(kTasksSuspendUnsuspended, ...)` 实际解冻用户任务后新增 `tasks-resumed`（全部仅在 `x1e_sleep_enabled()` 为真时记录）。
+
+### 2. 离线构建与校验结果
+- **补丁与单测**：`0038-x1e-s2idle-system-sleep.patch` 对干净 `k27` 基线（`2681bf7`）`patch --fuzz=0` 零报错合入、与构建树逐字节一致；`tools/stage1-kernel/test_x1e_s2idle.sh` 在 Clang 与 GCC（plain + ASan/UBSan）四组全绿。
+- **产物校验值**：
+  - `kernel-x1e.macho`：`845cd058efd4e02071fec889799cd99a7f9d3238e8c95ba1d2bb8a53853f988c`
+  - `kc-x1e.macho`：**`cb2d9c8d6af80c78db8388401017ad836c94f6aa098ecf3803105748df14965b`**（`108` fileset entries，8 项原生 kext 虚表检查 `0 problem slots`；内嵌 `com.apple.kernel` UUID **`03ECA561-36EC-3885-AC82-02319ED96B02`**）
+  - `kc-x1e.macho.adt`：`7065c496174ee760748ad4cbab7b43049c24384793254d4d40358de1d3f9fca2`（`verify_stage1.py` 全部通过）
+  - `kc-x1e.macho.gpuaddon`：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`
+  - `kc-x1e.macho.trustcache`：`5fd12444fdaef8b61a58c8bea2424f8f686ce0c421bff6253bdc7aa5e990a1a5`（原样保留）
+  - `config/unixnu.toml`：单个 `macOS 27` 启动项，`args` 长度 **`340 / 1023` 字节**，无睡眠 boot-arg 覆盖（默认 `enable=0, stage=3, flags=0, max=0`）。
+- **反汇编实锤**：`__ZN9IOService6PMinitEv` 末尾已编译出 `bl __ZN9IOService15getPMRootDomainEv` → `cmp x0, x19` → `orr w9, w9, #0x400`；`__ZN9IOService6PMinitEv`、`__ZN14IOPMrootDomain15powerChangeDoneEm`、`__ZN14IOPMrootDomain18updateConsoleUsersEv`、`__ZN14IOPMrootDomain14tellChangeDownEm`、`__ZN14IOPMrootDomain12tellChangeUpEm`、`__ZN9IOService8all_doneEv` 六个函数在 `kc-x1e.macho` 与带符号 `kernel-x1e-kc.macho` 中逐字节一致；10 个睡眠检查点字符串完整嵌入最终 KC。
+
+### 3. 回 macOS 单测阶段 1 步骤
+- 已将新 KC + `.adt` + `.gpuaddon` 部署至 `/boot/EFI/UniXNU/`（已自动备份旧 ESP，未改 `BootOrder`），并在 macOS 桌面放置绑定新内核 UUID 的一次性验证脚本 **`~/Desktop/S2Idle-cb2d9c8d6af8.command`**。
+- 重启进 `macOS 27`，确认**接通电源、保持开盖**，在终端运行（不要运行旧版 `S2Idle-92add15f0435.command`）：
+  ```bash
+  ~/Desktop/S2Idle-cb2d9c8d6af8.command
+  ```
+- **通过标准**：
+  1. 屏幕熄灭后数秒内自动亮屏回到桌面，脚本自然退出并自动恢复 `debug.x1e_sleep_enable=0`；
+  2. 桌面记录 `S2Idle-stage1-*` 中满足 `count=1 aborts=0 last_stage=1 last_flags=0 last_reason=clients(7) missing=0`，GPU 的 `entries` 与 `fail` 不增加且返回时 `slumber=0 gx=1`；
+  3. 日志出现完整检查点链：`will-sleep → will-sleep-priority → gpu-pre → gpu-skip-collapse → clients-down → clients-only → pmrd-wake-req → tasks-resumed → gpu-post → gpu-post-done → clients-up → pmrd-on-done`；
+  4. 人工确认屏幕亮度、键鼠、Wi-Fi、蓝牙、音频、文件读写和电池读数均正常。**到此停止，勿直接跳测阶段 2/3。**
+- **若仍黑屏卡死（>90 秒无恢复）**：长按电源键强制关机，**下一次开机务必直接选 Omarchy Linux（先别进 macOS，避免覆盖 iSC 日志环）**，执行 `sudo bash ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh` 保留完整现场。
