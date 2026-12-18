@@ -23,6 +23,8 @@ enum {
     X1ECdspMethodPerfVote    = 7u,
     X1ECdspMethodAneDequeue  = 8u,
     X1ECdspMethodAneComplete = 9u,
+    X1ECdspMethodMemMap      = 10u,
+    X1ECdspMethodMemUnmap    = 11u,
 };
 
 #define X1E_ANE_MAX_STRUCT 3584u
@@ -123,6 +125,33 @@ struct X1ECdspInvokeOut {
 struct X1ECdspPerfVoteIn {
     uint32_t enable;      // 1 = boost NSP + DDR BW floor, 0 = release
     uint32_t nspLevel;    // 0 = max
+};
+
+struct X1ECdspMemMapIn {
+    uint64_t length;      // requested size in bytes (kernel aligns up to 4 KiB)
+    uint64_t vaddrIn;     // requested DSP VA (usually 0)
+    uint32_t bufId;       // 0 = kernel allocates & maps new DMA buffer; != 0 = reuse existing ClientBuf
+    uint32_t flags;       // rflags (ADSP_MMAP_ADD_PAGES=0x1000, ADSP_MMAP_HEAP_ADDR=4, 0=static/fd, ...)
+};
+
+struct X1ECdspMemMapOut {
+    uint32_t bufId;       // ClientBuf id backing this mapping
+    int32_t  dspRet;      // DSP return code (0 = AEE_SUCCESS)
+    uint64_t dspIova;     // 64-bit SMMU IOVA ((cbReg << 32) | iova32)
+    uint64_t vaddrOut;    // DSP virtual address (vadsp) returned by INIT_MMAP / INIT_MEM_MAP
+    uint64_t alignedSize; // actual mapped byte size
+};
+
+struct X1ECdspMemUnmapIn {
+    uint64_t vaddrOut;    // DSP virtual address (vadsp) to unmap
+    uint64_t length;      // length from apps_mem_request_unmap
+    uint32_t bufId;       // optional (0 = lookup by vaddrOut)
+    uint32_t flags;       // optional
+};
+
+struct X1ECdspMemUnmapOut {
+    int32_t  dspRet;
+    uint32_t reserved;
 };
 
 struct X1ECdspAneDequeueIn {

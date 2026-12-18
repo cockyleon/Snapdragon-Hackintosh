@@ -2072,6 +2072,319 @@ IOReturn X1ECdspUserClient::handleAneComplete(IOExternalMethodArguments *args)
     return ret;
 }
 
+IOReturn X1ECdspUserClient::handleMemMap(IOExternalMethodArguments *args)
+{
+    if (args->structureInputSize != sizeof(X1ECdspMemMapIn) ||
+        args->structureOutputSize < sizeof(X1ECdspMemMapOut) ||
+        !args->structureInput || !args->structureOutput)
+        return kIOReturnBadArgument;
+    if (!fHasPd || fClientId == 0 || !x1e_cdsp_pas::gPas.glinkChanUp)
+        return kIOReturnNotReady;
+
+    const auto *in = static_cast<const X1ECdspMemMapIn *>(args->structureInput);
+    auto *out = static_cast<X1ECdspMemMapOut *>(args->structureOutput);
+    bzero(out, sizeof(*out));
+
+    if (!in->length || in->length > 256ULL * 1024ULL * 1024ULL)
+        return kIOReturnBadArgument;
+
+    uint32_t bufId = in->bufId;
+    uint64_t dspIova = 0ULL;
+    uint64_t mappedBytes = 0ULL;
+    bool newlyAllocated = false;
+
+    if (bufId == 0u) {
+        const uint64_t aligned = alignUp4k(in->length);
+        IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                            kIOMemoryMapperNone | kIOMemoryPageable;
+        IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithOptions(
+            TASK_NULL, opts, aligned, 4096ULL);
+        if (!bmd || bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            if (bmd) bmd->release();
+            return kIOReturnNoMemory;
+        }
+        cleanMdCache(bmd, aligned);
+
+        if (fSmmu.mapDescriptor(bmd, aligned, (aligned >= 0x200000ULL) ? 0x200000u : 4096u,
+                                &dspIova, &mappedBytes) != 0) {
+            bmd->complete(kIODirectionInOut);
+            bmd->release();
+            return kIOReturnNoMemory;
+        }
+
+        IOLockLock(fLock);
+        ClientBuf *slot = allocBufSlotLocked();
+        if (!slot) {
+            IOLockUnlock(fLock);
+            fSmmu.unmapIova(dspIova, mappedBytes);
+            bmd->complete(kIODirectionInOut);
+            bmd->release();
+            return kIOReturnNoResources;
+        }
+        slot->inUse          = true;
+        slot->imported       = false;
+        slot->readOnly       = false;
+        slot->dspMapped      = false;
+        slot->usedInitMmap   = false;
+        slot->kernelOwnedMap = true;
+        slot->bufId          = fNextBufId++;
+        slot->cpuToken       = 0u;
+        slot->reqBytes       = in->length;
+        slot->alignedBytes   = mappedBytes;
+        slot->dspIova        = dspIova;
+        slot->md             = bmd;
+        fMappedBytes        += mappedBytes;
+        bufId                = slot->bufId;
+        IOLockUnlock(fLock);
+        newlyAllocated = true;
+    } else {
+        IOLockLock(fLock);
+        ClientBuf *cb = findBufLocked(bufId);
+        if (!cb) {
+            IOLockUnlock(fLock);
+            return kIOReturnNotFound;
+        }
+        dspIova = cb->dspIova;
+        mappedBytes = cb->alignedBytes;
+        IOLockUnlock(fLock);
+    }
+
+    uint8_t *slotVa = nullptr;
+    uint64_t slotIova = 0ULL;
+    const int cslot = acquireCtrlSlot(&slotVa, &slotIova);
+    if (cslot < 0) {
+        if (newlyAllocated) {
+            IOLockLock(fLock);
+            if (ClientBuf *cb = findBufLocked(bufId)) releaseBufLocked(cb);
+            IOLockUnlock(fLock);
+        }
+        return kIOReturnBusy;
+    }
+
+    struct __attribute__((packed)) {
+        uint64_t addr;
+        uint64_t size;
+    } page = { dspIova, mappedBytes };
+
+    auto doInitMmap = [&](uint32_t useFlags, uint64_t *outVa, int32_t *outDsp) -> int {
+        struct __attribute__((packed)) {
+            int32_t  client_id;
+            uint32_t flags;
+            uint64_t vaddr;
+            int32_t  num;
+            uint32_t pad;
+        } req = { fClientId, useFlags, in->vaddrIn, static_cast<int32_t>(sizeof(page)), 0u };
+        uint64_t rspVaddr = 0ULL;
+        X1ECdspPackArg mArgs[3]{};
+        mArgs[0] = { &req,      sizeof(req),      0, 0, 0, 0, 0 };
+        mArgs[1] = { &page,     sizeof(page),     0, 0, 0, 0, 0 };
+        mArgs[2] = { &rspVaddr, sizeof(rspVaddr), 0, 0, 0, 0, 0 };
+        int r = muxSubmitInvoke(true, false, fPdMode, currentFastRpcTid(),
+                                slotVa, slotIova, kCtrlSlotBytes,
+                                0, X1E_CDSP_HANDLE_INIT,
+                                x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_MMAP, 2u, 1u, 0u, 0u),
+                                mArgs, 5000u, outDsp);
+        if (outVa) *outVa = rspVaddr;
+        return r;
+    };
+
+    auto doInitMemMap = [&](uint32_t useFlags, uint64_t *outVa, int32_t *outDsp) -> int {
+        struct __attribute__((packed)) {
+            int32_t  client_id;
+            int32_t  fd;
+            int32_t  offset;
+            uint32_t flags;
+            uint64_t vaddrin;
+            int32_t  num;
+            int32_t  data_len;
+        } req = { fClientId, static_cast<int32_t>(bufId), 0, useFlags, in->vaddrIn,
+                  static_cast<int32_t>(sizeof(page)), 0 };
+        uint64_t rspVaddr = 0ULL;
+        X1ECdspPackArg mArgs[4]{};
+        mArgs[0] = { &req,      sizeof(req),      0, 0, 0, 0, 0 };
+        mArgs[1] = { &page,     sizeof(page),     0, 0, 0, 0, 0 };
+        mArgs[2] = { &page,     0u,               0, 0, 0, 0, 0 };
+        mArgs[3] = { &rspVaddr, sizeof(rspVaddr), 0, 0, 0, 0, 0 };
+        int r = muxSubmitInvoke(true, false, fPdMode, currentFastRpcTid(),
+                                slotVa, slotIova, kCtrlSlotBytes,
+                                0, X1E_CDSP_HANDLE_INIT,
+                                x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_MEM_MAP, 3u, 1u, 0u, 0u),
+                                mArgs, 5000u, outDsp);
+        if (outVa) *outVa = rspVaddr;
+        return r;
+    };
+
+    const bool wantInitMmap =
+        (in->flags == 0x1000u /* ADSP_MMAP_ADD_PAGES */ ||
+         in->flags == 0x3000u /* ADSP_MMAP_ADD_PAGES_LLC */ ||
+         in->flags == 0x0004u /* ADSP_MMAP_HEAP_ADDR */ ||
+         in->flags == 0x0008u /* ADSP_MMAP_REMOTE_HEAP_ADDR */);
+
+    bool usedInitMmap = wantInitMmap;
+    uint32_t usedFlags = in->flags;
+    uint64_t rspVaddr = 0ULL;
+    int32_t dspRet = -1;
+    int rc = 0;
+
+    if (wantInitMmap) {
+        rc = doInitMmap(usedFlags, &rspVaddr, &dspRet);
+        if (rc == 0 && dspRet != 0 && usedFlags == 0x3000u) {
+            usedFlags = 0x1000u;
+            rc = doInitMmap(usedFlags, &rspVaddr, &dspRet);
+        }
+        if (rc == 0 && dspRet != 0) {
+            usedInitMmap = false;
+            usedFlags = in->flags;
+            rc = doInitMemMap(usedFlags, &rspVaddr, &dspRet);
+        }
+    } else {
+        rc = doInitMemMap(usedFlags, &rspVaddr, &dspRet);
+        if (rc == 0 && dspRet != 0) {
+            usedInitMmap = true;
+            rc = doInitMmap(usedFlags, &rspVaddr, &dspRet);
+        }
+    }
+    releaseCtrlSlot(cslot);
+
+    IOLog("[x1e-cdsp] MEM_MAP cid=%d buf=%u flags=0x%x(used=0x%x) len=0x%llx iova=0x%llx -> rc=%d dsp=0x%x vadsp=0x%llx (%s)\n",
+          fClientId, bufId, in->flags, usedFlags,
+          static_cast<unsigned long long>(mappedBytes),
+          static_cast<unsigned long long>(dspIova),
+          rc, static_cast<uint32_t>(dspRet),
+          static_cast<unsigned long long>(rspVaddr),
+          usedInitMmap ? "INIT_MMAP" : "INIT_MEM_MAP");
+
+    if (rc != 0 || dspRet != 0) {
+        if (newlyAllocated) {
+            IOLockLock(fLock);
+            if (ClientBuf *cb = findBufLocked(bufId)) releaseBufLocked(cb);
+            IOLockUnlock(fLock);
+        }
+        out->dspRet = (rc != 0) ? rc : dspRet;
+        args->structureOutputSize = sizeof(*out);
+        return (rc != 0) ? kIOReturnTimeout : kIOReturnSuccess;
+    }
+
+    IOLockLock(fLock);
+    if (ClientBuf *cb = findBufLocked(bufId)) {
+        cb->dspMapped    = true;
+        cb->usedInitMmap = usedInitMmap;
+        cb->dspMapFlags  = usedFlags;
+        cb->dspMapVaddr  = rspVaddr;
+    }
+    IOLockUnlock(fLock);
+
+    out->bufId       = bufId;
+    out->dspRet      = 0;
+    out->dspIova     = dspIova;
+    out->vaddrOut    = rspVaddr;
+    out->alignedSize = mappedBytes;
+    args->structureOutputSize = sizeof(*out);
+    return kIOReturnSuccess;
+}
+
+IOReturn X1ECdspUserClient::handleMemUnmap(IOExternalMethodArguments *args)
+{
+    if (args->structureInputSize != sizeof(X1ECdspMemUnmapIn) ||
+        args->structureOutputSize < sizeof(X1ECdspMemUnmapOut) ||
+        !args->structureInput || !args->structureOutput)
+        return kIOReturnBadArgument;
+    if (!fHasPd || fClientId == 0 || !x1e_cdsp_pas::gPas.glinkChanUp)
+        return kIOReturnNotReady;
+
+    const auto *in = static_cast<const X1ECdspMemUnmapIn *>(args->structureInput);
+    auto *out = static_cast<X1ECdspMemUnmapOut *>(args->structureOutput);
+    bzero(out, sizeof(*out));
+
+    uint32_t bufId = 0u;
+    bool usedInitMmap = false;
+    bool kernelOwned = false;
+    uint64_t vaddr = in->vaddrOut;
+    uint64_t mapLen = in->length;
+
+    IOLockLock(fLock);
+    ClientBuf *cb = in->bufId ? findBufLocked(in->bufId) : nullptr;
+    if (!cb && in->vaddrOut) {
+        for (uint32_t i = 0; i < kMaxClientBufs; ++i) {
+            if (fBufs[i].inUse && fBufs[i].dspMapped && fBufs[i].dspMapVaddr == in->vaddrOut) {
+                cb = &fBufs[i];
+                break;
+            }
+        }
+    }
+    if (cb) {
+        bufId        = cb->bufId;
+        usedInitMmap = cb->usedInitMmap;
+        kernelOwned  = cb->kernelOwnedMap;
+        if (cb->dspMapVaddr) vaddr = cb->dspMapVaddr;
+        if (cb->alignedBytes) mapLen = cb->alignedBytes;
+    }
+    IOLockUnlock(fLock);
+
+    if (!vaddr) {
+        out->dspRet = 0;
+        args->structureOutputSize = sizeof(*out);
+        return kIOReturnSuccess;
+    }
+
+    uint8_t *slotVa = nullptr;
+    uint64_t slotIova = 0ULL;
+    const int cslot = acquireCtrlSlot(&slotVa, &slotIova);
+    if (cslot < 0)
+        return kIOReturnBusy;
+
+    int32_t dspRet = -1;
+    int rc = 0;
+    if (usedInitMmap) {
+        struct __attribute__((packed)) {
+            int32_t  client_id;
+            uint32_t pad;
+            uint64_t vaddr;
+            uint64_t size;
+        } req = { fClientId, 0u, vaddr, mapLen };
+        X1ECdspPackArg uArg = { &req, sizeof(req), 0, 0, 0, 0, 0 };
+        rc = muxSubmitInvoke(true, false, fPdMode, currentFastRpcTid(),
+                             slotVa, slotIova, kCtrlSlotBytes,
+                             0, X1E_CDSP_HANDLE_INIT,
+                             x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_MUNMAP, 1u, 0u, 0u, 0u),
+                             &uArg, 5000u, &dspRet);
+    } else {
+        struct __attribute__((packed)) {
+            int32_t  client_id;
+            int32_t  fd;
+            uint64_t vaddrin;
+            uint64_t len;
+        } req = { fClientId, static_cast<int32_t>(bufId), vaddr, mapLen };
+        X1ECdspPackArg uArg = { &req, sizeof(req), 0, 0, 0, 0, 0 };
+        rc = muxSubmitInvoke(true, false, fPdMode, currentFastRpcTid(),
+                             slotVa, slotIova, kCtrlSlotBytes,
+                             0, X1E_CDSP_HANDLE_INIT,
+                             x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_MEM_UNMAP, 1u, 0u, 0u, 0u),
+                             &uArg, 5000u, &dspRet);
+    }
+    releaseCtrlSlot(cslot);
+
+    IOLog("[x1e-cdsp] MEM_UNMAP cid=%d buf=%u vadsp=0x%llx len=0x%llx -> rc=%d dsp=0x%x (%s)\n",
+          fClientId, bufId, static_cast<unsigned long long>(vaddr),
+          static_cast<unsigned long long>(mapLen), rc, static_cast<uint32_t>(dspRet),
+          usedInitMmap ? "INIT_MUNMAP" : "INIT_MEM_UNMAP");
+
+    if (bufId) {
+        IOLockLock(fLock);
+        if (ClientBuf *b = findBufLocked(bufId)) {
+            b->dspMapped   = false;
+            b->dspMapVaddr = 0ULL;
+            if (kernelOwned && rc == 0 && dspRet == 0)
+                releaseBufLocked(b);
+        }
+        IOLockUnlock(fLock);
+    }
+
+    out->dspRet = (rc != 0) ? rc : dspRet;
+    args->structureOutputSize = sizeof(*out);
+    return (rc != 0) ? kIOReturnTimeout : kIOReturnSuccess;
+}
+
 IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                            IOExternalMethodDispatch *, OSObject *, void *)
 {
@@ -2087,6 +2400,8 @@ IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
     case X1ECdspMethodPerfVote:    return handlePerfVote(args);
     case X1ECdspMethodAneDequeue:  return handleAneDequeue(args);
     case X1ECdspMethodAneComplete: return handleAneComplete(args);
+    case X1ECdspMethodMemMap:      return handleMemMap(args);
+    case X1ECdspMethodMemUnmap:    return handleMemUnmap(args);
     default:                       return kIOReturnUnsupported;
     }
 }

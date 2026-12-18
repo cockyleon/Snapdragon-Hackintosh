@@ -61,11 +61,19 @@ static constexpr uint32_t kAppsSmmuBytes = 0x100000u; // 1 MiB (qcom,x1e80100-sm
 
 static constexpr uint32_t kDwc3ProbeBytes = 0x10000u;
 static constexpr uint32_t kXhciWindowBytes = 0x8000u;
+static constexpr uint32_t kDwc3GsbusCfg0 = 0xC100u;
+static constexpr uint32_t kDwc3GsbusCfg1 = 0xC104u;
+static constexpr uint32_t kDwc3GrxThrCfg = 0xC10Cu;
 static constexpr uint32_t kDwc3Gctl = 0xC110u;
+static constexpr uint32_t kDwc3Guctl1 = 0xC11Cu;
 static constexpr uint32_t kDwc3Gsnpsid = 0xC120u;
 static constexpr uint32_t kDwc3Guctl = 0xC12Cu;
 static constexpr uint32_t kDwc3Gusb2PhyCfg = 0xC200u;
 static constexpr uint32_t kDwc3Gusb3PipeCtl = 0xC2C0u;
+static constexpr uint32_t kDwc3Guctl3 = 0xC60Cu;
+static constexpr uint32_t kDwc3Gfladj = 0xC630u;
+static constexpr uint32_t kDwc3Guctl1ParkDisableHs = 1u << 16;
+static constexpr uint32_t kDwc3Guctl1ParkDisableSs = 1u << 17;
 
 static inline uint32_t mmioRead32(volatile uint32_t *base, uint32_t off)
 {
@@ -1207,23 +1215,20 @@ public:
         return val;
     }
 
-    // Slot 420: intercept 32-bit register writes to prevent DWC3 U3 suspend dead-end
+    // Slot 420: intercept 32-bit register writes to clear USBCMD.EU3S and log PORTSC/PORTPMSC.
+    // Note: AppleUSBXHCI passes opBase (= capBase + 0x20, page-aligned + 0x20), so match (base & 0xfff) == 0x20
+    // rather than & 0x7fff (IOMemoryMap is 4 KiB-aligned, not 32 KiB-aligned).
     void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
     {
         uint32_t orig = value;
-        uint32_t regOff = static_cast<uint32_t>((base + offset) & 0x7fffu);
-        bool isPortSc = (regOff == 0x420u || regOff == 0x430u);
-        if (regOff == 0x20u) {
-            // USBCMD: clear EU3S (bit 10)
+        bool isOpBase = ((base & 0xfffu) == 0x20u);
+        if (isOpBase && offset == 0x00u) {
+            // USBCMD: clear EU3S (bit 10) to avoid DWC3 U3 save/restore side-effects
             value &= ~(1u << 10);
-        } else if (isPortSc) {
-            // PORTSC: block LWS=1 && PLS=3 (U3 Suspend), keeping port active in U0
-            if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
-                value &= ~((1u << 16) | (0xfu << 5));
-            }
+        } else if (isOpBase && (offset == 0x400u || offset == 0x410u || offset == 0x404u || offset == 0x414u)) {
             uint32_t n = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
             if (n < 40u) {
-                IOLog("[x1e-usb] regWrite32 PORTSC regOff=%#x orig=%#x -> wr=%#x\n", regOff, orig, value);
+                IOLog("[x1e-usb] regWrite32 op+%#x orig=%#x -> wr=%#x\n", offset, orig, value);
             }
         }
         volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
@@ -1311,65 +1316,77 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                           p + 1, psc, (psc >> 1) & 1u, (psc >> 9) & 1u, (psc >> 10) & 0xfu, (psc >> 5) & 0xfu);
                 }
             }
-            // At t+60s (after devices & DriverKit drivers are up), inspect Slot1 EP0..EP5 & recent IR[1] events
-            if ((desc.busNum == 0u || desc.busNum == 2u) && tag[2] == '6') {
-                IOLog("[x1e-usb]     %s PORTPMSC[1]=%#x PORTPMSC[2]=%#x\n",
-                      desc.name, mmioRead32(base, capLen + 0x404u), mmioRead32(base, capLen + 0x414u));
-                if (dcbaap >= 0x880000000ULL && dcbaap < 0xA80000000ULL) {
-                    if (IOMemoryDescriptor *dmd = IOMemoryDescriptor::withPhysicalAddress(dcbaap & ~0xfffULL, 4096u, kIODirectionIn)) {
-                        if (IOMemoryMap *dmap = dmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
-                            const uint64_t *dcbaa = reinterpret_cast<const uint64_t *>(dmap->getVirtualAddress());
-                            uint64_t s1 = dcbaa[1];
-                            if (s1 >= 0x880000000ULL && s1 < 0xA80000000ULL) {
-                                if (IOMemoryDescriptor *smd = IOMemoryDescriptor::withPhysicalAddress(s1 & ~0xfffULL, 4096u, kIODirectionIn)) {
-                                    if (IOMemoryMap *smap = smd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
-                                        const uint32_t *ctx = reinterpret_cast<const uint32_t *>(smap->getVirtualAddress() + (s1 & 0xfffu));
-                                        IOLog("[x1e-usb]     %s Slot1 Ctx[0..3]=%#x %#x %#x %#x\n",
-                                              desc.name, ctx[0], ctx[1], ctx[2], ctx[3]);
-                                        for (uint32_t dci = 1u; dci <= 6u; dci++) {
-                                            const uint32_t *ep = ctx + dci * 16u;
-                                            if (ep[0] == 0 && ep[1] == 0 && ep[2] == 0) continue;
-                                            IOLog("[x1e-usb]       %s DCI[%u]: state=%u type=%u mps=%u dq=%#llx avg=%u\n",
-                                                  desc.name, dci, ep[0] & 7u, (ep[1] >> 3) & 7u, (ep[1] >> 16) & 0xffffu,
-                                                  (unsigned long long)(((uint64_t)ep[3] << 32) | ep[2]), ep[4] & 0xffffu);
-                                        }
-                                        smap->release();
-                                    }
-                                    smd->release();
-                                }
-                            }
-                            dmap->release();
-                        }
-                        dmd->release();
-                    }
+            // At t+25s / t+60s on connected controllers, inspect Slots 1..4, PORTPMSC, and recent IR[0..1] events
+            if (tag[2] == '2' || tag[2] == '6') {
+                bool anyConn = false;
+                for (uint32_t p = 0; p < maxPorts && p < 8u; p++) {
+                    if (mmioRead32(base, capLen + 0x400u + p * 0x10u) & 1u)
+                        anyConn = true;
                 }
-                uint32_t rtsOff = mmioRead32(base, 0x18u) & ~0x1fu;
-                for (uint32_t ir = 0; ir < 2u; ir++) {
-                    uint32_t irBase = rtsOff + 0x20u + ir * 0x20u;
-                    uint32_t iman = mmioRead32(base, irBase + 0x00u);
-                    uint64_t erdp = ((uint64_t)mmioRead32(base, irBase + 0x18u) |
-                                    ((uint64_t)mmioRead32(base, irBase + 0x1Cu) << 32)) & ~0xfULL;
-                    IOLog("[x1e-usb]     %s IR[%u]: IMAN=%#x ERDP=%#llx\n", desc.name, ir, iman, (unsigned long long)erdp);
-                    if (erdp >= 0x880000000ULL && erdp < 0xA80000000ULL) {
-                        uint64_t pagePa = erdp & ~0xfffULL;
-                        if (IOMemoryDescriptor *emd = IOMemoryDescriptor::withPhysicalAddress(pagePa, 4096u, kIODirectionIn)) {
-                            if (IOMemoryMap *emap = emd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
-                                const XhciTrb *trbs = reinterpret_cast<const XhciTrb *>(emap->getVirtualAddress());
-                                uint32_t cur = (uint32_t)((erdp - pagePa) / 16u);
-                                uint32_t start = (cur >= 10u) ? (cur - 10u) : 0u;
-                                uint32_t end = (cur + 2u < 256u) ? (cur + 2u) : 256u;
-                                for (uint32_t k = start; k < end; k++) {
-                                    if (trbs[k].param == 0 && trbs[k].status == 0 && trbs[k].control == 0)
-                                        continue;
-                                    uint32_t t = (trbs[k].control >> 10) & 0x3fu;
-                                    uint32_t cc = (trbs[k].status >> 24) & 0xffu;
-                                    IOLog("[x1e-usb]       %s IR[%u] evt[%u]: type=%u cc=%u slot=%u ep=%u param=%#llx sts=%#x ctrl=%#x\n",
-                                          desc.name, ir, k, t, cc, (trbs[k].control >> 24) & 0xffu, (trbs[k].control >> 16) & 0x1fu,
-                                          (unsigned long long)trbs[k].param, trbs[k].status, trbs[k].control);
+                if (anyConn) {
+                    IOLog("[x1e-usb]     %s PORTPMSC[1]=%#x PORTPMSC[2]=%#x\n",
+                          desc.name, mmioRead32(base, capLen + 0x404u), mmioRead32(base, capLen + 0x414u));
+                    if (dcbaap >= 0x800000000ULL && dcbaap < 0x1000000000ULL) {
+                        if (IOMemoryDescriptor *dmd = IOMemoryDescriptor::withPhysicalAddress(dcbaap & ~0xfffULL, 4096u, kIODirectionIn)) {
+                            if (IOMemoryMap *dmap = dmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
+                                const uint64_t *dcbaa = reinterpret_cast<const uint64_t *>(dmap->getVirtualAddress() + (dcbaap & 0xfffu));
+                                for (uint32_t slot = 1u; slot <= 4u; slot++) {
+                                    uint64_t spa = dcbaa[slot];
+                                    if (spa < 0x800000000ULL || spa >= 0x1000000000ULL) continue;
+                                    if (IOMemoryDescriptor *smd = IOMemoryDescriptor::withPhysicalAddress(spa & ~0xfffULL, 4096u, kIODirectionIn)) {
+                                        if (IOMemoryMap *smap = smd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
+                                            const uint32_t *ctx = reinterpret_cast<const uint32_t *>(smap->getVirtualAddress() + (spa & 0xfffu));
+                                            IOLog("[x1e-usb]     %s Slot%u Ctx[0..3]=%#x %#x %#x %#x (route=%#x spd=%u hub=%u rport=%u nports=%u st=%u addr=%u)\n",
+                                                  desc.name, slot, ctx[0], ctx[1], ctx[2], ctx[3],
+                                                  ctx[0] & 0xfffffu, (ctx[0] >> 20) & 0xfu, (ctx[0] >> 26) & 1u,
+                                                  (ctx[1] >> 16) & 0xffu, (ctx[1] >> 24) & 0xffu,
+                                                  (ctx[3] >> 27) & 0x1fu, ctx[3] & 0xffu);
+                                            for (uint32_t dci = 1u; dci <= 6u; dci++) {
+                                                const uint32_t *ep = ctx + dci * 16u;
+                                                if (ep[0] == 0 && ep[1] == 0 && ep[2] == 0) continue;
+                                                IOLog("[x1e-usb]       %s S%u DCI[%u]: st=%u type=%u cerr=%u mps=%u dq=%#llx avg=%u\n",
+                                                      desc.name, slot, dci, ep[0] & 7u, (ep[1] >> 3) & 7u, (ep[1] >> 1) & 3u,
+                                                      (ep[1] >> 16) & 0xffffu,
+                                                      (unsigned long long)(((uint64_t)ep[3] << 32) | ep[2]), ep[4] & 0xffffu);
+                                            }
+                                            smap->release();
+                                        }
+                                        smd->release();
+                                    }
                                 }
-                                emap->release();
+                                dmap->release();
                             }
-                            emd->release();
+                            dmd->release();
+                        }
+                    }
+                    uint32_t rtsOff = mmioRead32(base, 0x18u) & ~0x1fu;
+                    for (uint32_t ir = 0; ir < 2u; ir++) {
+                        uint32_t irBase = rtsOff + 0x20u + ir * 0x20u;
+                        uint32_t iman = mmioRead32(base, irBase + 0x00u);
+                        uint64_t erdp = ((uint64_t)mmioRead32(base, irBase + 0x18u) |
+                                        ((uint64_t)mmioRead32(base, irBase + 0x1Cu) << 32)) & ~0xfULL;
+                        IOLog("[x1e-usb]     %s IR[%u]: IMAN=%#x ERDP=%#llx\n", desc.name, ir, iman, (unsigned long long)erdp);
+                        if (erdp >= 0x800000000ULL && erdp < 0x1000000000ULL) {
+                            uint64_t pagePa = erdp & ~0xfffULL;
+                            if (IOMemoryDescriptor *emd = IOMemoryDescriptor::withPhysicalAddress(pagePa, 4096u, kIODirectionIn)) {
+                                if (IOMemoryMap *emap = emd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
+                                    const XhciTrb *trbs = reinterpret_cast<const XhciTrb *>(emap->getVirtualAddress());
+                                    uint32_t cur = (uint32_t)((erdp - pagePa) / 16u);
+                                    uint32_t start = (cur >= 10u) ? (cur - 10u) : 0u;
+                                    uint32_t end = (cur + 2u < 256u) ? (cur + 2u) : 256u;
+                                    for (uint32_t k = start; k < end; k++) {
+                                        if (trbs[k].param == 0 && trbs[k].status == 0 && trbs[k].control == 0)
+                                            continue;
+                                        uint32_t t = (trbs[k].control >> 10) & 0x3fu;
+                                        uint32_t cc = (trbs[k].status >> 24) & 0xffu;
+                                        IOLog("[x1e-usb]       %s IR[%u] evt[%u]: type=%u cc=%u slot=%u ep=%u param=%#llx sts=%#x ctrl=%#x\n",
+                                              desc.name, ir, k, t, cc, (trbs[k].control >> 24) & 0xffu, (trbs[k].control >> 16) & 0x1fu,
+                                              (unsigned long long)trbs[k].param, trbs[k].status, trbs[k].control);
+                                    }
+                                    emap->release();
+                                }
+                                emd->release();
+                            }
                         }
                     }
                 }
@@ -1507,24 +1524,49 @@ bool X1EUsbManager::start(IOService *provider)
                          (prtCapDir == 1u || prtCapDir == 3u);
 
         if (validHost && enableHost) {
+            uint32_t dwc3Quirks = 1;
+            PE_parse_boot_argn("x1e-usb-dwc3-quirks", &dwc3Quirks, sizeof(dwc3Quirks));
+            uint32_t gsbus0 = mmioRead32(base, kDwc3GsbusCfg0);
+            uint32_t gsbus1 = mmioRead32(base, kDwc3GsbusCfg1);
+            uint32_t grxthr = mmioRead32(base, kDwc3GrxThrCfg);
+            uint32_t guctl1 = mmioRead32(base, kDwc3Guctl1);
+            uint32_t guctl = mmioRead32(base, kDwc3Guctl);
+            uint32_t guctl3 = mmioRead32(base, kDwc3Guctl3);
+            uint32_t phy2 = mmioRead32(base, kDwc3Gusb2PhyCfg);
+            uint32_t pipe3 = mmioRead32(base, kDwc3Gusb3PipeCtl);
+            uint32_t gfladj = mmioRead32(base, kDwc3Gfladj);
+            IOLog("[x1e-usb]   %s DWC3 pre: GSBUS0=%#x GSBUS1=%#x GRXTHR=%#x GUCTL=%#x GUCTL1=%#x GUCTL3=%#x PHY2=%#x PIPE3=%#x GFLADJ=%#x\n",
+                  desc.name, gsbus0, gsbus1, grxthr, guctl, guctl1, guctl3, phy2, pipe3, gfladj);
+
             // Apply X1E80100 DT quirks: force Host mode if OTG, disable clock gating (DSBLCLKGTNG),
-            // disable U2/U3 SUSPHY & ENBLSLPM, and enable GUCTL.HSTINAUTORETRY (bit 14).
+            // disable U2/U3 SUSPHY & ENBLSLPM, enable GUCTL.HSTINAUTORETRY (bit 14), and
+            // disable DWC31 SuperSpeed/HighSpeed Park Mode (GUCTL1[17:16]) to avoid SS Hub CC=4 errors.
             uint32_t newGctl = (gctl & ~(3u << 12)) | (1u << 12) | 1u;
             if (newGctl != gctl) {
                 mmioWrite32(base, kDwc3Gctl, newGctl);
                 IOLog("[x1e-usb]   %s GCTL %#x -> %#x (Host + DSBLCLKGTNG)\n", desc.name, gctl, newGctl);
             }
-            uint32_t phy2 = mmioRead32(base, kDwc3Gusb2PhyCfg);
             uint32_t newPhy2 = phy2 & ~((1u << 6) | (1u << 8)); // clear SUSPHY & ENBLSLPM
             if (newPhy2 != phy2)
                 mmioWrite32(base, kDwc3Gusb2PhyCfg, newPhy2);
-            uint32_t pipe3 = mmioRead32(base, kDwc3Gusb3PipeCtl);
             uint32_t newPipe3 = pipe3 & ~(1u << 17); // clear U3 SUSPHY
             if (newPipe3 != pipe3)
                 mmioWrite32(base, kDwc3Gusb3PipeCtl, newPipe3);
-            uint32_t guctl = mmioRead32(base, kDwc3Guctl);
             if (!(guctl & (1u << 14)))
                 mmioWrite32(base, kDwc3Guctl, guctl | (1u << 14));
+            if (dwc3Quirks) {
+                uint32_t newGuctl1 = guctl1 | kDwc3Guctl1ParkDisableSs | kDwc3Guctl1ParkDisableHs;
+                if (newGuctl1 != guctl1) {
+                    mmioWrite32(base, kDwc3Guctl1, newGuctl1);
+                    IOLog("[x1e-usb]   %s GUCTL1 %#x -> %#x (parkmode disable SS/HS)\n",
+                          desc.name, guctl1, newGuctl1);
+                }
+                if ((gsbus0 & 0xffff0000u) == 0u) {
+                    uint32_t newGsbus0 = gsbus0 | 0x22220000u; // match Linux AXI coherent REQINFO
+                    mmioWrite32(base, kDwc3GsbusCfg0, newGsbus0);
+                    IOLog("[x1e-usb]   %s GSBUSCFG0 %#x -> %#x\n", desc.name, gsbus0, newGsbus0);
+                }
+            }
 
             // Ensure xHCI is cleanly halted before SMMU route switch and AppleUSBXHCI::start().
             if ((usbcmd & 1u) || !(usbsts & 1u)) {

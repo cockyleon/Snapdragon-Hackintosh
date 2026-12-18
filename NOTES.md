@@ -326,27 +326,35 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **上游路线（`sqlsec/Snapdragon-Hackintosh#1`，2026-12-16）**：上游明确走 `0038-x1e-s2idle-system-sleep.patch` S2Idle 路线（含睡眠入口、唤醒原因记录、GPIO 92 盖子信号、CPU/GPU/输入恢复回调及 `bf82e68` 唤醒后重下发 80% 充电上限），但上游同样停留在 `sleep_enable=0` 默认关闭阶段。
 - **策略（2026-12-18）**：暂不修改 `0038`，等待上游 Issue #1 推进后再同步验证。
 
-### 9. 上游 Hexagon CDSP NPU（🧪 User PD 已 30 ms 拉起，卡在反向 RPC 缺 `apps_mem`）
+### 9. 上游 Hexagon CDSP NPU（🧪 第十二轮已补齐 `apps_mem` 反向 RPC、内核 `MEM_MAP/MEM_UNMAP` IOCTL 与 `p_align=0x1000` skel，待实机跑 `x1e_npu_bench`）
 
 - **第九轮实测（2026-12-18）**：`X1ECdspNpu` / `H11ANEIn`（16 core）/ `ANEDriver` 全部上线；`debug.x1e_cdsp_pas=2` **56 ms 一次性拉起 CDSP**（`st=11`, `glinkUp=1`, `rootPdStage=5`, `invOk=8`, `invErr=0`）；macOS 侧已零报错编出并安装 `/usr/local/lib/libcdsprpc.dylib`、`/usr/local/bin/x1e-npud`、带 entitlements 签名版 `/usr/local/libexec/x1e-aned` 与 `x1e_npu_bench`。当时因缺少 4 个高通 DSP 文件导致 `x1e_npu_bench` 报 `rc=-2`（`miss="libc++.so.1"`）。
 - **第十轮实测（2026-12-18）**：Linux 侧补齐 4 个 Hexagon ELF 至 `/usr/local/lib/dsp/` 后，macOS 实测 Root PD 已成功加载 `libc++.so.1` 与 `libc++abi.so.1`（`opensOk=2`, `last="libc++abi.so.1"`），但因固件 `c1-00075` 与 shell `c2-00033` 分支错配，`INIT_CREATE_ATTR` 报 `dsp=0x8000054f`（`AEE_EQURTBADASID`）。
-- **第十一轮 Linux 修复与实测（2026-12-18）**：Linux 侧将 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf,cdspr.jsn}` 统一对齐为本机 Windows `DriverStore` 同源 **`CDSP.HT.2.9.c2-00033-HAMOA-1`**（保留 `.00075.bak`）后，macOS 实测 `debug.x1e_cdsp_pas=2` 57 ms 拉起，**`x1e_npu_open(unsigned=1)` 首次成功（`rc=0 in 30.40–32.37 ms`，`cb=2, bank=68, sid=0xc02`）**，`0x8000054f` 彻底消失；但 `module_open(libx1e_npu_skel.so)` 在 `apps_std` 成功打开 `.so` 后，`rtld` 发起反向 RPC `remotectl_open("apps_mem")` 时被 `X1EFastRpcCore.c`（仅处理 `"apps_std"`）返回 `0x5`（`AEE_EUNSUPPORTED`），导致 `err="mmap hdrs failed (0x1000 B) at 0x0"`。此外两次 `INIT_RELEASE` 约 28 秒后出现一次无 panic 报告的硬复位（待结合 `fetch-xnu-log.sh` 排查是否由 `c2-00033` 固件或 USB Hub 报错循环触发）。下一轮按 `VERIFY-DEV.md` 第二十一章补齐 `apps_mem` 反向 RPC 并排查 `c1-00075` 同源 shell / 硬复位原因。
+- **第十一轮 Linux 修复与实测（2026-12-18）**：Linux 侧将 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf,cdspr.jsn}` 统一对齐为本机 Windows `DriverStore` 同源 **`CDSP.HT.2.9.c2-00033-HAMOA-1`**（保留 `.00075.bak`）后，macOS 实测 `debug.x1e_cdsp_pas=2` 57 ms 拉起，**`x1e_npu_open(unsigned=1)` 首次成功（`rc=0 in 30.40–32.37 ms`，`cb=2, bank=68, sid=0xc02`）**，`0x8000054f` 彻底消失；但 `module_open(libx1e_npu_skel.so)` 在 `apps_std` 成功打开 `.so` 后，`rtld` 发起反向 RPC `remotectl_open("apps_mem")` 时被 `X1EFastRpcCore.c` 返回 `0x5`（`AEE_EUNSUPPORTED`），导致 `err="mmap hdrs failed (0x1000 B) at 0x0"`。
+- **第十二轮 Linux 修复（2026-12-18）**：
+  - 对照 Qualcomm `quic/fastrpc` `apps_mem_skel.c` / `apps_mem_imp.c` 与 Linux `drivers/misc/fastrpc.c`，在 `X1EFastRpcCore.h/.c` 扩展 `remotectl_open("apps_mem")`（handle `2`，未注册回调时保持 `AEE_EUNSUPPORTED` 不影响 ADSP）与 `apps_mem` 方法 `0..3`（`request_map`/`request_unmap`/`request_map64` 含 +12 4B 对齐/`request_unmap64`）；
+  - 在 `X1ECdspAbi.h` / `X1ECdspService.h/.cpp` 新增 `X1ECdspMethodMemMap (10)` 与 `X1ECdspMethodMemUnmap (11)` IOCTL，内核复用 `fSmmu` 分配映射 DMA 页并通过 **`client_id=0` / `X1E_CDSP_HANDLE_INIT (1)`** 派发 `INIT_MMAP (4)` / `INIT_MEM_MAP (10)`（含自动回退）及 `INIT_MUNMAP (5)` / `INIT_MEM_UNMAP (11)`，并在 `libcdsprpc.c` 挂接 `lst_mem_map`/`lst_mem_unmap`；
+  - 在 `tools/cdsp-npu/build.sh` 增加 `-Wl,-z,max-page-size=0x1000`，重编 `libx1e_npu_skel.so`（`PT_LOAD Align=0x1000`）并 SHA-256 校验同步至 macOS `/usr/local/lib/dsp/libx1e_npu_skel.so`；`test_cdsp_host` 与 `test_fastrpc_sensors`（ASan/UBSan）全绿。
 
 ### 10. AppleSMC 电池健康「最大容量」显示 `—` 与「建议维修」（✅ 2026-12-18 第十轮实机完全毕业）
 
 - **根因（双层定位）**：① `build_x1e_adt.py` 的 `empty_nvram_proxy()` 原先缺少 2048 B CHRP v1 `system` 分区（`6a75abb` 补齐）；② `ArmDTPlatform::excludeList()` 原返回空表 `"()"`，导致 `IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 后新建空壳 `IOPlatformDevice` 遮蔽 `IODeviceTree:/options` 上的 `IODTNVRAM`，使所有 NVRAM 写入落入基类 `IORegistryEntry::setProperties()` 返回 `kIOReturnUnsupported`（`0xe00002c7`）。
 - **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`（跨重启持久化 `IONVRAMController` 另行按需跟进）。
 
-### 11. 802.1X 企业网 Wi-Fi（🧪 EAP-PEAP 认证已全线跑通，定位最后 2 行权限卡点）
+### 11. 802.1X 企业网 Wi-Fi（🧪 第十二轮已放行 `com.apple.wlan.authentication` entitlement 并核实 148 B `apple80211_key` 布局，待实机终验）
 
-- **第十一轮 Linux 移植与实测（2026-12-18）**：将归档分支 `archive/dev-a28483e` 中的 `78c1f54` 适配至当前含 AWDL 的 `dev` 基线（含 Claude 审查收敛：非企业网 join 保持旧行为、`kCipherKey` 容错不报 -3903、修 PMK 空转）并更新 `/usr/local/libexec/x1e-wpa_supplicant` 后，macOS 实测连接企业 802.1X Wi-Fi（5 GHz）已完整跑通关联、EAPOL 帧收发、证书信任与 **EAP-PEAP 认证成功**（`eapolclient: en0 EAP-PEAP: successfully authenticated`）；
-- **唯一卡点（实锤根因）**：macOS 802.1X User Mode 的 `eapolclient` 以当前普通用户（`uid 501`）运行，持有苹果官方 entitlement **`com.apple.wlan.authentication = true`** 但不是 `root`；在 `eapolclient` 认证成功后调用 `IOUC type 3 / APPLE80211_IOC_CIPHER_KEY`（`len=148`）下发 PMK/MSK 时，被 `X1EEthernet.cpp` 中 `X1EWifiUserClient::request()` 的 `if (set && !fAdministrator)` 直接拦截返回 **`0xe00002c1`（`kIOReturnNotPrivileged`）**，导致 4-way handshake 未触发。
-- **修复**：在 `X1EWifiUserClient::initWithTask()` 增加 `copyClientEntitlement(owningTask, "com.apple.wlan.authentication")` 判定，放行持有该 entitlement 的客户端执行 `APPLE80211_IOC_CIPHER_KEY` 等 802.1X `SET` 请求，重链部署即可毕业。
+- **第十一轮 Linux 移植与实测（2026-12-18）**：将归档分支 `archive/dev-a28483e` 中的 `78c1f54` 适配至当前含 AWDL 的 `dev` 基线并更新 `/usr/local/libexec/x1e-wpa_supplicant` 后，macOS 实测连接企业 802.1X Wi-Fi（5 GHz）已完整跑通关联、EAPOL 帧收发、证书信任与 **EAP-PEAP 认证成功**；唯一卡点为普通用户态 `eapolclient`（`uid 501`，持有 `com.apple.wlan.authentication = true`）下发 `APPLE80211_IOC_CIPHER_KEY`（`len=148`）被 `X1EWifiUserClient::request()` 拦截返回 `0xe00002c1`（`kIOReturnNotPrivileged`）。
+- **第十二轮 Linux 修复（2026-12-18）**：
+  - 在 `X1EEthernet.cpp` 的 `X1EWifiUserClient::initWithTask()` 新增 `copyClientEntitlement(owningTask, "com.apple.wlan.authentication")` 判定 `fWlanAuth`，并在 `request()` 中对 `en0` 放行 `fWlanAuth` 执行 `kAuthType (2)` / `kCipherKey (3)` / `kRsnIe (46)` / `kClearPmkCache (89)` 四类 802.1X `SET` 请求（其他被拒的 `SET` 打印诊断日志）；
+  - 对照 `apple80211_var.h` 逐字节核实 `len=148` 为 100 B `cipher_key_req` + 48 B WoWL KCK/KEK 尾部，`key[64]@16`、`key_ea[6]@92` 与 `PMK=6 / PMKSA=7 / MSK=9` 偏移完全一致。
 
-### 12. USB 有线网卡 / 扩展坞不识别（🧪 实锤卡在 USB 3.0 Hub 下游口 EP0 `0xe00002ed` 枚举失败）
+### 12. USB 有线网卡 / 扩展坞不识别（🧪 第十二轮已修复 DWC31 Park Mode / `regWrite32` / `GSBUSCFG0` 与 32 GB 槽位诊断，待实机验证）
 
-- **第十一轮 Linux 改动与实测（2026-12-18）**：Linux 侧先补齐去掉 `IOMatchDefer` 的 `X1EGenericUSBECMControl` / `X1EGenericUSBCDCComposite`（面向 Realtek RTL8153 `0bda:8153` Config 2 CDC-ECM）；但 macOS 实测接入 VIA Labs USB-C 扩展坞后，`USB3.0 Hub`（`0x2109/0817`，5 Gbps）与 `USB2.0 Hub`（`0x2109/2817`，480 Mbps）已在 `X1EUsbXhci@02000000` 正常枚举，而扩展坞内置网卡所在的 USB 3.0 Hub 4 号下游口（`AppleUSB30HubPort@02240000`）每次请求 `GET_DESCRIPTOR(type=0x01, len=18)` 均返回 **`status 0xe00002ed (transaction error): 0 bytes transferred`**，连续 8 次失败后触发 `persistent enumeration failures` 并循环重试（同时 `AppleUSB20HubPort@02140000` 报 `reset did not enable port`）。
-- **结论与排查方向**：在到达 CDC-ECM 匹配之前就卡在了设备枚举阶段（连 VID/PID 都未读出），根因位于 `X1EUsbXhci` / DWC3 控制器对 **USB 3.0 Hub 级联下游设备（Route String 非 0）** 的 EP0 事务、LPM/U1/U2 或 SMMU 映射配置；待解决 `0xe00002ed` 后，已预置的 `X1EGenericUSBECMControl` 将承接后续 RTL8153 Config 2 匹配。
+- **第十一轮实测（2026-12-18）**：接入 VIA Labs USB-C 扩展坞后，`USB3.0 Hub`（`0x2109/0817`，5 Gbps）与 `USB2.0 Hub`（`0x2109/2817`，480 Mbps）均正常枚举；但内置 Realtek RTL8153（`0bda:8153`）所在的 `AppleUSB30HubPort@02240000` 读设备描述符连续 8 次报 `0xe00002ed (transaction error): 0 bytes transferred`。
+- **第十二轮 Linux 定位与修复（2026-12-18）**：
+  - 拉取 `fetch-xnu-log.sh` 实锤 APPS SMMU `CB[73]` 已正常启用（SID `0x14a0/0x1420/0x1460` 均命中），反汇编 `AppleUSBXHCIDevice::setAddress` 确认 SuperSpeed `Address Device (BSR=0)` 已成功，卡在随后的 EP0 DATA IN；
+  - 采集 Linux `a600000.usb/regdump` 与 live sysfs（`4-1.4 = 0bda:8153`, `GSBUSCFG0=0x2222000e`, `GUCTL1=0x81001808`, `GUSB3PIPECTL=0x030e1002`），发现 `X1EUsbXhci::regWrite32()` 因 `((base + offset) & 0x7fffu)` 未考虑 4 KiB 映射对齐导致 `USBCMD.EU3S` 从未清除（`cmd=0x40d`），且 `logUsbDiagnostics()` 地址上限 `< 0xA80000000ULL` 跳过了 32 GB 机型（`dcbaap=0xe1d91f000`）的 Slot/ERDP 诊断；
+  - 在 `X1EUsbXhci.cpp` 中：1) 启用 DWC31 `GUCTL1` `PARKMODE_DISABLE_SS | PARKMODE_DISABLE_HS`（bit 17:16，可由 `x1e-usb-dwc3-quirks=0` 关闭）与 `GSBUSCFG0` AXI REQINFO 补齐并打印完整 DWC3 寄存器基线；2) 修正 `regWrite32` 匹配 `(base & 0xfffu) == 0x20u` 正确清除 `USBCMD.EU3S`；3) 放宽 `logUsbDiagnostics()` 范围至 `0x800000000..0x1000000000` 并在 `t+25s/t+60s` 导出 Slots 1..4 与 IR[0..1] 供必要时一步定位。
 
 ---
 

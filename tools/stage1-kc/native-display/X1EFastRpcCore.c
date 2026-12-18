@@ -215,6 +215,7 @@ uint32_t x1e_frpc_encode_outbufs(uint32_t n_outbufs, const X1EFrpcOutBuf *out_bu
 /* ==================== Reverse-RPC remotectl + apps_std ==================== */
 
 #define FRPC_LOCAL_HANDLE_APPS_STD  1u
+#define FRPC_LOCAL_HANDLE_APPS_MEM  2u
 
 static int cstr_valid(const X1EFrpcInBuf *b) {
     return b && b->ptr && b->len > 0u && b->ptr[b->len - 1u] == '\0';
@@ -290,6 +291,9 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             if (strcmp(name, "apps_std") == 0) {
                 out_handle = FRPC_LOCAL_HANDLE_APPS_STD;
                 dl_ret = 0u;
+            } else if (strcmp(name, "apps_mem") == 0 && ops && ops->mem_map) {
+                out_handle = FRPC_LOCAL_HANDLE_APPS_MEM;
+                dl_ret = 0u;
             } else {
                 out_handle = 0u;
                 dl_ret = X1E_FRPC_AEE_EUNSUPPORTED;
@@ -332,6 +336,77 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             return X1E_FRPC_AEE_SUCCESS;
         }
         return X1E_FRPC_AEE_EUNSUPPORTED;
+    }
+
+    /* ---- Handle 2: apps_mem (Qualcomm QAIC apps_mem_skel_invoke layout) ---- */
+    if (handle == FRPC_LOCAL_HANDLE_APPS_MEM) {
+        if (!ops || !ops->mem_map) {
+            if (ops && ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "apps_mem_unavail", X1E_FRPC_AEE_EUNSUPPORTED);
+            return X1E_FRPC_AEE_EUNSUPPORTED;
+        }
+        switch (method) {
+        case 0u: { /* apps_mem_request_map(i32 heapid, u32 lflags, u32 rflags, u32 vin, i32 len -> u32 vapps, u32 vadsp) */
+            if (n_in < 1u || ib[0].len < 20u) return X1E_FRPC_AEE_EBADPARM;
+            const int32_t  heapid = (int32_t)fr_rd32(ib[0].ptr + 0u);
+            const uint32_t lflags = fr_rd32(ib[0].ptr + 4u);
+            const uint32_t rflags = fr_rd32(ib[0].ptr + 8u);
+            const uint64_t vin    = (uint64_t)fr_rd32(ib[0].ptr + 12u);
+            const int64_t  len    = (int64_t)(int32_t)fr_rd32(ib[0].ptr + 16u);
+            uint64_t vapps = 0ULL, vadsp = 0ULL;
+            const int r = ops->mem_map(ops->ctx, heapid, lflags, rflags, vin, len, &vapps, &vadsp);
+            const uint32_t rc = (r == 0) ? X1E_FRPC_AEE_SUCCESS
+                                         : ((r == -1) ? X1E_FRPC_AEE_EFAILED : (uint32_t)r);
+            if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "request_map", rc);
+            if (rc != 0u) return rc;
+            uint8_t out0[8];
+            fr_wr32(out0 + 0u, (uint32_t)vapps);
+            fr_wr32(out0 + 4u, (uint32_t)vadsp);
+            X1EFrpcOutBuf ob[1] = { {out0, 8u} };
+            return pack_reply(out_wire, out_wire_cap, 1u, ob, out_wire_len);
+        }
+        case 1u: { /* apps_mem_request_unmap(u32 vadsp, i32 len) */
+            if (n_in < 1u || ib[0].len < 8u) return X1E_FRPC_AEE_EBADPARM;
+            const uint64_t vadsp = (uint64_t)fr_rd32(ib[0].ptr + 0u);
+            const int64_t  len   = (int64_t)(int32_t)fr_rd32(ib[0].ptr + 4u);
+            const int r = ops->mem_unmap ? ops->mem_unmap(ops->ctx, vadsp, len) : 0;
+            const uint32_t rc = (r == 0) ? X1E_FRPC_AEE_SUCCESS
+                                         : ((r == -1) ? X1E_FRPC_AEE_EFAILED : (uint32_t)r);
+            if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "request_unmap", rc);
+            return rc;
+        }
+        case 2u: { /* apps_mem_request_map64(i32 heapid, u32 lflags, u32 rflags, [pad 4], u64 vin, i64 len -> u64 vapps, u64 vadsp) */
+            if (n_in < 1u || ib[0].len < 32u) return X1E_FRPC_AEE_EBADPARM;
+            const int32_t  heapid = (int32_t)fr_rd32(ib[0].ptr + 0u);
+            const uint32_t lflags = fr_rd32(ib[0].ptr + 4u);
+            const uint32_t rflags = fr_rd32(ib[0].ptr + 8u);
+            const uint64_t vin    = fr_rd64(ib[0].ptr + 16u);
+            const int64_t  len    = (int64_t)fr_rd64(ib[0].ptr + 24u);
+            uint64_t vapps = 0ULL, vadsp = 0ULL;
+            const int r = ops->mem_map(ops->ctx, heapid, lflags, rflags, vin, len, &vapps, &vadsp);
+            const uint32_t rc = (r == 0) ? X1E_FRPC_AEE_SUCCESS
+                                         : ((r == -1) ? X1E_FRPC_AEE_EFAILED : (uint32_t)r);
+            if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "request_map64", rc);
+            if (rc != 0u) return rc;
+            uint8_t out0[16];
+            fr_wr64(out0 + 0u, vapps);
+            fr_wr64(out0 + 8u, vadsp);
+            X1EFrpcOutBuf ob[1] = { {out0, 16u} };
+            return pack_reply(out_wire, out_wire_cap, 1u, ob, out_wire_len);
+        }
+        case 3u: { /* apps_mem_request_unmap64(u64 vadsp, i64 len) */
+            if (n_in < 1u || ib[0].len < 16u) return X1E_FRPC_AEE_EBADPARM;
+            const uint64_t vadsp = fr_rd64(ib[0].ptr + 0u);
+            const int64_t  len   = (int64_t)fr_rd64(ib[0].ptr + 8u);
+            const int r = ops->mem_unmap ? ops->mem_unmap(ops->ctx, vadsp, len) : 0;
+            const uint32_t rc = (r == 0) ? X1E_FRPC_AEE_SUCCESS
+                                         : ((r == -1) ? X1E_FRPC_AEE_EFAILED : (uint32_t)r);
+            if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "request_unmap64", rc);
+            return rc;
+        }
+        default:
+            if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "apps_mem_unsup", X1E_FRPC_AEE_EUNSUPPORTED);
+            return X1E_FRPC_AEE_EUNSUPPORTED;
+        }
     }
 
     /* ---- Handle 1: apps_std ---- */

@@ -316,6 +316,59 @@ static void lst_log_call(void *vctx, uint32_t handle, uint32_t method, uint32_t 
     }
 }
 
+static int lst_mem_map(void *vctx, int32_t heapid, uint32_t lflags, uint32_t rflags,
+                       uint64_t vin, int64_t len, uint64_t *out_vapps, uint64_t *out_vadsp)
+{
+    lst_ctx_t *c = (lst_ctx_t *)vctx;
+    if (!c || !c->sess || c->sess->is_daemon || !c->sess->conn || len <= 0 || !out_vapps || !out_vadsp)
+        return -1;
+    struct X1ECdspMemMapIn in;
+    struct X1ECdspMemMapOut out;
+    memset(&in, 0, sizeof(in));
+    memset(&out, 0, sizeof(out));
+    in.length  = (uint64_t)len;
+    in.vaddrIn = vin;
+    in.bufId   = 0u;
+    in.flags   = rflags;
+    size_t out_sz = sizeof(out);
+    int kr = call_io(c->sess->conn, X1ECdspMethodMemMap, &in, sizeof(in), &out, &out_sz);
+    if (npu_debug_enabled()) {
+        fprintf(stderr,
+                "[x1e-npu-lst] apps_mem_map heap=%d lflags=0x%x rflags=0x%x vin=0x%llx len=0x%llx -> kr=0x%x dsp=0x%x buf=%u iova=0x%llx vadsp=0x%llx\n",
+                heapid, lflags, rflags, (unsigned long long)vin, (unsigned long long)len,
+                (unsigned)kr, (unsigned)out.dspRet, out.bufId,
+                (unsigned long long)out.dspIova, (unsigned long long)out.vaddrOut);
+    }
+    if (kr != 0 || out_sz < sizeof(out) || out.dspRet != 0)
+        return (out.dspRet != 0) ? out.dspRet : -1;
+    *out_vapps = out.dspIova;
+    *out_vadsp = out.vaddrOut;
+    return 0;
+}
+
+static int lst_mem_unmap(void *vctx, uint64_t vadsp, int64_t len)
+{
+    lst_ctx_t *c = (lst_ctx_t *)vctx;
+    if (!c || !c->sess || c->sess->is_daemon || !c->sess->conn)
+        return -1;
+    struct X1ECdspMemUnmapIn in;
+    struct X1ECdspMemUnmapOut out;
+    memset(&in, 0, sizeof(in));
+    memset(&out, 0, sizeof(out));
+    in.vaddrOut = vadsp;
+    in.length   = (len > 0) ? (uint64_t)len : 0ULL;
+    size_t out_sz = sizeof(out);
+    int kr = call_io(c->sess->conn, X1ECdspMethodMemUnmap, &in, sizeof(in), &out, &out_sz);
+    if (npu_debug_enabled()) {
+        fprintf(stderr,
+                "[x1e-npu-lst] apps_mem_unmap vadsp=0x%llx len=0x%llx -> kr=0x%x dsp=0x%x\n",
+                (unsigned long long)vadsp, (unsigned long long)len,
+                (unsigned)kr, (unsigned)out.dspRet);
+    }
+    if (kr != 0) return -1;
+    return out.dspRet;
+}
+
 static int invoke_direct_raw(x1e_npu_session_t *s, uint32_t handle, uint32_t sc,
                              const x1e_npu_arg_t *args, uint32_t timeout_ms);
 
@@ -420,6 +473,8 @@ static void *userpd_listener_main(void *arg)
     ops.eof_file   = lst_eof_file;
     ops.stat_path  = lst_stat_path;
     ops.log_call   = lst_log_call;
+    ops.mem_map    = lst_mem_map;
+    ops.mem_unmap  = lst_mem_unmap;
 
     uint32_t ret_rctx = 0u, ret_res = 0xFFFFFFFFu, ret_out_len = 0u;
     while (sess->lst_running) {

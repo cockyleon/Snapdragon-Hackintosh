@@ -39,11 +39,16 @@ public:
         bool                 inUse;
         bool                 imported;
         bool                 readOnly;
+        bool                 dspMapped;
+        bool                 usedInitMmap;
+        bool                 kernelOwnedMap;
         uint32_t             bufId;
         uint32_t             cpuToken;
+        uint32_t             dspMapFlags;
         uint64_t             reqBytes;
         uint64_t             alignedBytes;
         uint64_t             dspIova;
+        uint64_t             dspMapVaddr;
         IOMemoryDescriptor  *md;
         OSObject            *retainedSurf;
     };
@@ -69,6 +74,8 @@ private:
     IOReturn handlePerfVote(IOExternalMethodArguments *args);
     IOReturn handleAneDequeue(IOExternalMethodArguments *args);
     IOReturn handleAneComplete(IOExternalMethodArguments *args);
+    IOReturn handleMemMap(IOExternalMethodArguments *args);
+    IOReturn handleMemUnmap(IOExternalMethodArguments *args);
 
     void cleanupClient();
     int acquireCtrlSlot(uint8_t **outVa, uint64_t *outIova);

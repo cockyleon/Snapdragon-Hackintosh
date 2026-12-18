@@ -1611,24 +1611,36 @@ bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/cdsp-npu/ane_syste
      3. 确认 `AppleUSBXHCI` 为 VIA USB 3.0 Hub 配置 `Hub` Slot Context / `Configure Endpoint` 及对下游设备发 `Address Device` 时是否存在 64-bit 寄存器顺序、DMA cache 一致性或 xHCI quirk 遗漏；
      4. 若确认是网卡芯片本身进入低功耗或需特定 USB 配置（如 Realtek RTL8153/RTL8156 的多配置 ECM/NCM 切换），待枚举出 VID/PID 后一并确认 macOS 原生 CDC-NCM/ECM 匹配情况。
 
-### 3. 下一轮回 macOS 验收步骤
+### 3. 第十二轮 Linux 侧已完成交付摘要（2026-12-18）
+
+- **仓库已安全合并并直写同步至 macOS 分区**：将第十一轮本地 2 笔提交变基至 `origin/dev`（保留全部 macOS 实测记录与 Linux 代码），连同本轮修复共 3 笔提交已通过 git bundle 无损 fast-forward 同步进 macOS 侧仓库的 `dev` 分支（领先 `origin/dev` 3 笔提交），macOS 端验证完毕后直接 `git push origin dev` 即可。
+- **P0 · 802.1X 企业网 Wi-Fi**：`X1EEthernet.cpp` 新增 `fWlanAuth`（`copyClientEntitlement(owningTask, "com.apple.wlan.authentication")`），放行 `en0` 上 `kAuthType (2)` / `kCipherKey (3)` / `kRsnIe (46)` / `kClearPmkCache (89)` `SET`；逐字节核实 `len=148` 与 `cipher_key_req` 前 100 B（`key[64]@16`、`key_ea[6]@92`、`PMK=6/PMKSA=7/MSK=9`）完全对齐。
+- **P1 · USB 3.0 Hub 下游口 `0xe00002ed`**：通过 `fetch-xnu-log.sh` 核实 APPS SMMU `CB[73]` 已正常工作、Linux `a600000.usb/regdump` 显示 `GSBUSCFG0=0x2222000e`、`GUCTL1=0x81001808`、`4-1.4=0bda:8153`；在 `X1EUsbXhci.cpp` 启用 `GUCTL1` `PARKMODE_DISABLE_SS | PARKMODE_DISABLE_HS`（可传 `x1e-usb-dwc3-quirks=0` 关闭）与 `GSBUSCFG0` AXI REQINFO 兜底、修正 `regWrite32` 4 KiB 对齐以清除 `USBCMD.EU3S`、打印完整 DWC3 寄存器并修复 32 GB 机型 `logUsbDiagnostics()`（`t+25s/t+60s` 导出 Slots 1..4 与 IR[0..1]）。
+- **P1 · Hexagon CDSP NPU `apps_mem` 反向 RPC**：按 Qualcomm `apps_mem_skel.c` 与 Linux `fastrpc.c` 补齐 `X1EFastRpcCore.h/.c` `remotectl_open("apps_mem")`（handle `2`）与方法 `0..3`、`X1ECdspAbi.h` / `X1ECdspService.{h,cpp}` `X1ECdspMethodMemMap (10)` / `X1ECdspMethodMemUnmap (11)`（经 `cid=0` / `X1E_CDSP_HANDLE_INIT` 派发 `INIT_MMAP (4)` / `INIT_MEM_MAP (10)` 及对应 unmap）、`libcdsprpc.c` `lst_mem_map`/`lst_mem_unmap`；`tools/cdsp-npu/build.sh` 加入 `-Wl,-z,max-page-size=0x1000`，重编 `libx1e_npu_skel.so`（`Align=0x1000`，SHA-256 `8500cae3...`）并同步至 macOS `/usr/local/lib/dsp/libx1e_npu_skel.so`。
+- **单测与部署**：`test_cdsp_host`（含 `apps_mem` 与 `INIT_MEM_MAP`）与 `test_fastrpc_sensors`（ASan/UBSan）全绿；KC（13/13 原生 kext，0 problem slots）+ `verify_stage1.py`（`ALL STAGE 1 OFFLINE CHECKS PASSED`）通过；`unixnu.toml` `args` `340/1023` B；已通过 `tools/deploy-esp.sh --esp /boot` SHA-256 校验落盘（`BootNext=0003`，`BootOrder` 未改）。
+
+### 4. 第十二轮回 macOS 验收步骤
 ```bash
-# 1) 802.1X 企业网 Wi-Fi（连接企业网后检查 eapolclient 不再报 0xe00002c1，且 wpa_supplicant 完成 4-way handshake）
+# 0) 确认本地仓库已包含 Linux 第十一/十二轮共 3 笔提交（无需先 pull；验收记录提交后再 git push origin dev）
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh" && git status -sb && git log --oneline -n 4
+
+# 1) P0：802.1X 企业网 Wi-Fi（连接企业网后检查 eapolclient 不再报 0xe00002c1，且 wpa_supplicant 完成 4-way handshake）
 /usr/bin/log show --last 2m --predicate 'process == "eapolclient" OR process == "x1e-wpa_supplicant"' --style compact | tail -n 40
 sysctl -b debug.x1e_wifi_a80211_log | grep -E "type 3|cipher key|enterprise|802\.1X" | tail -n 20
 ifconfig en0
 
-# 2) USB 扩展坞有线网卡（确认 02240000 读出真实 VID/PID 且不再报 0xe00002ed，networksetup 出现有线网口）
+# 2) P1：USB 扩展坞有线网卡（确认 02240000 读出 0bda:8153 且不再报 0xe00002ed，networksetup 出现有线网口）
 ioreg -p IOUSB -w0
 networksetup -listallhardwareports
 /usr/bin/log show --last 2m --predicate 'processID == 0 AND subsystem == "com.apple.usb"' --style compact | tail -n 25
 
-# 3) Hexagon CDSP NPU（重编 libcdsprpc.dylib 并跑完整 x1e_npu_bench）
+# 3) P1：Hexagon CDSP NPU（必须先重编安装 libcdsprpc.dylib 以启用 apps_mem 回调，再跑完整 x1e_npu_bench）
 cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh"
 bash tools/cdsp-npu/build.sh
 sudo install -o root -g wheel -m 755 build/cdsp-npu/libcdsprpc.dylib /usr/local/lib/libcdsprpc.dylib
 sudo sysctl -w debug.x1e_cdsp_pas=2
 X1E_NPU_DEBUG=1 "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/build/cdsp-npu/x1e_npu_bench"
+sysctl debug.x1e_cdsp_stats
 ```
 
 

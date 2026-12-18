@@ -32,6 +32,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #pragma clang diagnostic push
@@ -56,7 +57,11 @@
 namespace {
 constexpr UInt64 kLinkSpeed = 1000 * 1000000ULL;
 constexpr uint32_t kSubfamilyWifi = 3; // IFNET_SUBFAMILY_WIFI (bsd/net/kpi_interface.h, private)
+constexpr uint32_t kA80211AuthType = 2u;
+constexpr uint32_t kA80211CipherKey = 3u;
 constexpr uint32_t kA80211CardCaps = 12u;
+constexpr uint32_t kA80211RsnIe = 46u;
+constexpr uint32_t kA80211ClearPmkCache = 89u;
 constexpr uint32_t kA80211VirtualIfCreate = 94u;
 constexpr uint32_t kA80211VirtualIfDelete = 95u;
 constexpr uint32_t kA80211GatewayAddr = 450u;
@@ -135,6 +140,7 @@ class X1EWifiUserClient : public IOUserClient {
         kDataAt = 8
     };
     bool fAdministrator = false;
+    bool fWlanAuth = false;
     bool fIsAwdl = false;
     IOBufferMemoryDescriptor *fEventRingBuffer = nullptr;
     IOBufferMemoryDescriptor *fEventRingState = nullptr;
@@ -153,6 +159,10 @@ public:
         if (!IOUserClient::initWithTask(owningTask, securityID, type))
             return false;
         fAdministrator = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+        if (OSObject *ent = copyClientEntitlement(owningTask, "com.apple.wlan.authentication")) {
+            fWlanAuth = (ent == kOSBooleanTrue);
+            ent->release();
+        }
         return true;
     }
     void haltEventPipe()
@@ -369,13 +379,21 @@ public:
                 memcpy(input + requestAt + 24, &length, 4);
             }
             if ((set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {
-                if (set && !fAdministrator) {
+                int32_t reqType = 0;
+                memcpy(&reqType, input + requestAt + 16, 4);
+                const bool wlanAuthAllowed =
+                    fWlanAuth && !fIsAwdl &&
+                    (reqType == static_cast<int32_t>(kA80211AuthType) ||
+                     reqType == static_cast<int32_t>(kA80211CipherKey) ||
+                     reqType == static_cast<int32_t>(kA80211RsnIe) ||
+                     reqType == static_cast<int32_t>(kA80211ClearPmkCache));
+                if (set && !fAdministrator && !wlanAuthAllowed) {
+                    if (fWlanAuth)
+                        IOLog("[x1e-net] wlan.auth client denied SET reqType=%d len=%u\n", reqType, length);
                     result = kIOReturnNotPrivileged;
                 } else {
                     if (sent < length)
                         memset(input + kDataAt + sent, 0, length - sent);
-                    int32_t reqType = 0;
-                    memcpy(&reqType, input + requestAt + 16, 4);
                     if (!fIsAwdl && gAwdlEnabled && set && reqType == static_cast<int32_t>(kA80211VirtualIfCreate)) {
                         uint32_t role = 0;
                         if (length >= 16)
