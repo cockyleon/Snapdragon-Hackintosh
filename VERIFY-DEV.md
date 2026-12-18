@@ -1,5 +1,7 @@
 # `dev` 分支（`226d5a9`）本次构建改动记录与六项特性逐项验收清单
 
+> **当前睡眠验收（2026-12-19）** 请直接看[第二十六节 S2Idle 阶段 1 复测](#s2idle-92add15f0435)，仅在 KC `92add15f0435` 上执行一次，在该节回填结果。此前的睡眠步骤仅留作历史记录。
+
 > 构建时间：2026-12-15  
 > 内核分支：`origin/dev` @ `226d5a9`  
 > 启动菜单：单个 `macOS 27` 启动项（`config/unixnu.toml` `args` 长度 **307 / 1023 字节**）
@@ -1862,3 +1864,47 @@ ifconfig en0
 
 
 
+---
+
+<a id="s2idle-92add15f0435"></a>
+
+## 二十六、2026-12-19 S2Idle 阶段 1 复测（KC `92add15f0435`，待实机验收）
+
+**本轮只做一次驱动睡前与恢复通知测试。** 保持开盖，不测合盖、阶段 2/3、定时唤醒或功耗。不要执行前文旧版 `9158032dd903` 的 `x1e_s2_once 1 0` 或 `test-s2idle.sh`。
+
+上次黑屏前，息屏约 754 ms 后出现 `CP[ME_INIT] TIMEOUT`，随后 GPU 固件握手重试。最后一个卡住的回调尚未确定。Linux 提交 `e2bf850` 在阶段 1 启用期间阻止 GPU 自动和强制下电，保留提交暂停与恢复通知，并让睡眠检查点改用加锁的 NVMe 刷盘路径。两项同时验证，单次通过不能确定根因。
+
+### 1. macOS 端操作
+
+1. 保存工作，接交流电，保持开盖。刚启动后先测这一项，不要先跑压测或手动打开睡眠开关。**若卡死后被迫重启，下次开机直接进 Omarchy Linux 抓日志**，详见第 3 节。
+2. 在 macOS 项目根目录以普通用户执行下列命令。脚本已随本次部署放在项目根目录，内置配套内核标识。桌面是同一脚本的副本，不要运行两遍。
+
+   ```bash
+   /bin/bash ./S2Idle-92add15f0435.command
+   ```
+
+3. 脚本核对运行内核、供电、盖子和睡眠状态。提示时由用户输入 `1` 并回车，再按本机提示授权。直接回车取消。任一检查失败就保留终端输出并停止，禁止绕过检查或手动补跑 `pmset sleepnow`。
+4. 观察是否自行亮屏、黑屏持续时间和脚本退出结果。保留桌面 `S2Idle-stage1-日期-时间-随机字符` 记录。脚本中断而系统仍可用时执行 `sudo sysctl -w debug.x1e_sleep_enable=0`，再用 `sysctl debug.x1e_sleep_enable` 确认已关闭。
+
+### 2. 判定与回填
+
+**请在本表回填实测值**，注明未测项。即使脚本通过也要人工检查外设，到此停止。
+
+| 检查项 | 通过条件或需记录的内容 | 实测 |
+|---|---|---|
+| 版本及基线 | 内核匹配，开盖接电，`enable=0 stage=3 flags=0 max=0 count=0 aborts=0` | 待测 |
+| 通知往返 | 未重启，`count=1 aborts=0 last_stage=1 last_flags=0 last_reason=clients(7) missing=0` | 待测 |
+| GPU | 前后 `entries` 和 `fail` 不变，返回时 `slumber=0 gx=1` | 待测 |
+| 恢复 | 自行亮屏，亮度、键盘、触控板、Wi-Fi、蓝牙、声音、文件读写、电池状态正常，退出后 `enable=0` | 待测 |
+| 结论与证据 | 通过、失败或未执行，附时间、黑屏时长、是否强制重启、日志文件名和异常原文 | 待测 |
+
+### 3. 黑屏或启动失败时保留现场
+
+脚本的 45 秒轮询无法处理内核卡死。若约 90 秒仍无响应，记下时间和外设反应。只有确认卡死、无法正常重启时才长按电源关机，未保存的数据可能丢失。**下一次开机在 UniXNU 菜单直接选 Omarchy Linux，先别进 macOS，避免覆盖 iSC 日志。** 在 Linux 项目根目录先执行以下命令。
+
+```bash
+log="build/s2idle-stage1-$(date +%Y%m%d-%H%M%S).log"
+sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-nvme|panic\(cpu' "$log" | tail -100
+```
+
+保留完整日志，记录最后出现的检查点。重点查 `gpu-pre`、`gpu-skip-collapse`、`clients-down`、`clients-only`、`gpu-post`、`gpu-post-done` 和 `clients-up`。若见 `gpu-already-asleep` 或 `gpu-wake-failed`，单独记录 GPU 状态。若本版无法启动，抓取日志后可在 Linux 项目根目录用 `sudo bash build/s2idle-92add15f0435/backup-20261219-001148/rollback.sh` 校验并恢复上版启动载荷。
