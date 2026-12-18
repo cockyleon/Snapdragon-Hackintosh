@@ -559,7 +559,7 @@
  unsigned nw_rx_dropped(void) { return rx_drops; }
 --- a/tools/prepare-supplicant.py
 +++ b/tools/prepare-supplicant.py
-@@ -61,6 +61,12 @@
+@@ -61,6 +61,15 @@
          '#include "notify.h"\n#ifdef CONFIG_DRIVER_SHENG\n#include "nw_supplicant_frontend.h"\n#endif')
  replace("wpa_supplicant/notify.c", "\twpas_dbus_signal_sae_password_mismatch(wpa_s);",
          '#ifdef CONFIG_DRIVER_SHENG\n\tnw_supplicant_auth_failed(wpa_s, "WRONG_KEY");\n#endif\n\twpas_dbus_signal_sae_password_mismatch(wpa_s);')
@@ -569,6 +569,9 @@
 +replace("src/rsn_supp/pmksa_cache.c",
 +        "#if defined(IEEE8021X_EAPOL) && !defined(CONFIG_NO_WPA)",
 +        "#if (defined(IEEE8021X_EAPOL) || defined(CONFIG_DRIVER_SHENG)) && !defined(CONFIG_NO_WPA)")
++replace("src/rsn_supp/wpa.c",
++        "\t} else if (wpa_key_mgmt_wpa_ieee8021x(sm->key_mgmt) && sm->eapol) {",
++        "#ifdef CONFIG_DRIVER_SHENG\n\t} else if (wpa_key_mgmt_wpa_ieee8021x(sm->key_mgmt)) {\n#else\n\t} else if (wpa_key_mgmt_wpa_ieee8021x(sm->key_mgmt) && sm->eapol) {\n#endif")
  for name, data in staged.items():
      write_changed(out / name, data)
  for relative, source in {
@@ -629,7 +632,7 @@
      }
      nw_supplicant_request(driver->context, view);
      return;
-@@ -456,23 +482,87 @@
+@@ -456,23 +482,89 @@
        event.assoc_info.req_ies = nw_control_get(view, NW_CONTROL_ATTR_REQUEST_IE, &event.assoc_info.req_ies_len);
        event.assoc_info.freq = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
        wpa_supplicant_event(driver->context, EVENT_ASSOC, &event);
@@ -694,7 +697,9 @@
 +      break;
 +    }
 +    if (key_len < 16 || key_len > 64) break;
-+    nw_supplicant_set_external_pmk(driver->context, key, key_len, bssid);
++    const u8 *pmk_bssid = (bssid && !is_zero_ether_addr(bssid)) ? bssid :
++                          (!is_zero_ether_addr(driver->bssid) ? driver->bssid : NULL);
++    nw_supplicant_set_external_pmk(driver->context, key, key_len, pmk_bssid);
 +    driver->pmk_ready = 1;
 +    wpa_printf(MSG_INFO, "sheng: 802.1X PMK ready (%zu bytes, buffered=%zu)", key_len, driver->pending_eapol_len);
 +    if (driver->enterprise_mode)
@@ -756,7 +761,7 @@
  #ifdef CONFIG_SAE
  #include "common/sae.h"
  #endif
-@@ -14,6 +15,51 @@
+@@ -14,6 +15,61 @@
  extern void nw_sheng_report_auth_failure(void *priv);
  extern void nw_sheng_report_request_failure(void *priv, unsigned operation, int status);
  
@@ -779,7 +784,6 @@
 +void nw_supplicant_set_external_pmk(void *context, const uint8_t *pmk, size_t len, const uint8_t *bssid)
 +{
 +  struct wpa_supplicant *supplicant = context;
-+  (void)bssid;
 +  nw_supplicant_clear_external_pmk();
 +  if (!pmk || len < 16 || len > sizeof(external_pmk)) return;
 +  os_memcpy(external_pmk, pmk, len);
@@ -787,7 +791,18 @@
 +  if (supplicant && supplicant->wpa) {
 +    size_t use_len = wpa_key_mgmt_sha384(supplicant->key_mgmt) ? 48 : 32;
 +    if (len < use_len) use_len = len;
-+    wpa_sm_set_pmk(supplicant->wpa, external_pmk, use_len, NULL, NULL);
++    const u8 *aa = NULL;
++    if (bssid && !is_zero_ether_addr(bssid))
++      aa = bssid;
++    else if (!is_zero_ether_addr(supplicant->bssid))
++      aa = supplicant->bssid;
++    else if (!is_zero_ether_addr(supplicant->pending_bssid))
++      aa = supplicant->pending_bssid;
++    wpa_sm_set_pmk(supplicant->wpa, external_pmk, use_len, NULL, aa);
++    if (aa)
++      wpa_printf(MSG_INFO, "sheng: external PMK installed len=%zu bssid=" MACSTR, use_len, MAC2STR(aa));
++    else
++      wpa_printf(MSG_INFO, "sheng: external PMK installed len=%zu bssid=none", use_len);
 +  }
 +}
 +

@@ -1751,10 +1751,50 @@ ifconfig en0
 
 ---
 
-## 二十四、2026-12-18 第十四轮 macOS 实机验收（USB 扩展坞/有线千兆网卡/鼠标 & 802.1X 企业网双线毕业）
+## 二十四、2026-12-18 第十四轮 Linux 修复落地与回 macOS 验收清单
+
+### 1. 本轮修改摘要（全部构建与校验通过）
+1. **802.1X 企业网 Wi-Fi 双路径 PMKSA 修复 + FT-802.1X 位掩码修正**：
+   - `patches/drivers/Ath12kWifi-8021x-enterprise.patch`：
+     - `userspace/driver_sheng.c` + `userspace/nw_supplicant_frontend.c`：`nw_supplicant_set_external_pmk()` 按 `bssid -> driver->bssid -> supplicant->bssid -> supplicant->pending_bssid` 传入真实 BSSID 给 `wpa_sm_set_pmk()`，使 `_pmksa_cache_add` 立即计算 PMKID 并写入 `sm->cur_pmksa`，并输出 `sheng: external PMK installed len=... bssid=...` 日志（不打印密钥字节）；
+     - `tools/prepare-supplicant.py`：在 `src/rsn_supp/wpa.c` `wpa_supplicant_get_pmk()` 中为 `CONFIG_DRIVER_SHENG` 放宽 `&& sm->eapol` 判空（审计全文件确认为唯一一处 `&& sm->eapol` 门禁），使 M1 兜底路径 `_nw_supplicant_get_pmk -> _pmksa_cache_add -> _pmksa_cache_get` 同样可达；
+   - `tools/stage1-kc/native-wifi/X1EApple80211.cpp`：修正 `kAuthUpperFt8021x = 0x0080u`（对齐本机 `eapolclient` 反汇编集合 `0x1/0x4/0x80/0x800/0x8000`）；
+   - **二进制反汇编实锤**：新编 `x1e-wpa_supplicant`（SHA-256 `509e391c32ace399fa7e870ca8feadd478a30173593ea4bcab95d166795184d3`）已确认 `_nw_supplicant_set_external_pmk` 携带真实 BSSID 调 `_wpa_sm_set_pmk`，且 `_wpa_supplicant_get_pmk` 已无 `sm->eapol` 判空、直达 `_nw_supplicant_get_pmk` 与 `_pmksa_cache_add`。已同步写入 macOS `/usr/local/libexec/x1e-wpa_supplicant`（`root:wheel 0755` + SHA-256 校验）与 `.gpuaddon`。
+2. **USB 扩展坞 / 全 Hub 下游口通用唤醒 + `debug.x1e_usb_log` 日志环**：
+   - `tools/stage1-kc/native-usb/X1EUsbXhci.cpp`：
+     - 放开 `X1EUsbXhci::opaque299_226219` 对所有设备统一返回 `X1EUsbTouchDevice::create(this, speed & 0xffu, address)`（可通过 boot-arg `x1e-usb-hub-wake=0` 回退至仅显示器触摸屏模式）；
+     - 在 `X1EUsbTouchDevice::deviceRequest` 拦截 Hub 下游设备的 `GET_DESCRIPTOR (0x80, 0x06, 0x0100, wLength==8 || 18)`，沿 IORegistry 收集最多 4 级 Hub 跳点并由外向内唤醒：`AppleUSB20HubPort` 清 `PORT_SUSPEND`（`0x23, 1, 2, port, 0` + 等 25 ms 轮询），`AppleUSB30HubPort` 置 `PORT_LINK_STATE = U0`（`0x23, 3, 5, (0<<8)|port, 0` + 等 15 ms 轮询）；每次均记录 `GET_PORT_STATUS` 与 `GET_DESCRIPTOR` 返回值；
+     - 新增 64 KiB 中断安全环形日志 `debug.x1e_usb_log`（`SYSCTL_OID_MANUAL`，非 root 可直接 `sysctl -b debug.x1e_usb_log`），全量镜像 `[x1e-usb]` 与 `X1EUsbTouch` 日志；若热插拔出现 Hub 描述符失败，自动在后台补抓最多 4 次 `hub-err` 快照（含 `PORTPMSC`、`Slot1..4`、`DCI[1..6]`、`IR[0..1]`）。
+3. **验证与部署**：
+   - `test_usb_touch`（ASan/UBSan）通过；`KC_ONLY=1 build-kc-x1e.sh` 零报错重链完成；`verify_kc` 校验通过（`85.66 MiB`, `108 fileset entries`）；`config/unixnu.toml` `args` 长度 `340 <= 1023`；新 KC + `.gpuaddon` + `.adt` 已部署至 `/boot`。
+
+### 2. 第十四轮回 macOS 验收步骤（直接重启进 macOS，无需手动重装 supplicant）
+```bash
+# 1) 802.1X 企业网 Wi-Fi 验收（连接企业网后执行，确认 PMK 安装、4-way 完成且拿到 IP）
+shasum -a 256 /usr/local/libexec/x1e-wpa_supplicant
+/usr/bin/log show --last 3m --predicate 'process == "eapolclient" OR process == "x1e-wpa_supplicant"' --style compact | tail -n 60
+sysctl -b debug.x1e_wifi_a80211_log | grep -E "cipher key|802\.1X|4-way|enterprise" | tail -n 25
+ifconfig en0
+
+# 2) USB 扩展坞（RTL8153 有线网卡 + 外接鼠标/U盘）验收 + 完整 xHCI/Hub 日志采集
+{
+  echo "=== 1. debug.x1e_usb_log ==="
+  sysctl -b debug.x1e_usb_log
+  echo ""
+  echo "=== 2. IOUSB tree & network ports ==="
+  ioreg -p IOUSB -w0
+  networksetup -listallhardwareports
+} | tee "$HOME/Desktop/usb-round14-diag.txt"
+```
+- **若扩展坞网卡/鼠标直接出现**：`networksetup -listallhardwareports` 应出现 USB 10/100/1000 LAN（`en1`/`en2`）并可 DHCP 拿 IP，`debug.x1e_usb_log` 中可见 `hub-wake ... -> ...` 与 `hub-desc ... -> ret=0x0 xfer=18`。
+- **若仍有 Hub 下游口失败**：`~/Desktop/usb-round14-diag.txt` 中的 `debug.x1e_usb_log` 将首次无损给出真实 `wPortStatus`/`PLS`、`DWC3 pre`、`PORTPMSC`、`Slot1..4`、`DCI[1..6]` 与 `IR[0..1]` 现场，切回 Linux 即可一击定音。
+
+---
+
+## 二十五、2026-12-18 第十四轮 macOS 实机验收（USB 扩展坞/有线千兆网卡/鼠标 & 802.1X 企业网双线毕业）
 
 > **验收环境与产物核对**：
-> - 机型/系统：Lenovo Yoga Slim 7x 83ED，macOS 27.3（`25.5.0`）；Linux 侧第十四轮代码尚未推至 `origin/dev`（切回 Linux 后请先提交本地源码再用 `git pull --rebase origin dev` 合并本文档，严禁 `reset --hard`）。
+> - 机型/系统：Lenovo Yoga Slim 7x 83ED，macOS 27.3（`25.5.0`）。
 > - 本轮生效产物：
 >   1. **新 KC（`X1EUsbXhci` 通用 `x1e-usb-hub-wake=1` + `debug.x1e_usb_log`）**；
 >   2. **新版 `/usr/local/libexec/x1e-wpa_supplicant`**（`851,072 B`，`Dec 18 18:03`，SHA-256 `509e391c32ace399fa7e870ca8feadd478a30173593ea4bcab95d166795184d3`）。
@@ -1777,7 +1817,6 @@ ifconfig en0
   2. **避免切换网络时无谓重启 `x1e-wpa_supplicant`**（排查 `18:20:16.66` 触发重启的来源）；
   3. **附记**：`State:/Network/Interface/en0/AirPort` 中 `BusyUI` 仍留 `TRUE`（实测顶部菜单栏 UI 显示正常，暂不影响使用）；
   4. **待测遗留**：第十二轮补齐的 Hexagon CDSP NPU `apps_mem`（需先在 macOS `bash tools/cdsp-npu/build.sh` 并安装新版 `libcdsprpc.dylib` 后跑 `x1e_npu_bench`）尚未在本轮测试，可择机单测。
-
 
 
 

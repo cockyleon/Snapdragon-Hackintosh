@@ -18,10 +18,13 @@
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDInterface.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
-#if X1E_USB_TOUCH_TEST
+#include <mach/mach_time.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
-#endif
+#include <stdarg.h>
+#include <string.h>
 #include "X1EUsbTouch.h"
 #include "X1EUsbXhciABI.h"
 #include "../native-display/X1EPlatformShared.h"
@@ -310,9 +313,91 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
 static uint64_t gXhciReads64 = 0;
 static uint64_t gXhciWrites64 = 0;
 static uint32_t gPortScWrLogCount = 0;
+static uint32_t gUsbHubWakeEnabled = 1;
+static uint32_t gUsbHubWakeLogCount = 0;
+static uint32_t gUsbHubDescLogCount = 0;
+static uint32_t gUsbErrDiagPending = 0;
+static uint32_t gUsbErrDiagCount = 0;
 static IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
 static uint32_t gSmmuBank = ~0u;
 static uint32_t gSmmuPages = 0;
+
+// In-memory diagnostic ring exposed as `sysctl -b debug.x1e_usb_log` (non-root readable).
+// Custom KC kexts hit OSLog UUID mismatch in `log show`, so mirroring all [x1e-usb] lines
+// here gives clean, timestamped boot + hot-plug + Hub-wake diagnostics without root.
+static constexpr size_t kUsbRingBytes = 64u * 1024u;
+static char *gUsbRing = nullptr;
+static size_t gUsbRingAt = 0;
+static bool gUsbRingFull = false;
+static IOSimpleLock *gUsbRingLock = nullptr;
+static bool gUsbLogRegistered = false;
+
+static void usbRingInit()
+{
+    if (!gUsbRing)
+        gUsbRing = static_cast<char *>(IOMallocData(kUsbRingBytes));
+    if (!gUsbRingLock)
+        gUsbRingLock = IOSimpleLockAlloc();
+}
+
+static void usbRingAdd(const char *line)
+{
+    if (!gUsbRing || !gUsbRingLock || !line)
+        return;
+    char stamp[24];
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    snprintf(stamp, sizeof(stamp), "%llu.%03llu ",
+             (unsigned long long)(ns / 1000000000ULL),
+             (unsigned long long)((ns / 1000000ULL) % 1000ULL));
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(gUsbRingLock);
+    const char *parts[2] = { stamp, line };
+    for (const char *part : parts) {
+        for (const char *c = part; *c; ++c) {
+            gUsbRing[gUsbRingAt++] = *c;
+            if (gUsbRingAt == kUsbRingBytes) {
+                gUsbRingAt = 0;
+                gUsbRingFull = true;
+            }
+        }
+    }
+    IOSimpleLockUnlockEnableInterrupt(gUsbRingLock, state);
+}
+
+static void usbLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void usbLog(const char *fmt, ...)
+{
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    usbRingAdd(line);
+    IOLog("%s", line);
+}
+
+static int x1eUsbLogSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    if (!gUsbRing || !gUsbRingLock)
+        return ENOENT;
+    char *copy = static_cast<char *>(IOMallocData(kUsbRingBytes));
+    if (!copy)
+        return ENOMEM;
+    size_t n = 0;
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(gUsbRingLock);
+    if (gUsbRingFull) {
+        memcpy(copy, gUsbRing + gUsbRingAt, kUsbRingBytes - gUsbRingAt);
+        n = kUsbRingBytes - gUsbRingAt;
+    }
+    memcpy(copy + n, gUsbRing, gUsbRingAt);
+    n += gUsbRingAt;
+    IOSimpleLockUnlockEnableInterrupt(gUsbRingLock, state);
+    const int err = SYSCTL_OUT(req, copy, n);
+    IOFreeData(copy, kUsbRingBytes);
+    return err;
+}
 
 // Permanent lightweight U3-resume guardian for all 3 X1E80100 DWC3 controllers:
 // AppleUSBXHCIPort briefly suspends root ports to U3 (PLS=3) right after Address Device,
@@ -360,7 +445,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
                         mmioWrite32(base, p1Off, wr0);
                         if (wakeLogs < 24u) {
                             wakeLogs++;
-                            IOLog("[x1e-usb] U3-WAKE %s port[1](USB2) -> U0 (after=%#x)\n",
+                            usbLog("[x1e-usb] U3-WAKE %s port[1](USB2) -> U0 (after=%#x)\n",
                                   kControllers[i].name, mmioRead32(base, p1Off));
                         }
                     }
@@ -371,7 +456,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
                 if (wakeLogs < 24u) {
                     wakeLogs++;
-                    IOLog("[x1e-usb] U3-WAKE %s port[1](USB2) PLS=3 -> Resume(15)\n", kControllers[i].name);
+                    usbLog("[x1e-usb] U3-WAKE %s port[1](USB2) PLS=3 -> Resume(15)\n", kControllers[i].name);
                 }
             }
 
@@ -383,7 +468,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 mmioWrite32(base, p2Off, wr0);
                 if (wakeLogs < 24u) {
                     wakeLogs++;
-                    IOLog("[x1e-usb] U3-WAKE %s port[2](USB3) PLS=3 -> U0 (after=%#x)\n",
+                    usbLog("[x1e-usb] U3-WAKE %s port[2](USB3) PLS=3 -> U0 (after=%#x)\n",
                           kControllers[i].name, mmioRead32(base, p2Off));
                 }
             }
@@ -409,13 +494,13 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
 {
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kAppsSmmuPhys, kAppsSmmuBytes, kIODirectionInOut);
     if (!md) {
-        IOLog("[x1e-usb] SMMU: IOMemoryDescriptor failed\n");
+        usbLog("[x1e-usb] SMMU: IOMemoryDescriptor failed\n");
         return false;
     }
     IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
     md->release();
     if (!map) {
-        IOLog("[x1e-usb] SMMU: map 0x15000000 failed\n");
+        usbLog("[x1e-usb] SMMU: map 0x15000000 failed\n");
         return false;
     }
     volatile uint32_t *smmu = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
@@ -427,12 +512,12 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
     uint32_t banks = idr1 & 0xffu;
     uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
     uint32_t pageSize = (idr1 & (1u << 31)) ? 65536u : 4096u;
-    IOLog("[x1e-usb] SMMU @ 0x15000000: SCR0=%#x IDR0=%#x IDR1=%#x IDR2=%#x groups=%u banks=%u pages=%u pgSz=%u\n",
+    usbLog("[x1e-usb] SMMU @ 0x15000000: SCR0=%#x IDR0=%#x IDR1=%#x IDR2=%#x groups=%u banks=%u pages=%u pgSz=%u\n",
           scr0, idr0, idr1, idr2, groups, banks, pages, pageSize);
 
     if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0 || groups > 128 || banks < 2 || banks > 128 ||
         (uint64_t)(pages + banks) * pageSize > kAppsSmmuBytes) {
-        IOLog("[x1e-usb] SMMU: unsupported geometry, skipping\n");
+        usbLog("[x1e-usb] SMMU: unsupported geometry, skipping\n");
         map->release();
         return false;
     }
@@ -463,7 +548,7 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
         break;
     }
     if (bank == ~0u) {
-        IOLog("[x1e-usb] SMMU: no free Context Bank found\n");
+        usbLog("[x1e-usb] SMMU: no free Context Bank found\n");
         map->release();
         return false;
     }
@@ -473,7 +558,7 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
         gSmmuL1Table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, 4096u, 0x0000000FFFFFF000ULL);
         if (!gSmmuL1Table) {
-            IOLog("[x1e-usb] SMMU: L1 page table allocation failed\n");
+            usbLog("[x1e-usb] SMMU: L1 page table allocation failed\n");
             map->release();
             return false;
         }
@@ -508,7 +593,7 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
     for (int i = 0; i < 1000 && (mmioRead32(smmu, cbOff + 0x7F4u) & 1u); i++)
         IODelay(1);
     mmioWrite32(smmu, cbOff + 0x00u, 0x00001027u);             // SCTLR: M=1, TRE=1, AFE=1, CFRE=1
-    IOLog("[x1e-usb] SMMU: CB[%u] enabled (tablePa=%#llx SCTLR=%#x FSR=%#x)\n",
+    usbLog("[x1e-usb] SMMU: CB[%u] enabled (tablePa=%#llx SCTLR=%#x FSR=%#x)\n",
           bank, (unsigned long long)tablePa, mmioRead32(smmu, cbOff + 0x00u), mmioRead32(smmu, cbOff + 0x58u));
 
     // Route each USB SID into CB[bank]
@@ -532,14 +617,14 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
         }
         if (slot == ~0u) slot = freeSlot;
         if (slot == ~0u) {
-            IOLog("[x1e-usb] SMMU: no SMR slot for SID %#x\n", sid);
+            usbLog("[x1e-usb] SMMU: no SMR slot for SID %#x\n", sid);
             continue;
         }
         uint32_t oldSmr = mmioRead32(smmu, 0x800u + 4u * slot);
         uint32_t oldS2cr = mmioRead32(smmu, 0xC00u + 4u * slot);
         mmioWrite32(smmu, 0xC00u + 4u * slot, bank & 0xffu);               // S2CR: TYPE=0 (Translation), CBNDX=bank
         mmioWrite32(smmu, 0x800u + 4u * slot, 0x80000000u | (uint32_t)sid); // SMR: VALID=1, MASK=0, ID=sid
-        IOLog("[x1e-usb] SMMU: SID %#x -> slot[%u] CB[%u] (old SMR=%#x S2CR=%#x -> new SMR=%#x S2CR=%#x)\n",
+        usbLog("[x1e-usb] SMMU: SID %#x -> slot[%u] CB[%u] (old SMR=%#x S2CR=%#x -> new SMR=%#x S2CR=%#x)\n",
               sid, slot, bank, oldSmr, oldS2cr,
               mmioRead32(smmu, 0x800u + 4u * slot), mmioRead32(smmu, 0xC00u + 4u * slot));
         routed++;
@@ -670,7 +755,7 @@ IOReturn X1EUsbXhciNub::registerInterrupt(int source, OSObject *target, IOInterr
             return kIOReturnNoResources;
         }
     }
-    IOLog("[x1e-usb] %s: interrupt %d registered (MSI 1 ms polled)\n", getName(), source);
+    usbLog("[x1e-usb] %s: interrupt %d registered (MSI 1 ms polled)\n", getName(), source);
     return kIOReturnSuccess;
 }
 
@@ -772,6 +857,39 @@ static uint32_t usbProperty(IOService *object, const char *key)
     return result;
 }
 
+static uint16_t usbPortNumber(IOService *port)
+{
+    if (!port)
+        return 0u;
+    const char *keys[2] = { "usb-port-number", "port" };
+    for (const char *key : keys) {
+        OSObject *value = port->copyProperty(key);
+        uint32_t num = 0u;
+        if (OSNumber *n = OSDynamicCast(OSNumber, value)) {
+            num = n->unsigned32BitValue();
+        } else if (OSData *d = OSDynamicCast(OSData, value)) {
+            const uint8_t *bytes = static_cast<const uint8_t *>(d->getBytesNoCopy());
+            const unsigned len = d->getLength();
+            if (bytes && len >= 1u) {
+                for (unsigned i = 0; i < len && i < 4u; ++i)
+                    num |= static_cast<uint32_t>(bytes[i]) << (i * 8u);
+            }
+        }
+        OSSafeReleaseNULL(value);
+        if (num >= 1u && num <= 255u)
+            return static_cast<uint16_t>(num);
+    }
+    const uint32_t loc = usbProperty(port, "locationID") & 0x00ffffffu;
+    uint16_t last = 0u;
+    for (int shift = 20; shift >= 0; shift -= 4) {
+        uint16_t nib = static_cast<uint16_t>((loc >> shift) & 0xfu);
+        if (nib == 0u)
+            break;
+        last = nib;
+    }
+    return last;
+}
+
 static bool displayHub(IOService *service)
 {
     return usbProperty(service, "idVendor") == 0x1a86u && usbProperty(service, "idProduct") == 0x8091u;
@@ -802,7 +920,7 @@ static bool displayTouchPublished(void *, void *, IOService *service, IONotifier
             service->setProperty("DisplayIntegrated", kOSBooleanTrue);
             service->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
         }
-        IOLog("X1EUsbTouch: %s page=%u usage=%u bound=%u\n", service->getName(), page, usage,
+        usbLog("X1EUsbTouch: %s page=%u usage=%u bound=%u\n", service->getName(), page, usage,
               page == 13u && usage == 4u ? 1u : 0u);
         break;
     }
@@ -830,7 +948,7 @@ public:
             isMonitorPort()) {
             const bool ready = enableMultitouch();
             setProperty("X1EUsbTouchMultitouch", ready);
-            IOLog("X1EUsbTouch: mode 2 confirmed=%u\n", unsigned(ready));
+            usbLog("X1EUsbTouch: mode 2 confirmed=%u\n", unsigned(ready));
         }
         return status;
     }
@@ -856,49 +974,160 @@ public:
         uint32_t actual = 0;
         const auto result = IOUSBHostDevice::deviceRequest(this, request, data, actual, 500);
         if (!result && (write || (actual == length && data[0] == report))) return true;
-        IOLog("X1EUsbTouch: feature=%x write=%u status=%x bytes=%u\n", report, unsigned(write), result, actual);
+        usbLog("X1EUsbTouch: feature=%x write=%u status=%x bytes=%u\n", report, unsigned(write), result, actual);
         return false;
     }
 
     IOReturn deviceRequest(IOService *client, StandardUSB::DeviceRequest &request, void *buffer,
                            uint32_t &transferred, uint32_t timeout) override
     {
-        auto *shared = x1ePlatformShared();
-        const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
-        if (mode && client == this && buffer && request.bmRequestType == 0x80 &&
+        bool behindHub = false;
+        uint32_t devLoc = 0u;
+        if (client == this && buffer && request.bmRequestType == 0x80 &&
             request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
-            request.wLength == 8 && isMonitorPort()) {
-            for (IOService *node = getProvider(); node; node = node->getProvider()) {
-                if (!displayHub(node)) continue;
-                auto *hub = OSDynamicCast(IOUSBHostDevice, node);
-                if (hub) resumePort(hub);
-                break;
+            (request.wLength == 8 || request.wLength == 18)) {
+            struct HubHop {
+                IOUSBHostDevice *hub;
+                uint16_t portNum;
+                bool isUsb3;
+                uint32_t locId;
+            };
+            HubHop hops[4] = {};
+            int numHops = 0;
+            IOService *curPort = getProvider();
+            if (curPort)
+                devLoc = usbProperty(curPort, "locationID");
+            while (curPort && numHops < 4) {
+                IOUSBHostDevice *parentHub = nullptr;
+                for (IOService *node = curPort->getProvider(); node; node = node->getProvider()) {
+                    if (auto *dev = OSDynamicCast(IOUSBHostDevice, node)) {
+                        parentHub = dev;
+                        break;
+                    }
+                }
+                if (!parentHub)
+                    break;
+                const bool isUsb3 = (curPort->metaCast("AppleUSB30HubPort") != nullptr);
+                const bool isUsb2 = (curPort->metaCast("AppleUSB20HubPort") != nullptr);
+                const uint16_t pnum = usbPortNumber(curPort);
+                if ((isUsb3 || isUsb2) && pnum > 0u) {
+                    hops[numHops++] = { parentHub, pnum, isUsb3, usbProperty(curPort, "locationID") };
+                }
+                curPort = parentHub->getProvider();
+            }
+            if (numHops > 0) {
+                behindHub = true;
+                auto *shared = x1ePlatformShared();
+                const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
+                const bool wakeAllowed = (gUsbHubWakeEnabled != 0u) ||
+                                         (mode && request.wLength == 8 && isMonitorPort());
+                if (wakeAllowed) {
+                    // Wake outermost hub port first so nested hubs have an active upstream link.
+                    for (int i = numHops - 1; i >= 0; --i) {
+                        resumeHubPort(hops[i].hub, hops[i].portNum, hops[i].isUsb3, hops[i].locId);
+                    }
+                }
             }
         }
-        return IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout);
+        const IOReturn ret = IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout);
+        if (behindHub) {
+            uint32_t n = __atomic_fetch_add(&gUsbHubDescLogCount, 1u, __ATOMIC_RELAXED);
+            if (n < 48u) {
+                usbLog("[x1e-usb] hub-desc loc=%#x len=%u -> ret=%#x xfer=%u\n",
+                       devLoc, request.wLength, ret, transferred);
+            }
+            if (ret != kIOReturnSuccess &&
+                __atomic_load_n(&gUsbErrDiagCount, __ATOMIC_RELAXED) < 4u) {
+                __atomic_store_n(&gUsbErrDiagPending, 1u, __ATOMIC_RELEASE);
+            }
+        }
+        return ret;
     }
 
-    static void resumePort(IOUSBHostDevice *hub)
+    static void resumeHubPort(IOUSBHostDevice *hub, uint16_t portNum, bool isUsb3, uint32_t locId)
     {
-        StandardUSB::DeviceRequest state{0xa3, 0, 0, 3, 4};
+        StandardUSB::DeviceRequest state{0xa3, 0, 0, portNum, 4};
         uint8_t data[4] = {};
         uint32_t actual = 0;
         IOReturn result = hub->deviceRequest(hub, state, data, actual, 500);
-        if (result || actual != 4 || (data[0] & 0x1fu) != 7u || !(data[1] & 1u)) return;
-        StandardUSB::DeviceRequest resume{0x23, 1, 2, 3, 0};
-        result = hub->deviceRequest(hub, resume, static_cast<void *>(nullptr), actual, 500);
-        if (result) {
-            IOLog("X1EUsbTouch: resume failed %x\n", result);
+        if (result != kIOReturnSuccess || actual != 4u) {
+            if (__atomic_fetch_add(&gUsbHubWakeLogCount, 1u, __ATOMIC_RELAXED) < 48u) {
+                usbLog("[x1e-usb] hub-wake loc=%#x %s port=%u GET_PORT_STATUS err=%#x actual=%u\n",
+                       locId, isUsb3 ? "USB3" : "USB2", portNum, result, actual);
+            }
             return;
         }
-        IOSleep(25);
-        for (unsigned attempt = 0; attempt < 5; ++attempt) {
+        const uint16_t statusBefore = static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
+        const uint16_t changeBefore = static_cast<uint16_t>(data[2]) | (static_cast<uint16_t>(data[3]) << 8);
+
+        if (!isUsb3) {
+            // USB 2.0 Hub wPortStatus: bit0=CONN, bit1=ENABLE, bit2=SUSPEND, bit3=OC, bit4=RESET, bit8=POWER
+            if ((statusBefore & 0x011fu) != 0x0107u) {
+                if (__atomic_fetch_add(&gUsbHubWakeLogCount, 1u, __ATOMIC_RELAXED) < 48u) {
+                    usbLog("[x1e-usb] hub-wake loc=%#x USB2 port=%u sts=%04x chg=%04x (not suspended)\n",
+                           locId, portNum, statusBefore, changeBefore);
+                }
+                return;
+            }
+            StandardUSB::DeviceRequest resume{0x23, 1, 2, portNum, 0}; // CLEAR_PORT_FEATURE(PORT_SUSPEND)
+            result = hub->deviceRequest(hub, resume, static_cast<void *>(nullptr), actual, 500);
+            if (result != kIOReturnSuccess) {
+                usbLog("[x1e-usb] hub-wake loc=%#x USB2 port=%u CLEAR_SUSPEND failed %#x\n",
+                       locId, portNum, result);
+                return;
+            }
+            IOSleep(25);
+            uint16_t statusAfter = statusBefore;
+            uint16_t changeAfter = changeBefore;
+            for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+                result = hub->deviceRequest(hub, state, data, actual, 200);
+                if (result != kIOReturnSuccess || actual != 4u)
+                    break;
+                statusAfter = static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
+                changeAfter = static_cast<uint16_t>(data[2]) | (static_cast<uint16_t>(data[3]) << 8);
+                if (!(statusAfter & 0x0004u))
+                    break;
+                IOSleep(10);
+            }
+            usbLog("[x1e-usb] hub-wake loc=%#x USB2 port=%u %04x.%04x -> %04x.%04x res=%#x\n",
+                   locId, portNum, statusBefore, changeBefore, statusAfter, changeAfter, result);
+            return;
+        }
+
+        // USB 3.0 Hub wPortStatus: bit0=CONN, bit1=ENABLE, bit3=OC, bit4=RESET, bits8:5=PLS, bit9=POWER
+        const uint32_t plsBefore = (statusBefore >> 5) & 0xfu;
+        if ((statusBefore & 0x021bu) != 0x0203u || plsBefore != 3u) {
+            if (__atomic_fetch_add(&gUsbHubWakeLogCount, 1u, __ATOMIC_RELAXED) < 48u) {
+                usbLog("[x1e-usb] hub-wake loc=%#x USB3 port=%u sts=%04x chg=%04x PLS=%u (not U3)\n",
+                       locId, portNum, statusBefore, changeBefore, plsBefore);
+            }
+            return;
+        }
+        // SET_PORT_FEATURE(PORT_LINK_STATE=5, wIndex=(U0=0 << 8) | portNum)
+        StandardUSB::DeviceRequest resume{0x23, 3, 5, portNum, 0};
+        result = hub->deviceRequest(hub, resume, static_cast<void *>(nullptr), actual, 500);
+        if (result != kIOReturnSuccess) {
+            usbLog("[x1e-usb] hub-wake loc=%#x USB3 port=%u SET_PLS(U0) failed %#x\n",
+                   locId, portNum, result);
+            return;
+        }
+        IOSleep(15);
+        uint16_t statusAfter = statusBefore;
+        uint16_t changeAfter = changeBefore;
+        uint32_t plsAfter = plsBefore;
+        for (unsigned attempt = 0; attempt < 10u; ++attempt) {
             result = hub->deviceRequest(hub, state, data, actual, 200);
-            if (result || actual != 4 || !(data[0] & 4u)) break;
+            if (result != kIOReturnSuccess || actual != 4u)
+                break;
+            statusAfter = static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
+            changeAfter = static_cast<uint16_t>(data[2]) | (static_cast<uint16_t>(data[3]) << 8);
+            plsAfter = (statusAfter >> 5) & 0xfu;
+            if (plsAfter == 0u)
+                break;
             IOSleep(10);
         }
-        IOLog("X1EUsbTouch: port3 resume 07.01 -> %02x.%02x change=%02x status=%x\n",
-              data[0], data[1], data[2], result);
+        usbLog("[x1e-usb] hub-wake loc=%#x USB3 port=%u PLS=3 %04x.%04x -> %04x.%04x (PLS=%u) res=%#x\n",
+               locId, portNum, statusBefore, changeBefore, statusAfter, changeAfter, plsAfter, result);
     }
 
     bool isMonitorPort() const
@@ -936,7 +1165,7 @@ public:
             static_cast<const uint8_t *>(descriptor->getBytesNoCopy()), descriptor->getLength());
         OSSafeReleaseNULL(value);
         if (!known) {
-            IOLog("X1EUsbTouch: unknown HID descriptor, passing through\n");
+            usbLog("X1EUsbTouch: unknown HID descriptor, passing through\n");
             return nullptr;
         }
         for (IOService *node = source->getProvider(); node; node = node->getProvider()) {
@@ -947,7 +1176,7 @@ public:
                  !device->getProperty("X1EUsbTouchMultitouch"); ++attempt)
                 IOSleep(1);
             if (device->isInactive() || device->getProperty("X1EUsbTouchMultitouch") != kOSBooleanTrue) {
-                IOLog("X1EUsbTouch: mode not confirmed, passing through\n");
+                usbLog("X1EUsbTouch: mode not confirmed, passing through\n");
                 return nullptr;
             }
             fLocation = usbProperty(device, "locationID");
@@ -964,7 +1193,7 @@ public:
         if (!fInputLock) return false;
         fReport = IOBufferMemoryDescriptor::withCapacity(x1etouch::kReportBytes, kIODirectionOutIn);
         if (!fReport || !source->open(this, 0, input, this)) {
-            IOLog("X1EUsbTouch: native input open failed, passing through\n");
+            usbLog("X1EUsbTouch: native input open failed, passing through\n");
             return false;
         }
         fSource = source;
@@ -974,11 +1203,11 @@ public:
         setProperty("HIDDefaultBehavior", "");
         if (!IOHIDDevice::start(provider)) {
             closeSource();
-            IOLog("X1EUsbTouch: native HID start failed, passing through\n");
+            usbLog("X1EUsbTouch: native HID start failed, passing through\n");
             return false;
         }
         __atomic_store_n(&fReady, true, __ATOMIC_RELEASE);
-        IOLog("X1EUsbTouch: native slots ready location=%08x uuid=%s\n", fLocation, kExternalTouchUUID);
+        usbLog("X1EUsbTouch: native slots ready location=%08x uuid=%s\n", fLocation, kExternalTouchUUID);
         return true;
     }
 
@@ -1118,7 +1347,7 @@ private:
         const bool valid = x1eusbTouch::route(fRouter, bytes, length, x1eusbTouch::kInputId, output);
         const bool sent = deliver(output, timestamp);
         if (previous != fRouter.downs && (fRouter.downs <= 8 || !(fRouter.downs & 63)))
-            IOLog("X1EUsbTouch: native downs=%u ups=%u peak=%u bad=%u full=%u\n", fRouter.downs, fRouter.ups,
+            usbLog("X1EUsbTouch: native downs=%u ups=%u peak=%u bad=%u full=%u\n", fRouter.downs, fRouter.ups,
                   fRouter.maxFingers, fRouter.badFrames, fRouter.full);
         return valid && sent;
     }
@@ -1136,6 +1365,9 @@ private:
     }
 };
 OSDefineMetaClassAndStructors(X1EUsbTouchNative, IOHIDDevice)
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eUsbLogSysctl, "", "X1E USB xHCI/Hub diagnostic log");
 
 #if X1E_USB_TOUCH_TEST
 static bool gUsbTouchTestRegistered = false;
@@ -1165,10 +1397,15 @@ class X1EUsbXhci : public AppleUSBXHCI {
 public:
     IOUSBHostDevice *opaque299_226219(unsigned int speed, unsigned short address, unsigned int flags) override
     {
-        const auto *shared = x1ePlatformShared();
-        const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
-        if (speed == 1 && mode && hasDisplayHub()) {
-            if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
+        if (gUsbHubWakeEnabled) {
+            if (auto *device = X1EUsbTouchDevice::create(this, speed & 0xffu, address))
+                return device;
+        } else {
+            const auto *shared = x1ePlatformShared();
+            const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
+            if (speed == 1 && mode && hasDisplayHub()) {
+                if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
+            }
         }
         return AppleUSBXHCI::opaque299_226219(speed, address, flags);
     }
@@ -1209,7 +1446,7 @@ public:
         uint32_t hi = r[(offset + 4u) / 4u];
         uint64_t val = (uint64_t)lo | ((uint64_t)hi << 32);
         if (++gXhciReads64 <= 6) {
-            IOLog("[x1e-usb] xhci read64 #%llu +%#x = %#llx\n",
+            usbLog("[x1e-usb] xhci read64 #%llu +%#x = %#llx\n",
                   (unsigned long long)gXhciReads64, offset, (unsigned long long)val);
         }
         return val;
@@ -1228,7 +1465,7 @@ public:
         } else if (isOpBase && (offset == 0x400u || offset == 0x410u || offset == 0x404u || offset == 0x414u)) {
             uint32_t n = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
             if (n < 40u) {
-                IOLog("[x1e-usb] regWrite32 op+%#x orig=%#x -> wr=%#x\n", offset, orig, value);
+                usbLog("[x1e-usb] regWrite32 op+%#x orig=%#x -> wr=%#x\n", offset, orig, value);
             }
         }
         volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
@@ -1245,7 +1482,7 @@ public:
         r[offset / 4u] = static_cast<uint32_t>(value & 0xffffffffu);
         __asm__ volatile("dsb sy" ::: "memory");
         if (++gXhciWrites64 <= 6) {
-            IOLog("[x1e-usb] xhci write64 #%llu +%#x = %#llx\n",
+            usbLog("[x1e-usb] xhci write64 #%llu +%#x = %#llx\n",
                   (unsigned long long)gXhciWrites64, offset, (unsigned long long)value);
         }
     }
@@ -1282,12 +1519,22 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
 #endif
         self->logUsbDiagnostics(tags[i]);
     }
+    // Keep watching for late hot-plug Hub descriptor failures (up to 4 snapshots) so
+    // `sysctl -b debug.x1e_usb_log` still captures live Slot/IR state after t+60s.
+    while (__atomic_load_n(&gUsbErrDiagCount, __ATOMIC_ACQUIRE) < 4u) {
+        IOSleep(2000u);
+        if (__atomic_exchange_n(&gUsbErrDiagPending, 0u, __ATOMIC_ACQ_REL)) {
+            uint32_t seq = __atomic_fetch_add(&gUsbErrDiagCount, 1u, __ATOMIC_ACQ_REL);
+            if (seq < 4u)
+                self->logUsbDiagnostics("hub-err");
+        }
+    }
     self->release();
 }
 
 void X1EUsbManager::logUsbDiagnostics(const char *tag)
 {
-    IOLog("[x1e-usb] === diag %s (read64=%llu write64=%llu) ===\n",
+    usbLog("[x1e-usb] === diag %s (read64=%llu write64=%llu) ===\n",
           tag, (unsigned long long)gXhciReads64, (unsigned long long)gXhciWrites64);
 
     // 1. Live xHCI controller state (USBCMD, USBSTS, DCBAAP, PORTSC)
@@ -1307,24 +1554,24 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
             uint32_t sts = mmioRead32(base, capLen + 0x04u);
             uint64_t dcbaap = (uint64_t)mmioRead32(base, capLen + 0x30u) |
                               ((uint64_t)mmioRead32(base, capLen + 0x34u) << 32);
-            IOLog("[x1e-usb]   %s: cmd=%#x sts=%#x dcbaap=%#llx\n",
+            usbLog("[x1e-usb]   %s: cmd=%#x sts=%#x dcbaap=%#llx\n",
                   desc.name, cmd, sts, (unsigned long long)dcbaap);
             for (uint32_t p = 0; p < maxPorts && p < 8u; p++) {
                 uint32_t psc = mmioRead32(base, capLen + 0x400u + p * 0x10u);
                 if (psc & 1u) {
-                    IOLog("[x1e-usb]     port[%u] CONNECTED: PORTSC=%#x (PED=%u PP=%u SPD=%u PLS=%u)\n",
+                    usbLog("[x1e-usb]     port[%u] CONNECTED: PORTSC=%#x (PED=%u PP=%u SPD=%u PLS=%u)\n",
                           p + 1, psc, (psc >> 1) & 1u, (psc >> 9) & 1u, (psc >> 10) & 0xfu, (psc >> 5) & 0xfu);
                 }
             }
-            // At t+25s / t+60s on connected controllers, inspect Slots 1..4, PORTPMSC, and recent IR[0..1] events
-            if (tag[2] == '2' || tag[2] == '6') {
+            // At t+25s / t+60s / hub-err on connected controllers, inspect Slots 1..4, PORTPMSC, and recent IR[0..1] events
+            if (tag[2] == '2' || tag[2] == '6' || tag[0] == 'h') {
                 bool anyConn = false;
                 for (uint32_t p = 0; p < maxPorts && p < 8u; p++) {
                     if (mmioRead32(base, capLen + 0x400u + p * 0x10u) & 1u)
                         anyConn = true;
                 }
                 if (anyConn) {
-                    IOLog("[x1e-usb]     %s PORTPMSC[1]=%#x PORTPMSC[2]=%#x\n",
+                    usbLog("[x1e-usb]     %s PORTPMSC[1]=%#x PORTPMSC[2]=%#x\n",
                           desc.name, mmioRead32(base, capLen + 0x404u), mmioRead32(base, capLen + 0x414u));
                     if (dcbaap >= 0x800000000ULL && dcbaap < 0x1000000000ULL) {
                         if (IOMemoryDescriptor *dmd = IOMemoryDescriptor::withPhysicalAddress(dcbaap & ~0xfffULL, 4096u, kIODirectionIn)) {
@@ -1336,7 +1583,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                                     if (IOMemoryDescriptor *smd = IOMemoryDescriptor::withPhysicalAddress(spa & ~0xfffULL, 4096u, kIODirectionIn)) {
                                         if (IOMemoryMap *smap = smd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
                                             const uint32_t *ctx = reinterpret_cast<const uint32_t *>(smap->getVirtualAddress() + (spa & 0xfffu));
-                                            IOLog("[x1e-usb]     %s Slot%u Ctx[0..3]=%#x %#x %#x %#x (route=%#x spd=%u hub=%u rport=%u nports=%u st=%u addr=%u)\n",
+                                            usbLog("[x1e-usb]     %s Slot%u Ctx[0..3]=%#x %#x %#x %#x (route=%#x spd=%u hub=%u rport=%u nports=%u st=%u addr=%u)\n",
                                                   desc.name, slot, ctx[0], ctx[1], ctx[2], ctx[3],
                                                   ctx[0] & 0xfffffu, (ctx[0] >> 20) & 0xfu, (ctx[0] >> 26) & 1u,
                                                   (ctx[1] >> 16) & 0xffu, (ctx[1] >> 24) & 0xffu,
@@ -1344,7 +1591,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                                             for (uint32_t dci = 1u; dci <= 6u; dci++) {
                                                 const uint32_t *ep = ctx + dci * 16u;
                                                 if (ep[0] == 0 && ep[1] == 0 && ep[2] == 0) continue;
-                                                IOLog("[x1e-usb]       %s S%u DCI[%u]: st=%u type=%u cerr=%u mps=%u dq=%#llx avg=%u\n",
+                                                usbLog("[x1e-usb]       %s S%u DCI[%u]: st=%u type=%u cerr=%u mps=%u dq=%#llx avg=%u\n",
                                                       desc.name, slot, dci, ep[0] & 7u, (ep[1] >> 3) & 7u, (ep[1] >> 1) & 3u,
                                                       (ep[1] >> 16) & 0xffffu,
                                                       (unsigned long long)(((uint64_t)ep[3] << 32) | ep[2]), ep[4] & 0xffffu);
@@ -1365,7 +1612,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                         uint32_t iman = mmioRead32(base, irBase + 0x00u);
                         uint64_t erdp = ((uint64_t)mmioRead32(base, irBase + 0x18u) |
                                         ((uint64_t)mmioRead32(base, irBase + 0x1Cu) << 32)) & ~0xfULL;
-                        IOLog("[x1e-usb]     %s IR[%u]: IMAN=%#x ERDP=%#llx\n", desc.name, ir, iman, (unsigned long long)erdp);
+                        usbLog("[x1e-usb]     %s IR[%u]: IMAN=%#x ERDP=%#llx\n", desc.name, ir, iman, (unsigned long long)erdp);
                         if (erdp >= 0x800000000ULL && erdp < 0x1000000000ULL) {
                             uint64_t pagePa = erdp & ~0xfffULL;
                             if (IOMemoryDescriptor *emd = IOMemoryDescriptor::withPhysicalAddress(pagePa, 4096u, kIODirectionIn)) {
@@ -1379,7 +1626,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                                             continue;
                                         uint32_t t = (trbs[k].control >> 10) & 0x3fu;
                                         uint32_t cc = (trbs[k].status >> 24) & 0xffu;
-                                        IOLog("[x1e-usb]       %s IR[%u] evt[%u]: type=%u cc=%u slot=%u ep=%u param=%#llx sts=%#x ctrl=%#x\n",
+                                        usbLog("[x1e-usb]       %s IR[%u] evt[%u]: type=%u cc=%u slot=%u ep=%u param=%#llx sts=%#x ctrl=%#x\n",
                                               desc.name, ir, k, t, cc, (trbs[k].control >> 24) & 0xffu, (trbs[k].control >> 16) & 0x1fu,
                                               (unsigned long long)trbs[k].param, trbs[k].status, trbs[k].control);
                                     }
@@ -1405,7 +1652,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                 OSNumber *vid = OSDynamicCast(OSNumber, e->getProperty("idVendor"));
                 OSNumber *pid = OSDynamicCast(OSNumber, e->getProperty("idProduct"));
                 OSString *prod = OSDynamicCast(OSString, e->getProperty("USB Product Name"));
-                IOLog("[x1e-usb]   USBDevice[%u]: %04x:%04x \"%s\" (%s)\n",
+                usbLog("[x1e-usb]   USBDevice[%u]: %04x:%04x \"%s\" (%s)\n",
                       usbCount,
                       vid ? vid->unsigned32BitValue() : 0u,
                       pid ? pid->unsigned32BitValue() : 0u,
@@ -1427,7 +1674,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                 if (!e) continue;
                 OSString *bsd = OSDynamicCast(OSString, e->getProperty("BSD Name"));
                 OSBoolean *bi = OSDynamicCast(OSBoolean, e->getProperty("IOBuiltin"));
-                IOLog("[x1e-usb]   NetIf[%u]: bsd=%s builtin=%u (%s)\n",
+                usbLog("[x1e-usb]   NetIf[%u]: bsd=%s builtin=%u (%s)\n",
                       netCount,
                       bsd ? bsd->getCStringNoCopy() : "?",
                       (bi && bi->isTrue()) ? 1u : 0u,
@@ -1438,13 +1685,19 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
         }
         m->release();
     }
-    IOLog("[x1e-usb]   summary %s: %u USB devices, %u Ethernet interfaces\n", tag, usbCount, netCount);
+    usbLog("[x1e-usb]   summary %s: %u USB devices, %u Ethernet interfaces\n", tag, usbCount, netCount);
 }
 
 bool X1EUsbManager::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
+
+    usbRingInit();
+    if (!gUsbLogRegistered) {
+        sysctl_register_oid(&sysctl__debug_x1e_usb_log);
+        gUsbLogRegistered = true;
+    }
 
     uint32_t enableHost = 1;
     uint32_t touchMode = 1;
@@ -1462,7 +1715,9 @@ bool X1EUsbManager::start(IOService *provider)
     uint32_t enableSmmu = 1;
     PE_parse_boot_argn("x1e-usb-host", &enableHost, sizeof(enableHost));
     PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
-    IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
+    PE_parse_boot_argn("x1e-usb-hub-wake", &gUsbHubWakeEnabled, sizeof(gUsbHubWakeEnabled));
+    usbLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u x1e-usb-hub-wake=%u)\n",
+           enableHost, enableSmmu, gUsbHubWakeEnabled);
 
     bool validMask[3] = { false, false, false };
     bool connectedMask[3] = { false, false, false };
@@ -1475,13 +1730,13 @@ bool X1EUsbManager::start(IOService *provider)
         const auto &desc = kControllers[idx];
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
         if (!md) {
-            IOLog("[x1e-usb] %s @ %#llx: IOMemoryDescriptor failed\n", desc.name, (unsigned long long)desc.phys);
+            usbLog("[x1e-usb] %s @ %#llx: IOMemoryDescriptor failed\n", desc.name, (unsigned long long)desc.phys);
             continue;
         }
         IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
         md->release();
         if (!map) {
-            IOLog("[x1e-usb] %s @ %#llx: map failed\n", desc.name, (unsigned long long)desc.phys);
+            usbLog("[x1e-usb] %s @ %#llx: map failed\n", desc.name, (unsigned long long)desc.phys);
             continue;
         }
         volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
@@ -1501,7 +1756,7 @@ bool X1EUsbManager::start(IOService *provider)
             usbsts = mmioRead32(base, capLen + 0x04u);
         }
 
-        IOLog("[x1e-usb] %s @ %#llx: hciVer=%#x capLen=%#x slots=%u ports=%u cmd=%#x sts=%#x gctl=%#x(dir=%u) snpsid=%#x\n",
+        usbLog("[x1e-usb] %s @ %#llx: hciVer=%#x capLen=%#x slots=%u ports=%u cmd=%#x sts=%#x gctl=%#x(dir=%u) snpsid=%#x\n",
               desc.name, (unsigned long long)desc.phys, hciVer, capLen, maxSlots, maxPorts,
               usbcmd, usbsts, gctl, prtCapDir, snpsid);
 
@@ -1511,7 +1766,7 @@ bool X1EUsbManager::start(IOService *provider)
                 uint32_t portsc = mmioRead32(base, capLen + 0x400u + p * 0x10u);
                 if (portsc & 1u)
                     hasConnectedPort = true;
-                IOLog("[x1e-usb]   %s port[%u]: PORTSC=%#x (CCS=%u PED=%u PP=%u SPD=%u PLS=%u)\n",
+                usbLog("[x1e-usb]   %s port[%u]: PORTSC=%#x (CCS=%u PED=%u PP=%u SPD=%u PLS=%u)\n",
                       desc.name, p + 1, portsc, portsc & 1u, (portsc >> 1) & 1u,
                       (portsc >> 9) & 1u, (portsc >> 10) & 0xfu, (portsc >> 5) & 0xfu);
             }
@@ -1535,7 +1790,7 @@ bool X1EUsbManager::start(IOService *provider)
             uint32_t phy2 = mmioRead32(base, kDwc3Gusb2PhyCfg);
             uint32_t pipe3 = mmioRead32(base, kDwc3Gusb3PipeCtl);
             uint32_t gfladj = mmioRead32(base, kDwc3Gfladj);
-            IOLog("[x1e-usb]   %s DWC3 pre: GSBUS0=%#x GSBUS1=%#x GRXTHR=%#x GUCTL=%#x GUCTL1=%#x GUCTL3=%#x PHY2=%#x PIPE3=%#x GFLADJ=%#x\n",
+            usbLog("[x1e-usb]   %s DWC3 pre: GSBUS0=%#x GSBUS1=%#x GRXTHR=%#x GUCTL=%#x GUCTL1=%#x GUCTL3=%#x PHY2=%#x PIPE3=%#x GFLADJ=%#x\n",
                   desc.name, gsbus0, gsbus1, grxthr, guctl, guctl1, guctl3, phy2, pipe3, gfladj);
 
             // Apply X1E80100 DT quirks: force Host mode if OTG, disable clock gating (DSBLCLKGTNG),
@@ -1544,7 +1799,7 @@ bool X1EUsbManager::start(IOService *provider)
             uint32_t newGctl = (gctl & ~(3u << 12)) | (1u << 12) | 1u;
             if (newGctl != gctl) {
                 mmioWrite32(base, kDwc3Gctl, newGctl);
-                IOLog("[x1e-usb]   %s GCTL %#x -> %#x (Host + DSBLCLKGTNG)\n", desc.name, gctl, newGctl);
+                usbLog("[x1e-usb]   %s GCTL %#x -> %#x (Host + DSBLCLKGTNG)\n", desc.name, gctl, newGctl);
             }
             uint32_t newPhy2 = phy2 & ~((1u << 6) | (1u << 8)); // clear SUSPHY & ENBLSLPM
             if (newPhy2 != phy2)
@@ -1558,13 +1813,13 @@ bool X1EUsbManager::start(IOService *provider)
                 uint32_t newGuctl1 = guctl1 | kDwc3Guctl1ParkDisableSs | kDwc3Guctl1ParkDisableHs;
                 if (newGuctl1 != guctl1) {
                     mmioWrite32(base, kDwc3Guctl1, newGuctl1);
-                    IOLog("[x1e-usb]   %s GUCTL1 %#x -> %#x (parkmode disable SS/HS)\n",
+                    usbLog("[x1e-usb]   %s GUCTL1 %#x -> %#x (parkmode disable SS/HS)\n",
                           desc.name, guctl1, newGuctl1);
                 }
                 if ((gsbus0 & 0xffff0000u) == 0u) {
                     uint32_t newGsbus0 = gsbus0 | 0x22220000u; // match Linux AXI coherent REQINFO
                     mmioWrite32(base, kDwc3GsbusCfg0, newGsbus0);
-                    IOLog("[x1e-usb]   %s GSBUSCFG0 %#x -> %#x\n", desc.name, gsbus0, newGsbus0);
+                    usbLog("[x1e-usb]   %s GSBUSCFG0 %#x -> %#x\n", desc.name, gsbus0, newGsbus0);
                 }
             }
 
@@ -1576,7 +1831,7 @@ bool X1EUsbManager::start(IOService *provider)
                         break;
                     IOSleep(1);
                 }
-                IOLog("[x1e-usb]   %s halted for handoff: sts=%#x\n", desc.name, mmioRead32(base, capLen + 0x04u));
+                usbLog("[x1e-usb]   %s halted for handoff: sts=%#x\n", desc.name, mmioRead32(base, capLen + 0x04u));
             }
             validMask[idx] = true;
             connectedMask[idx] = hasConnectedPort;
@@ -1621,13 +1876,13 @@ bool X1EUsbManager::start(IOService *provider)
             if (nub->attach(IOService::getPlatform())) {
                 nub->registerService();
                 published++;
-                IOLog("[x1e-usb] published %s (connected=%u)\n", desc.name, connectedMask[idx] ? 1u : 0u);
+                usbLog("[x1e-usb] published %s (connected=%u)\n", desc.name, connectedMask[idx] ? 1u : 0u);
             }
         }
         OSSafeReleaseNULL(nub);
     }
 
-    IOLog("[x1e-usb] X1EUsbManager done: %u/%u controllers published\n",
+    usbLog("[x1e-usb] X1EUsbManager done: %u/%u controllers published\n",
           published, (unsigned)(sizeof(kControllers) / sizeof(kControllers[0])));
     if (published > 0) {
         retain();
@@ -1644,12 +1899,16 @@ bool X1EUsbManager::start(IOService *provider)
 extern "C" {
 kern_return_t x1e_usb_xhci_start(kmod_info_t *, void *)
 {
-    IOLog("[x1e-usb] X1EUsbXhci loaded (AppleUSBXHCI sizeof=%u)\n", (unsigned)sizeof(X1EUsbXhci));
+    usbLog("[x1e-usb] X1EUsbXhci loaded (AppleUSBXHCI sizeof=%u)\n", (unsigned)sizeof(X1EUsbXhci));
     return KERN_SUCCESS;
 }
 
 kern_return_t x1e_usb_xhci_stop(kmod_info_t *, void *)
 {
+    if (gUsbLogRegistered) {
+        sysctl_unregister_oid(&sysctl__debug_x1e_usb_log);
+        gUsbLogRegistered = false;
+    }
 #if X1E_USB_TOUCH_TEST
     if (gUsbTouchTestRegistered)
         sysctl_unregister_oid(&sysctl__debug_x1e_usb_touch_test);
