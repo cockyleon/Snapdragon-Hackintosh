@@ -1,0 +1,408 @@
+--- a/src/nw_cfg80211_control.c
++++ b/src/nw_cfg80211_control.c
+@@ -283,11 +283,23 @@
+     u8 ciphers[128]; unsigned count = rdev->wiphy.n_cipher_suites;
+     if (count > sizeof(ciphers) / 4) return NW_CONTROL_UNSUPPORTED;
+     for (unsigned i = 0; i < count; i++) put_unaligned_le32(rdev->wiphy.cipher_suites[i], ciphers + i * 4);
++    u8 non6g[128 * 4]; unsigned non6g_count = 0;
++    for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
++      struct ieee80211_supported_band *supported = rdev->wiphy.bands[band];
++      if (!supported) continue;
++      for (unsigned i = 0; i < supported->n_channels && non6g_count < 128; i++) {
++        const struct ieee80211_channel *channel = &supported->channels[i];
++        if (channel->center_freq >= 2412 && channel->center_freq < 5925 &&
++            !(channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
++          put_unaligned_le32(channel->center_freq, non6g + (non6g_count++) * 4);
++      }
++    }
+     if (nw_control_put(reply, NW_CONTROL_ATTR_MAC, primary->dev_addr, ETH_ALEN) ||
+         nw_control_put(reply, NW_CONTROL_ATTR_CIPHERS, ciphers, count * 4) ||
+         nw_control_put_u32(reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, rdev->wiphy.max_scan_ssids) ||
+         nw_control_put_u32(reply, NW_CONTROL_ATTR_MAX_SCAN_IE, rdev->wiphy.max_scan_ie_len) ||
+-        nw_control_put_u32(reply, NW_CONTROL_ATTR_OPERSTATE, radio_enabled)) return NW_CONTROL_NO_MEMORY;
++        nw_control_put_u32(reply, NW_CONTROL_ATTR_OPERSTATE, radio_enabled) ||
++        (non6g_count && nw_control_put(reply, NW_CONTROL_ATTR_SCAN_FREQUENCIES, non6g, non6g_count * 4))) return NW_CONTROL_NO_MEMORY;
+     return NW_CONTROL_OK;
+   }
+   case NW_CONTROL_GET_CHANNELS: {
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -10,10 +10,59 @@
+ #include "nw_awdl_bridge.h"
+ 
+ #define UI_BSS_MAX 128
++#define NW_SSID_FREQ_CACHE_MAX 32u
++#define NW_JOIN_FREQUENCIES_MAX 16u
++struct ssid_freq_entry {
++  u8 ssid[32];
++  u8 ssid_len;
++  u8 count;
++  u32 freqs[NW_JOIN_FREQUENCIES_MAX];
++  u64 last_seen_ms;
++};
+ static spinlock_t boundary_lock;
+ static struct nw_wifi_status status;
+ static struct nw_bss_info *bsses;
++static struct ssid_freq_entry *ssid_freq_cache;
+ static unsigned bss_count, rx_drops;
++
++static void join_freq_append(u32 *freqs, u8 *count, u8 max_count, u32 freq_mhz) {
++  if (freq_mhz < 2412u || freq_mhz > 7125u || *count >= max_count) return;
++  for (u8 i = 0; i < *count; i++) if (freqs[i] == freq_mhz) return;
++  freqs[(*count)++] = freq_mhz;
++}
++
++static void ssid_freq_cache_note_locked(const u8 *ssid, size_t ssid_len, u32 freq_mhz, u64 now_ms) {
++  if (!ssid_freq_cache || !ssid || !ssid_len || ssid_len > 32 || freq_mhz < 2412u || freq_mhz > 7125u) return;
++  int slot = -1, empty = -1, oldest = 0;
++  for (unsigned i = 0; i < NW_SSID_FREQ_CACHE_MAX; i++) {
++    if (ssid_freq_cache[i].ssid_len == ssid_len && !memcmp(ssid_freq_cache[i].ssid, ssid, ssid_len)) {
++      slot = (int)i; break;
++    }
++    if (!ssid_freq_cache[i].ssid_len && empty < 0) empty = (int)i;
++    if (ssid_freq_cache[i].last_seen_ms < ssid_freq_cache[oldest].last_seen_ms) oldest = (int)i;
++  }
++  if (slot < 0) {
++    slot = empty >= 0 ? empty : oldest;
++    memset(&ssid_freq_cache[slot], 0, sizeof(ssid_freq_cache[slot]));
++    memcpy(ssid_freq_cache[slot].ssid, ssid, ssid_len);
++    ssid_freq_cache[slot].ssid_len = (u8)ssid_len;
++  }
++  struct ssid_freq_entry *entry = &ssid_freq_cache[slot];
++  entry->last_seen_ms = now_ms;
++  for (u8 i = 0; i < entry->count; i++) {
++    if (entry->freqs[i] == freq_mhz) {
++      if (i > 0) {
++        memmove(&entry->freqs[1], &entry->freqs[0], i * sizeof(entry->freqs[0]));
++        entry->freqs[0] = freq_mhz;
++      }
++      return;
++    }
++  }
++  if (entry->count < NW_JOIN_FREQUENCIES_MAX) entry->count++;
++  if (entry->count > 1)
++    memmove(&entry->freqs[1], &entry->freqs[0], (entry->count - 1u) * sizeof(entry->freqs[0]));
++  entry->freqs[0] = freq_mhz;
++}
+ static struct nw_wifi_channel *channels_snap;
+ static unsigned channel_snap_count;
+ static char reg_alpha2[3] = "00";
+@@ -203,7 +252,10 @@
+     out->caps = entry->pub.capability; out->beacon_int = entry->pub.beacon_interval;
+     out->ie_len = min_t(size_t, ies->len, sizeof(out->ie)); memcpy(out->ie, ies->data, out->ie_len);
+     const struct element *ssid = cfg80211_find_elem(WLAN_EID_SSID, ies->data, ies->len);
+-    if (ssid && ssid->datalen <= 32) { out->ssid_len = ssid->datalen; memcpy(out->ssid, ssid->data, ssid->datalen); }
++    if (ssid && ssid->datalen <= 32) {
++      out->ssid_len = ssid->datalen; memcpy(out->ssid, ssid->data, ssid->datalen);
++      if (out->ssid_len) ssid_freq_cache_note_locked(out->ssid, out->ssid_len, out->freq_mhz, now);
++    }
+   }
+   nw_wifi_stats.bss_seen = bss_count;
+   lx_shared_spin_unlock(&boundary_lock); spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();
+@@ -372,6 +424,8 @@
+     const void *address = nw_control_get(view, NW_CONTROL_ATTR_BSSID, &length);
+     if (address && length == ETH_ALEN) memcpy(status.bssid, address, ETH_ALEN);
+     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_FREQUENCY, &value)) status.freq_mhz = value;
++    if (status.ssid_len && status.freq_mhz)
++      ssid_freq_cache_note_locked(status.ssid, status.ssid_len, status.freq_mhz, lx_boottime_ns() / 1000000ULL);
+     for (unsigned i = 0; i < bss_count; i++) if (ether_addr_equal(bsses[i].bssid, status.bssid)) { status.signal_dbm = bsses[i].signal_dbm; break; }
+     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_SIGNAL, &value) && (s32)value >= -127 && (s32)value < 0)
+       status.signal_dbm = (s32)value;
+@@ -493,6 +547,14 @@
+     kfree(bsses); bsses = NULL;
+     return -ENOMEM;
+   }
++  ssid_freq_cache = kcalloc(NW_SSID_FREQ_CACHE_MAX, sizeof(*ssid_freq_cache), GFP_KERNEL);
++  if (!ssid_freq_cache) {
++    kfree(eapol_tx_ring); eapol_tx_ring = NULL;
++    kfree(tx_ring); tx_ring = NULL;
++    kfree(channels_snap); channels_snap = NULL;
++    kfree(bsses); bsses = NULL;
++    return -ENOMEM;
++  }
+   const struct nw_cfg80211_observer callbacks = {
+     .ready = ready,
+     .event = event,
+@@ -552,15 +614,47 @@
+   ui.connect_flags = flags;
+   memcpy(ui.ssid, ssid, length); ui.ssid_length = length;
+   if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
+-  /* The Settings list already identifies candidate channels. Limit only the
+-   * first scan, leaving upstream free to expand its search on a later retry. */
+-  int best_signal = -200;
+-  for (unsigned i = 0; i < bss_count; i++) {
+-    const struct nw_bss_info *bss = &bsses[i];
+-    if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
+-        (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;
+-    best_signal = bss->signal_dbm; ui.frequency = bss->freq_mhz;
++  /* The Settings list already identifies candidate channels. Collect all known
++   * frequencies for this SSID (exact BSSID first, then live BSSes by signal,
++   * then persistent SSID->freq history so 30 s cfg80211 expiry never forces a
++   * full 2.4/5/6 GHz scan on switch). */
++  if (address) {
++    for (unsigned i = 0; i < bss_count; i++) {
++      const struct nw_bss_info *bss = &bsses[i];
++      if (bss->ssid_len == length && !memcmp(bss->ssid, ssid, length) &&
++          ether_addr_equal(address, bss->bssid)) {
++        join_freq_append(ui.scan_frequencies, &ui.scan_frequency_count, NW_JOIN_FREQUENCIES_MAX, bss->freq_mhz);
++        break;
++      }
++    }
++  }
++  while (ui.scan_frequency_count < NW_JOIN_FREQUENCIES_MAX) {
++    int best_signal = -200;
++    u32 best_freq = 0;
++    for (unsigned i = 0; i < bss_count; i++) {
++      const struct nw_bss_info *bss = &bsses[i];
++      if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
++          bss->signal_dbm <= best_signal) continue;
++      bool seen = false;
++      for (u8 j = 0; j < ui.scan_frequency_count; j++)
++        if (ui.scan_frequencies[j] == bss->freq_mhz) { seen = true; break; }
++      if (seen) continue;
++      best_signal = bss->signal_dbm; best_freq = bss->freq_mhz;
++    }
++    if (!best_freq) break;
++    join_freq_append(ui.scan_frequencies, &ui.scan_frequency_count, NW_JOIN_FREQUENCIES_MAX, best_freq);
++  }
++  if (ssid_freq_cache) {
++    for (unsigned i = 0; i < NW_SSID_FREQ_CACHE_MAX && ui.scan_frequency_count < NW_JOIN_FREQUENCIES_MAX; i++) {
++      if (ssid_freq_cache[i].ssid_len == length && !memcmp(ssid_freq_cache[i].ssid, ssid, length)) {
++        for (u8 j = 0; j < ssid_freq_cache[i].count; j++)
++          join_freq_append(ui.scan_frequencies, &ui.scan_frequency_count, NW_JOIN_FREQUENCIES_MAX,
++                           ssid_freq_cache[i].freqs[j]);
++        break;
++      }
++    }
+   }
++  ui.frequency = ui.scan_frequency_count ? ui.scan_frequencies[0] : 0u;
+   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
+   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
+   enterprise_join = enterprise;
+@@ -972,16 +1066,21 @@
+   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
+   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
+   if (pending.operation) {
+-    u8 bytes[512]; struct nw_control_builder b;
++    u8 bytes[768]; struct nw_control_builder b;
+     int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
+     if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
+       result = nw_cfg80211_begin_attempt();
+       if (!result) {
+         nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
++        u8 join_freqs[NW_JOIN_FREQUENCIES_MAX * 4];
++        unsigned join_freq_count = min_t(unsigned, pending.scan_frequency_count, NW_JOIN_FREQUENCIES_MAX);
++        for (unsigned i = 0; i < join_freq_count; i++)
++          put_unaligned_le32(pending.scan_frequencies[i], join_freqs + i * 4);
+         result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length) ||
+           nw_control_put(&b, NW_CONTROL_ATTR_PASSWORD, pending.password, pending.password_length) ||
+           (pending.connect_flags && nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, pending.connect_flags)) ||
+           (pending.frequency && nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, pending.frequency)) ||
++          (join_freq_count && nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, join_freqs, join_freq_count * 4u)) ||
+           (pending.has_bssid && nw_control_put(&b, NW_CONTROL_ATTR_BSSID, pending.bssid, ETH_ALEN));
+       }
+     } else if (!result && pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
+@@ -1098,11 +1197,13 @@
+   while (nw_mainline_tx_pending()) transmit();
+   lx_shared_spin_lock(&boundary_lock);
+   struct nw_bss_info *snapshot = bsses; bsses = NULL; bss_count = 0;
++  struct ssid_freq_entry *fcache = ssid_freq_cache; ssid_freq_cache = NULL;
+   struct nw_wifi_channel *csnap = channels_snap; channels_snap = NULL; channel_snap_count = 0;
+   struct tx_slot *ring = tx_ring; tx_ring = NULL; tx_head = tx_tail = tx_count = tx_bytes = 0;
+   struct eapol_tx_slot *ering = eapol_tx_ring; eapol_tx_ring = NULL; eapol_tx_head = eapol_tx_tail = eapol_tx_count = 0;
+   lx_shared_spin_unlock(&boundary_lock);
+   kfree(snapshot);
++  kfree(fcache);
+   kfree(csnap);
+   kfree(ring);
+   if (ering) { memzero_explicit(ering, (NW_EAPOL_TX_SLOTS + 1u) * sizeof(*ering)); kfree(ering); }
+--- a/userspace/driver_sheng.c
++++ b/userspace/driver_sheng.c
+@@ -9,6 +9,10 @@
+ #include "nw_control_client.h"
+ #include "nw_supplicant_frontend.h"
+ 
++#define SHENG_RPC_TIMEOUT_MS   8000u
++#define SHENG_JOIN_FREQS_MAX   16u
++#define SHENG_NON6G_FREQS_MAX  128u
++
+ struct sheng_driver {
+   void *context;
+   struct nw_control_client *client;
+@@ -17,7 +21,11 @@
+   struct wpa_driver_capa capability;
+   uint64_t generation;
+   unsigned references;
+-  unsigned join_frequency;
++  u32 join_frequencies[SHENG_JOIN_FREQS_MAX];
++  size_t join_frequency_count;
++  int join_scan_stage; /* 0 = normal/full, 1 = cached join freqs, 2 = 2.4+5 GHz fast fallback */
++  u32 non6g_frequencies[SHENG_NON6G_FREQS_MAX];
++  size_t non6g_frequency_count;
+   int closing, failed, drain_scheduled, scan_active, scan_aborting;
+   int enterprise_mode, pmk_ready;
+   u8 pending_eapol_src[ETH_ALEN];
+@@ -25,6 +33,12 @@
+   size_t pending_eapol_len;
+   enum frame_encryption pending_eapol_enc;
+ };
++static void sheng_append_freq(u32 *list, size_t *count, size_t max_count, u32 freq)
++{
++  if (freq < 2412u || freq > 7125u || *count >= max_count) return;
++  for (size_t i = 0; i < *count; i++) if (list[i] == freq) return;
++  list[(*count)++] = freq;
++}
+ static void sheng_clear_pending_eapol(struct sheng_driver *driver)
+ {
+   if (driver->pending_eapol_data) {
+@@ -78,10 +92,15 @@
+                      struct nw_control_builder *request,
+                      struct nw_control_view *reply)
+ {
+-  int result = nw_control_client_exchange(driver->client, request, reply, 3000);
++  struct nw_control_view sent_view;
++  unsigned op = (nw_control_decode(request->bytes, request->length, &sent_view) == 0)
++                ? sent_view.header.operation : 0u;
++  int result = nw_control_client_exchange(driver->client, request, reply, SHENG_RPC_TIMEOUT_MS);
+   if (nw_control_client_failed(driver->client)) {
+     if (!driver->failed) {
+       driver->failed = 1;
++      wpa_printf(MSG_ERROR, "sheng: control RPC op=%#x failed (result=%d errno=%d: %s); terminating",
++                 op, result, errno, strerror(errno));
+       eloop_unregister_read_sock(nw_control_client_fd(driver->client));
+       /* Let launchd restart and obtain a new ownership session. */
+       eloop_terminate();
+@@ -164,18 +183,36 @@
+       WPA_PUT_LE32(frequencies + count * 4, parameters->freqs[count]); count++;
+     }
+   }
+-  if (!count && driver->join_frequency) {
+-    WPA_PUT_LE32(frequencies, driver->join_frequency); count = 1;
++  int used_stage = 0;
++  if (!count && driver->join_scan_stage == 1 && driver->join_frequency_count) {
++    for (size_t i = 0; i < driver->join_frequency_count && count < 256; i++) {
++      WPA_PUT_LE32(frequencies + count * 4, driver->join_frequencies[i]); count++;
++    }
++    used_stage = 1;
++  } else if (!count && driver->join_scan_stage == 2 && driver->non6g_frequency_count) {
++    for (size_t i = 0; i < driver->non6g_frequency_count && count < 256; i++) {
++      WPA_PUT_LE32(frequencies + count * 4, driver->non6g_frequencies[i]); count++;
++    }
++    used_stage = 2;
+   }
+-  // The hint belongs to this first scan only; retries use upstream's search.
+-  driver->join_frequency = 0;
+   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_SCAN)) return -1;
+   if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, parameters->num_ssids * 33) ||
+       nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, count * 4) ||
+       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len))
+     return sheng_invalid(&b);
+   int result = sheng_rpc(driver, &b, &reply);
++  if (used_stage || !count)
++    wpa_printf(MSG_INFO, "sheng: scan stage=%d freqs=%zu first=%u -> %d",
++               used_stage, count, count ? WPA_GET_LE32(frequencies) : 0u, result);
+   if (!result) {
++    /* Advance join scan stage only after the scan is actually accepted so an
++     * EBUSY right after dev_open never drops the cached frequency hint. */
++    if (used_stage == 1) {
++      driver->join_frequency_count = 0;
++      driver->join_scan_stage = driver->non6g_frequency_count ? 2 : 0;
++    } else if (used_stage == 2) {
++      driver->join_scan_stage = 0;
++    }
+     driver->scan_active = 1;
+     eloop_cancel_timeout(sheng_scan_timeout, driver, NULL);
+     eloop_register_timeout(15, 0, sheng_scan_timeout, driver, NULL);
+@@ -193,11 +230,15 @@
+     u8 bytes[96]; struct nw_control_builder b; struct nw_control_view reply;
+     if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_GET_BSS) ||
+         nw_control_put_u32(&b, NW_CONTROL_ATTR_BSS_INDEX, index)) goto fail;
+-    int status = nw_control_client_exchange(driver->client, &b, &reply, 3000);
++    int status = nw_control_client_exchange(driver->client, &b, &reply, SHENG_RPC_TIMEOUT_MS);
+     if (nw_control_client_has_events(driver->client)) sheng_schedule(driver);
+     if (status == NW_CONTROL_NOT_FOUND) return results;
+     if (status != NW_CONTROL_OK) {
+-      if (nw_control_client_failed(driver->client)) eloop_terminate();
++      if (nw_control_client_failed(driver->client)) {
++        wpa_printf(MSG_ERROR, "sheng: GET_BSS failed (status=%d errno=%d: %s); terminating",
++                   status, errno, strerror(errno));
++        eloop_terminate();
++      }
+       goto fail;
+     }
+     const u8 *bssid = sheng_span(&reply, NW_CONTROL_ATTR_BSSID, ETH_ALEN);
+@@ -226,7 +267,8 @@
+ {
+   struct sheng_driver *driver = priv;
+   /* Fast association can reuse fresh BSS results without calling scan2. */
+-  driver->join_frequency = 0;
++  driver->join_frequency_count = 0;
++  driver->join_scan_stage = 0;
+   u8 bytes[8192]; struct nw_control_builder b; struct nw_control_view reply;
+   u32 auth_type = 0;
+   if (!parameters->bssid || parameters->ssid_len > SSID_MAX_LEN ||
+@@ -412,14 +454,31 @@
+      * previous scan's NW_CONTROL_SCAN_DONE. Clear scan_work synchronously
+      * before dispatching the new frontend command, matching driver_nl80211. */
+     if (generation_advanced) sheng_abort_scan(driver);
+-    if (operation != NW_CONTROL_SCAN_REQUEST) driver->join_frequency = 0;
++    if (operation != NW_CONTROL_SCAN_REQUEST) {
++      driver->join_frequency_count = 0;
++      driver->join_scan_stage = 0;
++    }
+     if (operation == NW_CONTROL_JOIN_REQUEST) {
++      size_t freq_bytes = 0;
++      const u8 *freqs = nw_control_get(view, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &freq_bytes);
++      if (freqs && freq_bytes && freq_bytes % 4 == 0) {
++        for (size_t off = 0; off + 4 <= freq_bytes; off += 4)
++          sheng_append_freq(driver->join_frequencies, &driver->join_frequency_count,
++                            SHENG_JOIN_FREQS_MAX, WPA_GET_LE32(freqs + off));
++      }
+       u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
+-      if (frequency >= 2412 && frequency <= 7125) driver->join_frequency = frequency;
++      if (!driver->join_frequency_count && frequency >= 2412 && frequency <= 7125)
++        sheng_append_freq(driver->join_frequencies, &driver->join_frequency_count,
++                          SHENG_JOIN_FREQS_MAX, frequency);
++      driver->join_scan_stage = driver->join_frequency_count ? 1 : (driver->non6g_frequency_count ? 2 : 0);
+       u32 flags = sheng_value(view, NW_CONTROL_ATTR_AUTH_TYPE, 0);
+       driver->enterprise_mode = !!(flags & NW_CONNECT_ENTERPRISE);
+       driver->pmk_ready = 0;
+       sheng_clear_pending_eapol(driver);
++      wpa_printf(MSG_INFO, "sheng: join request enterprise=%d hint_freqs=%zu first=%u stage=%d",
++                 driver->enterprise_mode, driver->join_frequency_count,
++                 driver->join_frequency_count ? driver->join_frequencies[0] : 0u,
++                 driver->join_scan_stage);
+     } else if (operation == NW_CONTROL_DISCONNECT_REQUEST || operation == NW_CONTROL_POWER_REQUEST) {
+       driver->enterprise_mode = 0;
+       driver->pmk_ready = 0;
+@@ -586,6 +645,8 @@
+     int result = nw_control_client_event(driver->client, &packet, &view);
+     if (result < 0) {
+       driver->failed = 1;
++      wpa_printf(MSG_ERROR, "sheng: control event read failed (errno=%d: %s); terminating",
++                 errno, strerror(errno));
+       eloop_unregister_read_sock(nw_control_client_fd(driver->client));
+       eloop_terminate(); break;
+     }
+@@ -658,6 +719,21 @@
+   if (!(driver->capability.enc & WPA_DRIVER_CAPA_ENC_CCMP)) goto fail;
+   driver->capability.max_scan_ssids = sheng_value(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 1);
+   if (driver->capability.max_scan_ssids < 1 || driver->capability.max_scan_ssids > WPAS_MAX_SCAN_SSIDS) goto fail;
++  {
++    size_t non6g_bytes = 0;
++    const u8 *non6g = nw_control_get(&reply, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &non6g_bytes);
++    if (non6g && non6g_bytes && non6g_bytes % 4 == 0) {
++      for (size_t off = 0; off + 4 <= non6g_bytes; off += 4) {
++        u32 freq = WPA_GET_LE32(non6g + off);
++        if (freq >= 2412u && freq < 5925u)
++          sheng_append_freq(driver->non6g_frequencies, &driver->non6g_frequency_count,
++                            SHENG_NON6G_FREQS_MAX, freq);
++      }
++      if (driver->non6g_frequency_count)
++        wpa_printf(MSG_INFO, "sheng: loaded %zu non-6GHz fast-join fallback channels",
++                   driver->non6g_frequency_count);
++    }
++  }
+   if (eloop_register_read_sock(nw_control_client_fd(driver->client), sheng_read, driver, NULL)) goto fail;
+   return driver;
+ fail:

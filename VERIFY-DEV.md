@@ -1823,6 +1823,41 @@ ifconfig en0
 - **定位结论**：`X1ETypecDp.h` 的 `desktopPort()`（`L218-L222`）及 AUX/链路训练入口（`L2456`、`L2638`）当前仅放行纯 4-lane DP（`mux=2, pin=3/5`），主动过滤了扩展坞协商的 **USB 3.0 + 2-lane DP Combo 模式（`mux=3, pin=4`）**；且 `qmpComInitDp()` 复位公共 PHY、`qmpDpPhyPowerOn()` 同时覆写 TXA/TXB 在 Combo 模式下会干扰同口 USB 3.0。
 - **结论**：暂不改动内核，详记于 `NOTES.md` 第三章第 13 节；日常如需 HDMI 输出先用纯 Type-C 转 HDMI/DP 线（`mux=2`）直连空闲 C 口，后续有需要再补 2-lane Combo PHY 安全适配。
 
+---
+
+## 二十六、2026-12-18 第十五轮 Wi-Fi / 802.1X 切网提速与稳定性修复落地及回 macOS 验收清单
+
+### 1. 本轮定位与修改摘要
+1. **根治切网时 `x1e-wpa_supplicant` 3 s 重启（`CTRL-EVENT-TERMINATING` / `exit(0)`）**：
+   - `tools/stage1-kc/native-wifi/X1EApple80211.cpp`：`associate()` 从已连接态切换网络时，不再调用 `drain_leave()` 额外排入一次 `NW_CONTROL_DISCONNECT_REQUEST`（原实现立即返回 0 ms 导致与 `nw_wifi_connect_ex()` 竞态触发连续两次 `nw_cfg80211_begin_attempt()`），改为清主机侧状态 + `post_link_down(false, 0)` 后直接进入 `nw_wifi_connect_ex()`（单次 `nw_cfg80211_begin_attempt()` + `REMOVE_NETWORK all`），同时在日志打印命中缓存频点；
+   - `patches/drivers/Ath12kWifi-fast-join-scan.patch`（`userspace/driver_sheng.c`）：将 `nw_control_client_exchange` 超时由 `3000 ms` 提高至 `8000 ms`（高于 `ath12k` 内部 3–5 s WMI 超时），并在 `sheng_rpc` / `sheng_scan_results` / `sheng_drain` 调用 `eloop_terminate()` 前补充 `MSG_ERROR` 日志。
+2. **根治每次切网 7.4 s 全频段扫网踩爆 `airportd` 7.5 s join 超时**：
+   - `patches/drivers/Ath12kWifi-fast-join-scan.patch`：
+     - `src/nw_mainline.c`：新增 `kcalloc` 堆分配持久 `ssid_freq_cache`（32 SSID × 16 频点，绕开 KC 固定 `__DATA` 间隙限制，在 `scan_snapshot` 与 `ASSOC_RESULT` 成功时更新，不受 `cfg80211_bss_expire` 30 s 过期影响）；`nw_wifi_connect_ex()` 收集目标 SSID 全部候选频点（精确 BSSID → 现网 BSS 按信号降序 → 历史缓存），经 `NW_CONTROL_JOIN_REQUEST` 的 `NW_CONTROL_ATTR_SCAN_FREQUENCIES` 下发；
+     - `src/nw_cfg80211_control.c`：`NW_CONTROL_INFO` 回复附带全部启用的非 6 GHz（2.4+5 GHz）硬件信道列表（零新增 RPC、零 ABI 变更）；
+     - `userspace/driver_sheng.c`：实现三级 join 扫网状态机——Stage 1 扫描缓存候选频点（1–4 信道，~0.15–0.4 s）→ Stage 2 扫描非 6 GHz（2.4+5 GHz，~2.2 s，仍远低于 7.5 s 超时）→ Stage 0 全频段（含 60 个 6 GHz 信道）；仅在 `sheng_rpc(NW_CONTROL_SCAN) == 0` 时推进阶段（`-EBUSY` 不丢频点提示）；`sheng_authenticate()` 时清零阶段；新增 `MSG_INFO` 频点与阶段日志。
+   - `tools/stage5-wifi/build-ath12k-objs.py` + `tools/stage5-wifi/build-supplicant-macos.sh`：接入栈式补丁自动应用（`Ath12kWifi-8021x-enterprise.patch` → `Ath12kWifi-fast-join-scan.patch`）。
+3. **验证与部署**：
+   - 完整补丁栈从干净 `HEAD` 正向应用零 fuzz、零 reject、字节一致；
+   - `test-mainline-runtime.py` 通过（`allocations=3749 frees=3749`）；
+   - `build-supplicant-macos.sh` 编译通过（`851,072 B`，SHA-256 `81abee6a1fd9f7b3ca7d9c8921c2da8c07f1b26a793a628903a1d45679125440`），反汇编确认 `_sheng_rpc` 超时 `0x1f40`（8000 ms）与双路径 PMKSA 符号完整；
+   - `build-ath12k-objs.py`（128/128）+ `KC_ONLY=1 build-kc-x1e.sh`（`verify_26c60`: `85.66 MiB`, `108 fileset entries`, 0 vtable problems）通过；`config/unixnu.toml` `args` 长度 `340 <= 1023`；
+   - 已部署新 KC + `.gpuaddon` + `.adt` 至 `/boot`（`BootNext=0003`，未改 `BootOrder`），并已同步写入 macOS `/usr/local/libexec/x1e-wpa_supplicant`（`root:wheel 0755`，SHA-256 校验通过，APFS 已 `sync` 卸载刷新）。
+
+### 2. 第十五轮回 macOS 验收步骤（直接重启进 macOS，从个人热点/普通 Wi-Fi 点击切换至 5 GHz 企业 802.1X Wi-Fi）
+```bash
+# 1) 核对新版 supplicant 已就位（应为 81abee6a...）
+shasum -a 256 /usr/local/libexec/x1e-wpa_supplicant
+
+# 2) 从普通 Wi-Fi 切换至 802.1X 企业网后，检查：
+#    - 无 CTRL-EVENT-TERMINATING 重启
+#    - 命中 sheng: join request ... stage=1 与 sheng: scan stage=1 freqs=... -> 0
+#    - 一次关联成功，不再触发 leave request 22 与 10 s ignore list
+/usr/bin/log show --last 2m --predicate 'process == "x1e-wpa_supplicant" OR process == "eapolclient"' --style compact | grep -E "sheng:|CTRL-EVENT|PMKSA|EAP-PEAP|Key negotiation|Trying to|Associated|ignore" | tail -n 50
+sysctl -b debug.x1e_wifi_a80211_log | grep -E "switching network|join from|leave request|802\.1X|4-way" | tail -n 30
+ifconfig en0
+```
+
 
 
 

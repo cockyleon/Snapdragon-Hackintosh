@@ -19,13 +19,20 @@ OUT="$ROOT/build/stage5-wifi/bundle"
 mkdir -p "$OBJ" "$OUT"
 
 ENTERPRISE_PATCH="$ROOT/patches/drivers/Ath12kWifi-8021x-enterprise.patch"
-if [ -f "$ENTERPRISE_PATCH" ]; then
-  if patch -d "$SRC" -p1 --forward --batch --dry-run -i "$ENTERPRISE_PATCH" >/dev/null 2>&1; then
-    patch -d "$SRC" -p1 --forward --batch -i "$ENTERPRISE_PATCH" >/dev/null
-  elif ! patch -d "$SRC" -p1 --reverse --batch --dry-run -i "$ENTERPRISE_PATCH" >/dev/null 2>&1; then
-    echo "error: failed to apply $ENTERPRISE_PATCH to $SRC" >&2
-    exit 1
-  fi
+FAST_JOIN_PATCH="$ROOT/patches/drivers/Ath12kWifi-fast-join-scan.patch"
+if [ -f "$FAST_JOIN_PATCH" ] && patch -d "$SRC" -p1 --reverse --batch --dry-run -i "$FAST_JOIN_PATCH" >/dev/null 2>&1; then
+  : # Full enterprise + fast-join patch stack already applied
+else
+  for SRC_PATCH in "$ENTERPRISE_PATCH" "$FAST_JOIN_PATCH"; do
+    if [ -f "$SRC_PATCH" ]; then
+      if patch -d "$SRC" -p1 --forward --batch --dry-run -i "$SRC_PATCH" >/dev/null 2>&1; then
+        patch -d "$SRC" -p1 --forward --batch -i "$SRC_PATCH" >/dev/null
+      elif ! patch -d "$SRC" -p1 --reverse --batch --dry-run -i "$SRC_PATCH" >/dev/null 2>&1; then
+        echo "error: failed to apply $SRC_PATCH to $SRC" >&2
+        exit 1
+      fi
+    fi
+  done
 fi
 
 python3 "$SRC/tools/prepare-supplicant.py" >/dev/null

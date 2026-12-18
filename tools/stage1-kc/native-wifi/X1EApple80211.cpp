@@ -367,19 +367,6 @@ void leave()
     if (pending)
         post_association_result();
 }
-int drain_leave()
-{
-    leave();
-    for (unsigned waited = 0; waited < 2000; waited += 10) {
-        nw_wifi_status current;
-        nw_wifi_status_get(&current);
-        if (current.state < NW_STA_AUTH)
-            return 0;
-        IOSleep(10);
-    }
-    log("a80211: leave did not drain within 2000 ms\n");
-    return ETIMEDOUT;
-}
 void visible_status(nw_wifi_status &st)
 {
     nw_wifi_status_get(&st);
@@ -1025,11 +1012,22 @@ int associate(apple80211req &rq)
     nw_wifi_status current;
     nw_wifi_status_get(&current);
     if (current.state >= NW_STA_AUTH) {
-        log("a80211: switching network: leaving state %u first\n", current.state);
+        // nw_wifi_connect_ex() -> nw_cfg80211_begin_attempt() already tears down the active link cleanly
+        // (dev_close + lx_pump + rcu_barrier + dev_open), and supplicant join() runs REMOVE_NETWORK all.
+        // Avoid queueing a separate NW_CONTROL_DISCONNECT_REQUEST first, which raced into double begin_attempt().
+        log("a80211: switching network from state %u directly into join\n", current.state);
+        const bool prevPending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
         gBoardJoin = false;
-        error = drain_leave();
-        if (error)
-            return error;
+        gEnterpriseJoin = false;
+        gEnterpriseAssocSent = false;
+        gAuthLower = 1;
+        gAuthUpper = 0;
+        gUsedPassphrase = false;
+        gRsnIeOverrideLen = 0;
+        gAssocResult = kAssocFailed;
+        post_link_down(false, 0);
+        if (prevPending)
+            post_association_result();
         if (!gPower)
             return ENETDOWN;
     }
@@ -1067,8 +1065,8 @@ int associate(apple80211req &rq)
     gEnterpriseAssocSent = false;
     gRsnIeOverrideLen = 0;
     __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
-    log("a80211: join from the menu: layout %u, ssid length %u, bssid given %d, key length %u cipher %u, enterprise %d flags %#x\n",
-        rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, isEnterprise, connectFlags);
+    log("a80211: join from the menu: layout %u, ssid length %u, bssid given %d, cached freq %u, key length %u cipher %u, enterprise %d flags %#x\n",
+        rq.req_len, a.ssid_length, hasBssid, foundBss ? targetBss.freq_mhz : 0u, a.key_length, a.key_cipher, isEnterprise, connectFlags);
     gKeyed = hasKey || isEnterprise;
     gAuthLower = auth_lower ? auth_lower : 1u;
     gAuthUpper = (hasKey || isEnterprise) ? auth_upper : 0u;

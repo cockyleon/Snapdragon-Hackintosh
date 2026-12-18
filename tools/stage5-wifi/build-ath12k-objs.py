@@ -30,6 +30,7 @@ AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 ENTERPRISE_PATCH = ROOT / "patches/drivers/Ath12kWifi-8021x-enterprise.patch"
 TOPLEVEL_PATCH = ROOT / "patches/drivers/Ath12kWifi-control-toplevel.patch"
+FAST_JOIN_PATCH = ROOT / "patches/drivers/Ath12kWifi-fast-join-scan.patch"
 
 resource = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).strip()
 FLAGS = [
@@ -277,13 +278,36 @@ def apply_src_patch(patch_path):
     )
 
 
+def apply_src_patch_stack(patch_paths):
+    """Apply an ordered stack of potentially dependent patches idempotently."""
+    existing = [p for p in patch_paths if p.is_file()]
+    if not existing:
+        return ""
+    # Find the highest patch already applied (top-down reverse dry-run) so stacked
+    # hunks modifying the same lines as an earlier patch are recognized cleanly.
+    applied_idx = -1
+    for idx in range(len(existing) - 1, -1, -1):
+        rev = subprocess.run(
+            ["patch", "-p1", "--reverse", "--batch", "--dry-run", "-i", str(existing[idx])],
+            cwd=SRC, capture_output=True, text=True,
+        )
+        if rev.returncode == 0:
+            applied_idx = idx
+            break
+    for patch_path in existing[applied_idx + 1:]:
+        apply_src_patch(patch_path)
+    digests = [hashlib.sha256(p.read_bytes()).hexdigest() for p in existing]
+    return hashlib.sha256(":".join(digests).encode()).hexdigest()
+
+
 def patch_8021x_enterprise():
     # W12: enable 802.1X Enterprise (WPA/WPA2/WPA3-Enterprise) AKMs, split EAPOL 0x888e RX/TX,
     # external PMK handoff (nw_wifi_set_pmk / NW_CONTROL_PMK_UPDATE), and M1 buffering.
     # W13: keep control_work (disconnect -> dev_close) top-level only so cancel_work_sync never nests.
-    d1 = apply_src_patch(ENTERPRISE_PATCH)
-    d2 = apply_src_patch(TOPLEVEL_PATCH)
-    return hashlib.sha256(f"{d1}:{d2}".encode()).hexdigest() if (d1 or d2) else ""
+    # W15: persistent SSID->freq cache, multi-channel join hints, non-6GHz fast fallback, and 8 s RPC timeout.
+    d_stack = apply_src_patch_stack([ENTERPRISE_PATCH, FAST_JOIN_PATCH])
+    d_top = apply_src_patch(TOPLEVEL_PATCH)
+    return hashlib.sha256(f"{d_stack}:{d_top}".encode()).hexdigest() if (d_stack or d_top) else ""
 
 
 def bridge_signature(source, extra):
