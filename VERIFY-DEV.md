@@ -1481,6 +1481,10 @@ bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/cdsp-npu/ane_syste
    sysctl debug.x1e_cdsp_stats
    ```
    - 确认 `x1e_npu_bench` 全程通过并出分后，再按需决定是否开启可选的 CoreML / ANE 系统桥接（`debug.x1e_ane_chipid=1` + `tools/cdsp-npu/ane_system/install-aned.sh`，随时可用 `rollback-aned.sh` 还原）。
+3. **【后续待办 · P2】802.1X 企业网 Wi-Fi 修复**：
+   - 当前 802.1X Wi-Fi 尚未修好；可参考归档分支 `archive/dev-a28483e` 中的旧实验提交 `78c1f54`，结合当前 `X1EApple80211` 源码与 macOS `eapolclient` 日志重新适配验证。
+4. **【后续待办 · P2】USB 有线网卡 / 插入网线不识别排查**：
+   - USB 插入网线后未识别出有线网卡；后续在接入网卡/扩展坞时采集 `ioreg -p IOUSB -w0 -l`、`system_profiler SPUSBDataType`、`networksetup -listallhardwareports` 及 `X1EUsbXhci` 内核日志，区分是 xHCI 枚举/配置问题还是 USB 网卡驱动（CDC-ECM/NCM / DriverKit Dext）未匹配。
 
 
 

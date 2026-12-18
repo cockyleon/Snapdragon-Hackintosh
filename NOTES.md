@@ -336,6 +336,16 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **根因（双层定位）**：① `build_x1e_adt.py` 的 `empty_nvram_proxy()` 原先缺少 2048 B CHRP v1 `system` 分区（`6a75abb` 补齐）；② `ArmDTPlatform::excludeList()` 原返回空表 `"()"`，导致 `IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 后新建空壳 `IOPlatformDevice` 遮蔽 `IODeviceTree:/options` 上的 `IODTNVRAM`，使所有 NVRAM 写入落入基类 `IORegistryEntry::setProperties()` 返回 `kIOReturnUnsupported`（`0xe00002c7`）。
 - **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`（跨重启持久化 `IONVRAMController` 另行按需跟进）。
 
+### 11. 802.1X 企业网 Wi-Fi（⏳ 待修复）
+
+- **现状**：当前 `dev` 基线尚未修复 802.1X（EAP）企业 Wi-Fi 连接。
+- **既有线索**：旧基线归档分支 `archive/dev-a28483e` 中保留有此前的 Wi-Fi 802.1X 实验提交 `78c1f54`，后续需结合当前 `X1EApple80211` / `X1EEthernet` 代码重新适配、补单测并实机验证（含 EAPOL 收发、PMK/PTK 下发及 `eapolclient` 日志排查）。
+
+### 12. USB 有线网卡 / 插入网线不识别（⏳ 待排查修复）
+
+- **现状**：通过 USB（或扩展坞）插入网线后 macOS 未识别出有线网络接口。
+- **排查方向**：先在插着网线/USB 网卡的状态下核对 `ioreg -p IOUSB -w0 -l`、`system_profiler SPUSBDataType` 与 `ifconfig -a` / `networksetup -listallhardwareports`，确认是 ① `X1EUsbXhci` 未枚举出网卡设备或端点/alternate setting 传输失败，还是 ② 网卡芯片（如 Realtek RTL8153/RTL8156、ASIX AX88179 等）对应的 macOS 原生 CDC-ECM/NCM 驱动或 DriverKit Dext 未匹配/拉起。
+
 ---
 
 ## 四、后续与上游同步常用命令
