@@ -31,6 +31,10 @@ The baseline is macOS-DroidVM's k27 tree (xnu-12377, commit `2681bf7`); patches 
 | Power | 0002, 0020 (reset trace), 0028, 0029 (boot-hang watchdog), 0038 (S2Idle) |
 | Performance | 0024 (UI-critical thread groups), 0025 (hot-path caching and idle), 0033, 0037 |
 
+### Stage 1 sleep diagnostics (hardware verification pending)
+
+System sleep is disabled by default. On the test machine, GPU command processor initialization timed out during recovery from Slumber after display off. With both `debug.x1e_sleep_enable=1` and `debug.x1e_sleep_stage=1`, the driver suppresses automatic and forced GPU power collapse while preserving the submission pause and resume notifications. This stage exercises the driver notification round trip and skips timed WFI. Sleep checkpoints run in thread context and take the NVMe I/O lock before writing to the existing iSC log range. After a hang, boot directly into Linux and run `sudo bash tools/fetch-xnu-log.sh` before another macOS boot overwrites the log.
+
 ## Native drivers (`tools/stage1-kc/`)
 
 All of them are clean-room: Linux and Windows drivers and ACPI tables are used only as specifications, and no code is copied.

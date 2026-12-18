@@ -166,7 +166,7 @@ static void flush(void)
 	assert(irq_enabled && !preempt_off);
 	flushes++;
 }
-void (* volatile x1e_klog_flush_fn)(void) = flush;
+/* The sleep implementation must not depend on the panic hook. */
 
 #include "x1e_s2idle.c"
 
@@ -244,6 +244,18 @@ int main(void)
 	assert(x1e_sleep_get_max_secs() == 86400u);
 	x1e_sleep_set_max_secs(0);
 	x1e_sleep_set_enabled(1);
+	x1e_sleep_checkpoint("no-driver");
+	assert(!flushes);
+	__atomic_store_n(&x1e_sleep_flush_fn, flush, __ATOMIC_RELEASE);
+	irq_enabled = false;
+	x1e_sleep_checkpoint("irq-masked");
+	irq_enabled = true;
+	preempt_off = true;
+	x1e_sleep_checkpoint("preempt-disabled");
+	preempt_off = false;
+	assert(!flushes);
+	x1e_sleep_checkpoint("thread");
+	assert(flushes == 1);
 	for (int i = 0; i < 12; i++) cpus[i].state = 1;
 	for (int i = 0; i < 3; i++) gpio[i][1] = 1;
 	assert(attempt(1, 3) == X1E_WAKE_CLIENTS && maps == 0 && !wfi_count);

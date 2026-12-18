@@ -28,6 +28,20 @@ int main()
 {
     const X1EGpuSlumberConfig cfg{ 1u, kDefaultIdleThresholdMs };
 
+    // The display-off interval and forced system sleep both need the guard.
+    for (uint32_t stage = 1u; stage <= 4u; ++stage) {
+        assert(!holdGxForClientTest(false, stage));
+        assert(holdGxForClientTest(true, stage) == (stage == 1u));
+    }
+    {
+        auto in = makeIdleInput();
+        in.displayOff = true;
+        const X1EGpuSlumberConfig held{0u, cfg.idleThresholdMs};
+        assert(evaluateSlumberAction(held, in) == X1EGpuSlumberAction::kNone);
+        in.currentlySlumbering = true;
+        assert(evaluateSlumberAction(held, in) == X1EGpuSlumberAction::kWake);
+    }
+
     // 1. Active rendering / ringBusy / swap / oppLock / DDR floor blocks runtime Slumber.
     {
         auto in = makeIdleInput();

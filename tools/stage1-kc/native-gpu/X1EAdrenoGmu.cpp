@@ -1314,8 +1314,9 @@ static void gpuDcvsThread(void *, wait_result_t)
 
         const bool isSleeping = __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE);
         const bool isSlumbering = x1eGpuIsSlumbering();
+        const bool holdGx = x1eGpuHoldGxForClientTest();
         if (isSleeping) {
-            if (isSlumbering)
+            if (isSlumbering || holdGx)
                 continue;
             // Ensure slumber during system sleep transitions if not already collapsed
             if (x1eGpuTryEnterSlumber(true)) {
@@ -1410,7 +1411,7 @@ static void gpuDcvsThread(void *, wait_result_t)
 
         const uint64_t lastIdleBaseNs = (lastSubmitNs > dcvsState.idleSinceNs) ? lastSubmitNs : dcvsState.idleSinceNs;
         const uint64_t idleDurationMs = (nowNs >= lastIdleBaseNs) ? ((nowNs - lastIdleBaseNs) / 1000000ULL) : 0ULL;
-        const int32_t slumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
+        const int32_t slumberMode = holdGx ? 0 : __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
         const int32_t slumberMs = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_RELAXED);
 
         x1e_slumber::X1EGpuSlumberConfig sCfg = {

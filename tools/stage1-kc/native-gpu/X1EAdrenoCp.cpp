@@ -28,6 +28,9 @@
 #include <libkern/libkern.h>
 
 extern "C" {
+extern bool x1e_sleep_enabled(void);
+extern uint32_t x1e_sleep_get_stage(void);
+extern void x1e_sleep_checkpoint(const char *step);
 extern const uint8_t x1e_sqe_fw[];
 extern const uint32_t x1e_sqe_fw_size;
 extern const uint8_t x1e_zap_fw[];
@@ -1555,6 +1558,11 @@ static X1ESlumberEnterResult enterSlumberLocked(bool forceWaitIdle)
         return X1ESlumberEnterResult::kBusySkip;
     }
 
+    // Recheck under the CP lock after any drain that dropped it. This also
+    // covers a stale DCVS decision and explicit force-entry requests.
+    if (x1eGpuHoldGxForClientTest())
+        return X1ESlumberEnterResult::kBusySkip;
+
     gCp.savedAlwaysOnTicks = readAlwaysOnRawLocked();
     gCp.slumberEnterUs = nowUs();
 
@@ -2986,6 +2994,11 @@ void x1eGpuGetSlumberStats(X1EGpuSlumberStats *out)
     out->maxWakeUs         = __atomic_load_n(&gCp.slumberMaxWakeUs, __ATOMIC_RELAXED);
 }
 
+bool x1eGpuHoldGxForClientTest()
+{
+    return x1e_slumber::holdGxForClientTest(x1e_sleep_enabled(), x1e_sleep_get_stage());
+}
+
 bool x1eGpuIsSlumbering()
 {
     return __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
@@ -3019,12 +3032,22 @@ bool x1eGpuWakeFromSlumber()
 
 void x1eGpuPrepareForSystemSleep()
 {
+    const bool hold = x1eGpuHoldGxForClientTest();
+    if (hold)
+        x1e_sleep_checkpoint("gpu-pre");
     x1eGmuPreSystemSleep();
     if (!gCp.ready || !gCp.lock)
         return;
     x1eGpuFlushPendingTlb();
     IOLockLock(gCp.lock);
     __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
+    // Keep the submission gate and DCVS pause paired even when GX stays on.
+    if (hold) {
+        const bool asleep = x1eGpuIsSlumbering();
+        IOLockUnlock(gCp.lock);
+        x1e_sleep_checkpoint(asleep ? "gpu-already-asleep" : "gpu-skip-collapse");
+        return;
+    }
     const bool ok = (enterSlumberLocked(true) == X1ESlumberEnterResult::kEntered);
     IOLockUnlock(gCp.lock);
     IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d gxPowered=%d\n",
@@ -3033,6 +3056,9 @@ void x1eGpuPrepareForSystemSleep()
 
 void x1eGpuResumeFromSystemSleep()
 {
+    const bool hold = x1eGpuHoldGxForClientTest();
+    if (hold)
+        x1e_sleep_checkpoint("gpu-post");
     if (gCp.ready && gCp.lock) {
         IOLockLock(gCp.lock);
         bool ok = wakeFromSlumberLocked();
@@ -3042,4 +3068,6 @@ void x1eGpuResumeFromSystemSleep()
               ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
     }
     x1eGmuPostSystemWake();
+    if (hold)
+        x1e_sleep_checkpoint(x1eGpuIsSlumbering() ? "gpu-wake-failed" : "gpu-post-done");
 }

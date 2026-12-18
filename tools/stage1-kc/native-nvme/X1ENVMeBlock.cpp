@@ -38,6 +38,7 @@ extern char * volatile x1e_klog_buf;
 extern volatile uint32_t x1e_klog_cap;
 extern volatile uint32_t x1e_klog_pos;
 extern void (* volatile x1e_klog_flush_fn)(void);
+extern void (* volatile x1e_sleep_flush_fn)(void);
 extern "C" void x1e_klog_flush_now(void);
 }
 
@@ -237,6 +238,7 @@ private:
     static void publishAfterBSD(void *arg, wait_result_t);
     static void logTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void panicFlushLog(void);
+    static void sleepFlushLog(void);
     static IOReturn sleepWakeHandler(void *target, void *refCon, UInt32 messageType,
                                      IOService *provider, void *messageArgument, vm_size_t argSize);
     static int eanReadSlotThunk(void *ctx, uint32_t slot, void *buf, uint32_t len);
@@ -249,7 +251,7 @@ private:
     int write_nvram_bank(uint32_t bank, const void *buf, uint32_t len);
     void setup_nvram_controller();
     void setup_klog_ring();
-    void flush_klog(bool panic_ctx);
+    void flush_klog(bool panic_ctx, bool sync_media = false);
     IOWorkLoop *log_wl_ = nullptr;
     IOTimerEventSource *log_timer_ = nullptr;
     uint8_t *klog_page_ = nullptr;
@@ -547,6 +549,7 @@ X1ENVMeBlock::setup_klog_ring()
     s_instance_ = this;
     klog_ready_ = true;
     x1e_klog_flush_fn = &X1ENVMeBlock::panicFlushLog;
+    __atomic_store_n(&x1e_sleep_flush_fn, &X1ENVMeBlock::sleepFlushLog, __ATOMIC_RELEASE);
     flush_klog(false);
 
     log_wl_ = IOWorkLoop::workLoop();
@@ -559,17 +562,19 @@ X1ENVMeBlock::setup_klog_ring()
 }
 
 void
-X1ENVMeBlock::flush_klog(bool panic_ctx)
+X1ENVMeBlock::flush_klog(bool panic_ctx, bool sync_media)
 {
     if (!klog_ready_ || !klog_page_) {
         return;
     }
-    const uint32_t cur_pos = x1e_klog_pos;
-    if (!panic_ctx && cur_pos == klog_last_pos_) {
-        return;
-    }
+    // Only a panic bypasses the lock. PM shares the queue and DMA buffer with APFS.
     if (!panic_ctx) {
         IOLockLock(io_lock_);
+    }
+    const uint32_t cur_pos = __atomic_load_n(&x1e_klog_pos, __ATOMIC_RELAXED);
+    if (!panic_ctx && !sync_media && cur_pos == klog_last_pos_) {
+        IOLockUnlock(io_lock_);
+        return;
     }
     klog_seq_++;
     memcpy(klog_page_, "X1ELOG01", 8);
@@ -590,13 +595,16 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
         }
         done_blks += chunk;
     }
-    if (panic_ctx) {
+    bool complete = (done_blks == total_blks);
+    if (panic_ctx || sync_media) {
         SQE fl = {};
         fl.cdw0 = 0x00;
         fl.nsid = 1;
-        submit(io_, fl, nullptr);
+        if (submit(io_, fl, nullptr) != 0)
+            complete = false;
     }
-    klog_last_pos_ = cur_pos;
+    if (complete)
+        klog_last_pos_ = cur_pos;
     if (!panic_ctx) {
         IOLockUnlock(io_lock_);
     }
@@ -681,6 +689,13 @@ x1e_klog_flush_now(void)
     if (X1ENVMeBlock::s_instance_) {
         X1ENVMeBlock::s_instance_->flush_klog(false);
     }
+}
+
+void
+X1ENVMeBlock::sleepFlushLog(void)
+{
+    if (s_instance_)
+        s_instance_->flush_klog(false, true);
 }
 
 void
@@ -1422,6 +1437,8 @@ X1ENVMeBlock::callPlatformFunction(const OSSymbol *functionName, bool waitForFun
 void
 X1ENVMeBlock::stop(IOService *provider)
 {
+    if (s_instance_ == this)
+        __atomic_store_n(&x1e_sleep_flush_fn, nullptr, __ATOMIC_RELEASE);
     if (nvram_ctrl_) {
         nvram_ctrl_->stop(this);
         nvram_ctrl_->detach(this);
@@ -1438,6 +1455,11 @@ X1ENVMeBlock::stop(IOService *provider)
 void
 X1ENVMeBlock::free()
 {
+    if (s_instance_ == this) {
+        __atomic_store_n(&x1e_sleep_flush_fn, nullptr, __ATOMIC_RELEASE);
+        x1e_klog_flush_fn = nullptr;
+        s_instance_ = nullptr;
+    }
     OSSafeReleaseNULL(nvram_ctrl_);
     if (sleep_notifier_) {
         sleep_notifier_->remove();

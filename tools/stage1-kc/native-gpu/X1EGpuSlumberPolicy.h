@@ -43,6 +43,13 @@ static constexpr uint32_t kMaxIdleThresholdMs     = 10000u;
 static constexpr uint32_t kMaxConsecutiveFailures = 3u;
 static constexpr uint32_t kDdrBwFloorBlockIdx     = 6u;
 
+// Stage 1 tests the client round trip. Inhibit collapse from the moment it
+// is armed: display-off precedes the priority WillSleep callback by seconds.
+static inline bool holdGxForClientTest(bool enabled, uint32_t stage)
+{
+    return enabled && stage == 1u;
+}
+
 static inline uint32_t sanitizeIdleThresholdMs(uint32_t ms)
 {
     if (ms < kMinIdleThresholdMs)

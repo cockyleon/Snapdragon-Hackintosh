@@ -274,10 +274,10 @@ index 4b42199..3435f2d 100644
  		}
 diff --git i/osfmk/arm64/x1e_s2idle.c w/osfmk/arm64/x1e_s2idle.c
 new file mode 100644
-index 0000000..49ba0b6
+index 0000000..0a28b6c
 --- /dev/null
 +++ w/osfmk/arm64/x1e_s2idle.c
-@@ -0,0 +1,901 @@
+@@ -0,0 +1,902 @@
 +/*
 + * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
 + *
@@ -403,7 +403,8 @@ index 0000000..49ba0b6
 +static bool     x1e_slept_pending = false;
 +
 +extern void x1e_klog_putc(char c);
-+extern void (* volatile x1e_klog_flush_fn)(void);
++/* PM runs concurrently with filesystem I/O. Never call the unlocked panic hook. */
++void (* volatile x1e_sleep_flush_fn)(void) = NULL;
 +
 +/* Bypass the deferred console. Only flush at a thread-context boundary with
 + * all CPUs available. Frozen markers stay in RAM until the next checkpoint. */
@@ -422,7 +423,7 @@ index 0000000..49ba0b6
 +	snprintf(buf, sizeof(buf), "[x1e-sleep] stage=%u flags=%u max_s=%u step=%s\n",
 +	    x1e_sleep_get_stage(), x1e_sleep_get_flags(), x1e_sleep_get_max_secs(), step);
 +	x1e_sleep_mark(buf);
-+	void (*flush)(void) = x1e_klog_flush_fn;
++	void (*flush)(void) = __atomic_load_n(&x1e_sleep_flush_fn, __ATOMIC_ACQUIRE);
 +	if (flush && ml_get_interrupts_enabled() && preemption_enabled()) {
 +		flush();
 +	}
