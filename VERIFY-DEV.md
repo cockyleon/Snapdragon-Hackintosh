@@ -1864,3 +1864,82 @@ ifconfig en0
 
 
 
+
+---
+
+## 二十七、2026-12-18 第十六轮 NVRAM 跨重启持久化、Hexagon CDSP NPU 并发修复与 NativeMetal `91d38c1` 验收清单
+
+### 1. 本轮产物与校验值
+- **EFI + KC + ADT**（已部署至 `/boot`，未改 `BootOrder`）：
+  - `DarwinBoot.efi`：合入 `patches/efi/darwinboot-zzz-nvram-load.patch`（启动期校验并载入 iSC 2×8 KiB A/B CHRP NVRAM 最高 generation 银行）；
+  - `kc-x1e.macho`（`85.66 MiB`, `108 fileset entries`, 0 vtable problems）：含 `X1ENVRAMController : public IONVRAMController`（`debug.x1e_nvram_status`）与 `X1ECdspNpu` 6 项并发/RPC/缓存修复；
+  - `kc-x1e.macho.adt`（`20,376 B`, `verify_stage1.py` 全绿）：`nvram-bank-count=2`。
+- **macOS 盘 CDSP NPU 用户态二进制（已直接安装）**：
+  - `/usr/local/lib/libcdsprpc.dylib`：SHA-256 `4c109047793299b1dcf1461bc7171f90770d4944806d28cc3902de1f5ca06349`
+  - `/usr/local/bin/x1e-npud`：SHA-256 `a4f29766560eaad3a305ea6c864452a020e8e38bac816be616820dd429568137`
+  - `/usr/local/bin/x1e_npu_bench`：SHA-256 `59419871cd594e05402ec8cd3f85377b88d276186fb4475981cc500165198619`
+  - `/usr/local/lib/dsp/libx1e_npu_skel.so`：SHA-256 `8500cae334138fce19caaec003ec82765cc2b5bed5911642cc360e0b368a7965`
+- **UniXNU/NativeMetal `91d38c1`（PR #69–#78）`arm64e` Bundle（已安全旁路暂存，未覆盖现役 `v59`）**：
+  - 暂存路径：`/Library/GPUBundles/.NativeAdrenoMetalV2-91d38c1.bundle`
+  - 二进制 SHA-256：`4a5bcb21b6b9a877ad1081377acd9aa5d80cf1a513049ea9d3505898660032a9`
+
+### 2. 回 macOS 分项验收命令
+
+#### ① NVRAM 跨重启持久化验收
+```bash
+# 1) 查看 X1ENVRAMController 已注册且在线
+sysctl debug.x1e_nvram_status
+ioreg -r -c X1ENVRAMController -d 1 | head -n 20
+
+# 2) 写入测试键并强制刷盘（不等待 15 分钟节流），核对 syncs 递增与 lastGen > 0
+sudo nvram x1e-persist-test="ok-20261218"
+sudo nvram IONVRAM-FORCESYNCNOW-PROPERTY=1
+sysctl debug.x1e_nvram_status
+
+# 3) 重启一次进 macOS（观察 DarwinBoot 打印 DARWINBOOT: NVRAM loaded bank=... gen=...）
+#    重启后验证变量与电池健康均自动保留：
+nvram x1e-persist-test
+sysctl debug.x1e_nvram_status
+# 测完清理测试键：
+sudo nvram -d x1e-persist-test && sudo nvram IONVRAM-FORCESYNCNOW-PROPERTY=1
+```
+
+#### ② Hexagon CDSP NPU（`x1e_npu_bench`）验收
+```bash
+# 1) 确认新版 libcdsprpc.dylib 已就位（应为 4c109047...）
+shasum -a 256 /usr/local/lib/libcdsprpc.dylib /usr/local/bin/x1e_npu_bench /usr/local/lib/dsp/libx1e_npu_skel.so
+
+# 2) 拉起 CDSP 并运行基准测试（含长会话 / 零拷贝输出校验）
+sudo sysctl -w debug.x1e_cdsp_pas=2
+sysctl debug.x1e_cdsp_status
+/usr/local/bin/x1e_npu_bench
+# 如需查看内核 MEM_MAP / listener 详细日志：
+sysctl -b debug.x1e_cdsp_log 2>/dev/null | tail -n 40 || dmesg | grep -E "x1e-cdsp|MEM_MAP" | tail -n 30
+```
+
+#### ③ NativeMetal `91d38c1`（PR #69–#78）安全切换与一键回退
+```bash
+# （可选）先用现役 v59 跑一次基线（Geekbench 7 / 拖窗 FPS），再切换到 91d38c1：
+sudo bash -euo pipefail -c '
+  SRC="/Library/GPUBundles/.NativeAdrenoMetalV2-91d38c1.bundle"
+  DST="/Library/GPUBundles/NativeAdrenoMetalV2.bundle"
+  BAK="/Library/GPUBundles/.NativeAdrenoMetalV2.bundle.v59.bak"
+  TMP="/Library/GPUBundles/.NativeAdrenoMetalV2.bundle.staging"
+  rm -rf "$TMP" && cp -R "$SRC" "$TMP"
+  chown -R root:wheel "$TMP" && chmod -R go-w "$TMP"
+  codesign --force --sign - --pagesize 4096 --identifier org.x1e.NativeAdrenoMetalV2 "$TMP"
+  codesign --verify --strict "$TMP"
+  [ -d "$BAK" ] || cp -R "$DST" "$BAK"
+  rm -rf "$DST" && mv "$TMP" "$DST"
+  echo "Switched to NativeMetal 91d38c1 (v59 backup at $BAK). Reboot or killall WindowServer to activate."
+'
+
+# 激活后验收要点：
+# 1) 确认设备名显示 Qualcomm Adreno X1-85 (NativeMetal V2)
+# 2) 打开「照片」App（验证 XR10 + '&RhA'/'&l1r' + Live Photo >255 字符函数名）
+# 3) 检查 WindowServer 日志确认 ca-free-wakeup on (11.11 ms, hz=90) 与 finishExternalUpdate Hook 生效
+# 4) 对比 Geekbench 7 Metal / OpenCL 与 90 Hz 拖窗 CPU 占用
+
+# 一键秒回退 v59（如需回退）：
+# sudo bash -euo pipefail -c 'rm -rf /Library/GPUBundles/NativeAdrenoMetalV2.bundle && cp -R /Library/GPUBundles/.NativeAdrenoMetalV2.bundle.v59.bak /Library/GPUBundles/NativeAdrenoMetalV2.bundle && killall -HUP WindowServer'
+```

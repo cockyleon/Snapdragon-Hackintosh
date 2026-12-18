@@ -287,6 +287,10 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
   2. **`preempt=3` 正式淘汰**：开启 `preempt=3 + xring_sync=1` 后反重力/Electron 仍立刻闪烁，同时实测 `debug.x1e_gpu_xring_stats: mode=1 hit=20778 raw=0 war=0 waw=0 waitUs=0`——实锤跨环表正常命中且 100% 在合成前已退休，闪烁根因不在跨环缺 fence，而在 Ring 1 A7xx Level-1 抢占切换/缓存路径本身，日常必须保持 **`preempt=1`**；
   3. 保持 `preempt=1` 下关 Slumber + 拉高 DCVS 地板虽更跟手，但在多前台并发 + 快充下温度/风扇代价高（可达 `83.5°C / 4,200 RPM`）；日常默认继续保持静音均衡（`preempt=1, slumber=1, target=35%, anim=7, swap=5`），已集成免密码实时档位切换至菜单栏 `X1EHud.app`（`极凉省电 / 静音均衡 / 流畅均衡 / 90 FPS / 满血 1250M`）；
   4. 回 Linux 同步吸收上游 **Issue #15**（`X1EAdrenoCp.cpp` 抢占超时恢复前避免无条件递增 `gCp.faults` 导致 `StaleGeneration` 卡死 `WindowServer`）。
+- **2026-12-18 第十六轮上游 `UniXNU/NativeMetal` `91d38c1`（PR #69–#78）升级（🧪 宿主全绿 + Linux 交叉编出 `arm64e PAC00` bundle，已旁路预置待 macOS A/B 验收）**：
+  - 上游 `91d38c1`（含当天合入的 PR #78 `feat/snapdragon-hackintosh-opts` 及 PR #69–#76）已内置 WindowServer `PRI 79R` 异步提交卸载（`finishExternalUpdate` Hook，降 WS CPU 44–67%）、`<32K px` 小 `MTLHeap` RT `TILE6_3`、`PRI 48R` 提交执行器、GPU UBO staging BO、WB-IS 一致性 `ExternalIoSurface`（X1E80100 原生满足 `params.flags & 128`）、`air-to-nir` v115（`wave128`/LICM/CS-TPG-SPEC/BinningVS/imageblock/并行 `MTLCompiler`）以及 `pm4-a740` Turnip SYSMEM FastSync / ETC2+ASTC / 硬件 LRZ+VSC；
+  - 精简 X1E 适配补丁 `tools/stage4-native-metal/patches/NativeMetal-91d38c1-x1e.patch`（仅 6 文件 / 33 KiB，替代原 594 KiB `v59`）：放行 `0x43050c01` 两处白名单及 `emitter.cpp` 10 处 A740-gen2 优化、`ca-free-wakeup` 读 `droidvm-display-hz=` 校准 90 Hz、保留 `Photos.app` XR10 swizzle / `'&RhA'`+`'&l1r'` 线性化 / >255 字符 `parse_mtlb` 修复及可选 `X1ENpuOffload`；
+  - 通过 `tools/stage4-native-metal/build-bundle-91d38c1-linux.sh` 在 Linux 直接交叉编出带 PAC trampoline 改写（`578 blr, 72 br, 0 x30 left`）与 4 KiB ad-hoc 签名的 `arm64e` bundle（SHA-256 `4a5bcb21...`），安全暂存于 macOS `/Library/GPUBundles/.NativeAdrenoMetalV2-91d38c1.bundle`（不覆盖现役 `v59`），进 macOS 可一键切换并随时秒回退。
 
 ### 2. XNU 内核 `nullfs` 支持（✅ 2026-12-17 第八轮实机验证通过）
 
@@ -336,10 +340,22 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
   - 在 `X1ECdspAbi.h` / `X1ECdspService.h/.cpp` 新增 `X1ECdspMethodMemMap (10)` 与 `X1ECdspMethodMemUnmap (11)` IOCTL，内核复用 `fSmmu` 分配映射 DMA 页并通过 **`client_id=0` / `X1E_CDSP_HANDLE_INIT (1)`** 派发 `INIT_MMAP (4)` / `INIT_MEM_MAP (10)`（含自动回退）及 `INIT_MUNMAP (5)` / `INIT_MEM_UNMAP (11)`，并在 `libcdsprpc.c` 挂接 `lst_mem_map`/`lst_mem_unmap`；
   - 在 `tools/cdsp-npu/build.sh` 增加 `-Wl,-z,max-page-size=0x1000`，重编 `libx1e_npu_skel.so`（`PT_LOAD Align=0x1000`）并 SHA-256 校验同步至 macOS `/usr/local/lib/dsp/libx1e_npu_skel.so`；`test_cdsp_host` 与 `test_fastrpc_sensors`（ASan/UBSan）全绿。
 
-### 10. AppleSMC 电池健康「最大容量」显示 `—` 与「建议维修」（✅ 2026-12-18 第十轮实机完全毕业）
+- **第十六轮深度审计、6 项深层修复与 Linux 交叉部署（2026-12-18，🧪 单测全绿 + macOS 二进制已同步，待实机跑 `x1e_npu_bench`）**：
+  1. `X1ECdspService.cpp`：`handleBufAlloc`/`handleBufImport`/`handleMemMap` 的 `fSmmu.mapDescriptor()` 统一纳入 `fLock` 保护，消除 `userpd_listener_main` 与主线程并发操作 SMMU 页表/IOVA 槽竞态；
+  2. `X1ECdspService.cpp` + `libcdsprpc.c`：反向 RPC 监听器 `next2` 改为 `timeout_ms=0` 无限等待（关闭时由 `cleanupClient()` 唤醒返回 `-ECONNRESET`），根治 2.5 s 空闲超时回收 `ctrlSlot` 导致 DSP DMA 踩踏活跃 RPC 与重发旧 `ret_rctx`；
+  3. `X1ECdspService.cpp` + `libcdsprpc.c`：`muxSubmitInvoke()` 新增 `ownerClientId` 使 `cleanupClient()` 同步唤醒在途 `MEM_MAP/MEM_UNMAP` RPC，并将 `fCtrlSlotMask` 排空等待由 500 ms 放宽至 6 s；修复 `x1e_npu_close()` 先清 `s->conn` 与超时 `free(s)` UAF 竞态；
+  4. `X1ECdspService.cpp`：`handleInvoke()` 调用 DSP 前对全部零拷贝 `inBufs + outBufs` 执行 `cleanMdCache`，避免 `memset(out, 0)` 脏缓存行在调用后被 `dc civac` 回写覆盖 DSP 输出；
+  5. `X1ECdspService.cpp`：`INIT_MMAP` 固定传 `vaddrin=0` 匹配高通约束，`handleMemUnmap` 仅在 `rc==0 && dspRet==0` 时清除 `dspMapped` 追踪；
+  6. `X1ECdspCore.c` + `test_cdsp_host.cpp`：修复 `x1e_cdsp_pt_unmap_range()` 跨未对齐空 1 GiB L1 间隙时的步进越界并补回归单测；在 Linux 交叉编出带 ad-hoc 签名的 macOS `libcdsprpc.dylib`（`4c109047...`）、`x1e-npud`（`a4f29766...`）、`x1e_npu_bench`（`59419871...`）并直接安装到 macOS 盘（无需进 macOS 重编）。
+
+### 10. AppleSMC 电池健康「最大容量」显示 `—` 与 NVRAM 跨重启持久化（✅ 内存 NVRAM 毕业；🧪 第十六轮补齐 `IONVRAMController` + DarwinBoot 跨重启持久化待实机验证）
 
 - **根因（双层定位）**：① `build_x1e_adt.py` 的 `empty_nvram_proxy()` 原先缺少 2048 B CHRP v1 `system` 分区（`6a75abb` 补齐）；② `ArmDTPlatform::excludeList()` 原返回空表 `"()"`，导致 `IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 后新建空壳 `IOPlatformDevice` 遮蔽 `IODeviceTree:/options` 上的 `IODTNVRAM`，使所有 NVRAM 写入落入基类 `IORegistryEntry::setProperties()` 返回 `kIOReturnUnsupported`（`0xe00002c7`）。
-- **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`（跨重启持久化 `IONVRAMController` 另行按需跟进）。
+- **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`。
+- **第十六轮跨重启持久化落地（2026-12-18，🧪 单测/EFI/KC 全绿，待实机跨重启验收）**：
+  - **iSC 尾部零冲突布局**：将 klog 环由 512 KiB（`1024` LBAs）微调为 **480 KiB（`960` LBAs，同步更新 `fetch-xnu-log.sh`）**，不动 `X1EEAN`（`+1024..+2047`）与 GPT/`machine.env`，在 `+960..+1023`（`32 KiB`）划出 **2 × 8 KiB A/B CHRP 银行**（iSC 相对 `LastBlock - 1087` / `- 1071`）+ 16 KiB 预留；
+  - **引导早期载入（Apple iBoot 同构）**：`IODTNVRAM` 仅在开机早期从 `/chosen/nvram-proxy-data` 反序列化变量，不从晚注册的 `IONVRAMController` 回读。新增 `patches/efi/darwinboot-zzz-nvram-load.patch`（`DarwinBoot.efi`）按 iSC GPT GUID 扫描并校验 CHRP 头 + Adler-32 + 分区链，将最高 generation 有效银行写入 `/chosen/nvram-proxy-data` 与 `/chosen/nvram-current-bank`（首次未初始化安全回退默认空镜像）；`build_x1e_adt.py` 将 `nvram-bank-count` 升至 `2`；
+  - **内核写入与原子刷盘**：新增 `tools/stage1-kc/native-nvme/X1ENvramChrp.h` 与 `test_nvram_chrp.cpp`（ASan/UBSan 全绿），在 `X1ENVMeBlock.cpp` 内挂接原生 `X1ENVRAMController : public IONVRAMController`（内存缓冲 `eraseBank`+`write`，仅在 `sync()` 单次 16-LBA 写盘 + NVMe Flush，未初始化银行对 32 B 头探测返回全零防止误判，暴露 `debug.x1e_nvram_status`）。
 
 ### 11. 802.1X 企业网 Wi-Fi 与开机/断连稳定性（✅ 2026-12-18 第十四轮实机毕业；⚡ 后续可选优化：缩短首次切企业网耗时）
 
