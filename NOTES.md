@@ -320,13 +320,13 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **临时止血（已实施）**：已在 `/Library/SystemExtensions/db.plist` 将 `com.x1e.camera.extension` 标记为 `terminated_waiting_to_uninstall_on_reboot` 恢复正常登录；修复前切勿再次激活旧版 `'bltn'` CMIO 扩展。
 - **已确认解法（来自上游 `bf82e68` `tools/stage5-camera/cmio/X1ECameraExtension.m`）**：将 `CMIOExtensionPropertyDeviceTransportType` 改为 **`'usb '`（`kAudioDeviceTransportTypeUSB`）**，即可让 `WindowServer` 降级绘制普通软件隐私指示灯，彻底消除 `CASecureIndicatorLayer` 崩溃。**第八轮（2026-12-17）已按方案 A 切换为上游独立 `X1ECamera` + `'usb '` CMIO 并实机毕业**。
 
-### 8. S2Idle 深度睡眠触发直接重启（暂缓 · 等待上游 Issue #1 进展）
+### 8. S2Idle 深度睡眠（❌ 2026-12-18 第十五轮 KC `9158032dd903` 阶段 1 `x1e_s2_once 1 0` 黑屏卡死，已停止后续阶段）
 
 - **实测现状（2026-12-17 第八轮）**：执行 `debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10` + `pmset sleepnow` 直接触发重启（无 panic 报告）。
 - **上游路线（`sqlsec/Snapdragon-Hackintosh#1`，2026-12-16）**：上游明确走 `0038-x1e-s2idle-system-sleep.patch` S2Idle 路线（含睡眠入口、唤醒原因记录、GPIO 92 盖子信号、CPU/GPU/输入恢复回调及 `bf82e68` 唤醒后重下发 80% 充电上限），但上游同样停留在 `sleep_enable=0` 默认关闭阶段。
-- **策略（2026-12-18）**：暂不修改 `0038`，等待上游 Issue #1 推进后再同步验证。
+- **第十五轮实测（2026-12-18，KC `9158032dd903`）**：修正 SBSA 看门狗控制/刷新页顺序并加入分阶段开关后，开机只读基线通过，但接通电源执行阶段 1（`x1e_s2_once 1 0`，仅驱动睡前/唤醒通知）仍**黑屏卡死约 2.5 分钟无唤醒、需强制重启**（不再像第八轮立刻硬重启，无 panic 报告，`S2Idle-1-0-58XLcu` 无睡后快照）。`pmset -g log` 与 Unified Logs 显示 `23:18:28` 息屏后 `X1EAdrenoProbe` 立刻连报 6 次 `wake HFI/OOB FAILED (GX_GDSCR=0xf8222800)`，`23:18:34` 用户态 `PM Client Acks` 完成后即永久卡死在内核驱动下电/通知阶段（无 `Kernel Client Acks` / `Wake`）。已停止阶段 2/3，保持 `debug.x1e_sleep_enable=0`；下次复现卡死强重启后需直进 Omarchy Linux 抓 iSC `[x1e-sleep]` 日志定位具体卡点驱动。
 
-### 9. 上游 Hexagon CDSP NPU（🧪 第十二轮已补齐 `apps_mem` 反向 RPC、内核 `MEM_MAP/MEM_UNMAP` IOCTL 与 `p_align=0x1000` skel，待实机跑 `x1e_npu_bench`）
+### 9. 上游 Hexagon CDSP NPU（🧪 2026-12-18 第十五轮 `apps_mem` 与全套 FP16/HMX/HVX 算子首通，实测最高 1.448 TFLOPS；抓到 W8A8 精度与 `--child-leak-test` 内核 `?E` 卡死 2 个 Bug）
 
 - **第九轮实测（2026-12-18）**：`X1ECdspNpu` / `H11ANEIn`（16 core）/ `ANEDriver` 全部上线；`debug.x1e_cdsp_pas=2` **56 ms 一次性拉起 CDSP**（`st=11`, `glinkUp=1`, `rootPdStage=5`, `invOk=8`, `invErr=0`）；macOS 侧已零报错编出并安装 `/usr/local/lib/libcdsprpc.dylib`、`/usr/local/bin/x1e-npud`、带 entitlements 签名版 `/usr/local/libexec/x1e-aned` 与 `x1e_npu_bench`。当时因缺少 4 个高通 DSP 文件导致 `x1e_npu_bench` 报 `rc=-2`（`miss="libc++.so.1"`）。
 - **第十轮实测（2026-12-18）**：Linux 侧补齐 4 个 Hexagon ELF 至 `/usr/local/lib/dsp/` 后，macOS 实测 Root PD 已成功加载 `libc++.so.1` 与 `libc++abi.so.1`（`opensOk=2`, `last="libc++abi.so.1"`），但因固件 `c1-00075` 与 shell `c2-00033` 分支错配，`INIT_CREATE_ATTR` 报 `dsp=0x8000054f`（`AEE_EQURTBADASID`）。
@@ -335,13 +335,17 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
   - 对照 Qualcomm `quic/fastrpc` `apps_mem_skel.c` / `apps_mem_imp.c` 与 Linux `drivers/misc/fastrpc.c`，在 `X1EFastRpcCore.h/.c` 扩展 `remotectl_open("apps_mem")`（handle `2`，未注册回调时保持 `AEE_EUNSUPPORTED` 不影响 ADSP）与 `apps_mem` 方法 `0..3`（`request_map`/`request_unmap`/`request_map64` 含 +12 4B 对齐/`request_unmap64`）；
   - 在 `X1ECdspAbi.h` / `X1ECdspService.h/.cpp` 新增 `X1ECdspMethodMemMap (10)` 与 `X1ECdspMethodMemUnmap (11)` IOCTL，内核复用 `fSmmu` 分配映射 DMA 页并通过 **`client_id=0` / `X1E_CDSP_HANDLE_INIT (1)`** 派发 `INIT_MMAP (4)` / `INIT_MEM_MAP (10)`（含自动回退）及 `INIT_MUNMAP (5)` / `INIT_MEM_UNMAP (11)`，并在 `libcdsprpc.c` 挂接 `lst_mem_map`/`lst_mem_unmap`；
   - 在 `tools/cdsp-npu/build.sh` 增加 `-Wl,-z,max-page-size=0x1000`，重编 `libx1e_npu_skel.so`（`PT_LOAD Align=0x1000`）并 SHA-256 校验同步至 macOS `/usr/local/lib/dsp/libx1e_npu_skel.so`；`test_cdsp_host` 与 `test_fastrpc_sensors`（ASan/UBSan）全绿。
+- **第十五轮 macOS 实机验收（2026-12-18）**：
+  - **✅ 主链路与 FP16/HMX/HVX 首通**：56 ms 拉起 CDSP，`x1e_npu_open` `45.73 ms`，**`module_open(libx1e_npu_skel.so) rc=0`**（`apps_mem` 反向 RPC 跑通），Hexagon v73 / 8 MB VTCM / HMX 解锁 / `1401 MHz`，`invOk=1651, invErr=0, invTo=0`；实测 `ECHO 1000x` `0.155 ms`、`GEMM_FP16 1024³` `517.09 GFLOPS`、`HMX_GEMM_FP16_PREPACK 1024³` **`0.558 TFLOPS`**（`max_err=0.000002`）、`HMX_CONV3X3_NHWC` `157.51 GFLOPS`、`EXEC_GRAPH_8LAYER_VTCM 512³` **`1.448 TFLOPS`**（`row0_err=0.000384`）、`STRESS_HMX_500x` `264.01 ms, fail=0`。
+  - **🔴 实机抓到 2 个待修 Bug**：① `HMX_GEMM_W8A8_VERIFY 64×32×32` 数值错误（`W8A8_BAD, max_err=0.799629`），`W8A8_1024` 耗时 `118.82 ms`（仅 `18.1 GOPS`, `sample_err=0.098`）；② `--child-leak-test` 子进程不关闭直接退出时卡死在内核态 `?E`（`X1ECdspUserClient` 未释放、`activeNpu=1 cbMask=0x3 tx=1653 rx=1651`），父进程阻塞 `wait4`，需回 Linux 排查 `X1ECdspUserClient::clientClose()` 清理阻塞。
 
-### 10. AppleSMC 电池健康「最大容量」显示 `—` 与「建议维修」（✅ 2026-12-18 第十轮实机完全毕业）
+### 10. AppleSMC 电池健康与 NVRAM 跨重启持久化（✅ 2026-12-18 第十轮电池健康毕业；✅ 第十五轮 `X1ENVRAMController` 跨重启持久化彻底毕业）
 
 - **根因（双层定位）**：① `build_x1e_adt.py` 的 `empty_nvram_proxy()` 原先缺少 2048 B CHRP v1 `system` 分区（`6a75abb` 补齐）；② `ArmDTPlatform::excludeList()` 原返回空表 `"()"`，导致 `IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 后新建空壳 `IOPlatformDevice` 遮蔽 `IODeviceTree:/options` 上的 `IODTNVRAM`，使所有 NVRAM 写入落入基类 `IORegistryEntry::setProperties()` 返回 `kIOReturnUnsupported`（`0xe00002c7`）。
-- **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`（跨重启持久化 `IONVRAMController` 另行按需跟进）。
+- **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`。
+- **第十五轮跨重启持久化终验（2026-12-18，✅ 毕业）**：`X1ENVRAMController` 双 Bank NVMe NVRAM 上线（`nvram-bank-count=2, nvram-bank-size=0x2000`）；写入 `x1e-persist-test="ok-20261218"` 后自动刷盘轮换 Bank（`bank: 1 → 0, writes: 1 → 2, syncs: 1 → 2, lastGen: 2 → 3, errs=0`），正常重启及异常强断电重启后均完整读回 `ok-20261218` 且 `01:battery-health` 由初始化阶段直接加载（`Init=11`），零报错。
 
-### 11. 802.1X 企业网 Wi-Fi 与开机/断连稳定性（✅ 2026-12-18 第十四轮实机毕业；⚡ 后续可选优化：缩短首次切企业网耗时）
+### 11. 802.1X 企业网 Wi-Fi 与开机/断连稳定性（✅ 2026-12-18 第十四轮实机毕业；✅ 第十五轮 `hint_freqs` 定向快连 5 GHz 开机实测 0.354 s 通过，802.1X 切网待补测）
 
 - **第十一轮 Linux 移植与实测（2026-12-18）**：将归档分支 `archive/dev-a28483e` 中的 `78c1f54` 适配至当前含 AWDL 的 `dev` 基线并更新 `/usr/local/libexec/x1e-wpa_supplicant` 后，macOS 实测连接企业 802.1X Wi-Fi（5 GHz）已完整跑通关联、EAPOL 帧收发、证书信任与 **EAP-PEAP 认证成功**；唯一卡点为普通用户态 `eapolclient`（`uid 501`，持有 `com.apple.wlan.authentication = true`）下发 `APPLE80211_IOC_CIPHER_KEY`（`len=148`）被 `X1EWifiUserClient::request()` 拦截返回 `0xe00002c1`（`kIOReturnNotPrivileged`）。
 - **第十二轮实测与第十三轮三项根治（2026-12-18，`34df2c3`）**：
@@ -355,6 +359,7 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **第十四轮 macOS 实机验收（2026-12-18，✅ 毕业）**：
   - 部署新版 `/usr/local/libexec/x1e-wpa_supplicant`（`851,072 B`，SHA-256 `509e391c...`），反汇编确认两条路径均已生效；实测连接 5 GHz 企业 802.1X Wi-Fi 完整跑通 `PMKSA-CACHE-ADDED` → `sheng: external PMK installed len=32` → `en0 EAP-PEAP: successfully authenticated` → `WPA: Key negotiation completed [PTK=CCMP GTK=CCMP]` → `a80211: 802.1X 4-way handshake complete` → DHCP `BOUND`（`5280 MHz`, `400.0 Mbps`, `ping 223.5.5.5` 4/4 零丢包），菜单栏 UI 显示正常。
   - **已知小瑕疵（P2 可选加速）**：从其他网络首次点击切换企业 Wi-Fi 耗时偏慢（~42 s）：① 切换触发 `x1e-wpa_supplicant` 重启一次，叠加每次关联前全频段扫网耗时约 7.3–7.5 s；② 前两次尝试恰好踩到 `airportd` join 超时边沿（第 2 次关联完成 28 ms 后收到 `leave request 22` 并触发 10 s BSSID ignore list），第 3 次一把过；③ `State:/Network/Interface/en0/AirPort` 中 `BusyUI` 仍留 `TRUE`（不影响界面正常显示）。后续可在 `join` 已知缓存频点时向 `wpa_supplicant` 传 `freq_list` 免除 7 s 全扫，预计可压至 <3 s。
+  - **第十五轮快连优化初验（2026-12-18）**：部署 `20:53` 新版 `/usr/local/libexec/x1e-wpa_supplicant`（SHA-256 `81abee6a...`），开机实测命中 `loaded 40 non-6GHz fast-join fallback channels` → `join request enterprise=0 hint_freqs=2 first=5180 stage=1`，仅 **`0.354 s`** 完成 5 GHz 连接且 `BusyUI: FALSE`；802.1X 企业网定向快切耗时待在企业网环境补测。
 
 ### 12. USB 有线网卡 / 扩展坞不识别（✅ 2026-12-18 第十四轮实机全线毕业）
 
@@ -368,6 +373,22 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
     - `X1EUsbXhci` 启用通用 `x1e-usb-hub-wake=1` 并新增 `debug.x1e_usb_log` sysctl ring buffer；实测 `hub-wake` 在 USB 3.0 Hub Port 4（`PLS=3 0263.0000 -> 0203.0040 (PLS=0) res=0`, `len=18 -> ret=0 xfer=18`）与 USB 2.0 Hub Port 1（`0107.0000 -> 0103.0004 res=0`, `len=8/18 -> ret=0`）均精准生效，全程零 `0xe00002ed`（`EnumerationFailureCount=0`）。
     - **Realtek RTL8153（`0bda:8153`）**：5 Gbps 枚举，`AppleUSBCDCCompositeDevice` + DriverKit `AppleUserECM` / `AppleUserECMData` 正常匹配生成 `en1`；插网线后自动协商 **`1000baseT <full-duplex>` / `1.00 Gbps`**、通过有线 802.1X EAP-PEAP 与 DHCP，实测 `Ipkts=1204/Ierrs=0`、`Opkts=452/Oerrs=0`、`ping 223.5.5.5` **4/4 零丢包（avg 6.58 ms）**。
     - **Razer Basilisk 鼠标（`1532:0064`）**：经同一扩展坞 USB 2.0 Hub 下游口正常枚举并挂载 `AppleUserUSBHostHIDDevice` / `AppleUserHIDEventDriver`，移动/点击正常。
+
+### 13. USB-C 扩展坞 HDMI 口无信号（暂缓 · 仅放行 4-lane 纯 DP，未启用 2-lane Combo 模式）
+
+- **实测现状（2026-12-18 第十四轮）**：在 VIA Labs USB-C 扩展坞（同时挂载 `USB3.0 Hub` `2109:0817`、`RTL8153` 有线网卡与鼠标）上接入 HDMI 线后外接显示器无反应；`sysctl debug.x1e_typec_status` 显示底层 PD / PMIC GLINK PAN 已正常握手并检测到显示器热插拔：
+  - `p2(v=1,o=1,m=3,pin=4,hpd=1,svid=0xff01,ext=0x44)`（`svid=0xff01` DP Alt Mode、`hpd=1`、`mux=3` USB3+DP 共享、`pin=4` Pin Assignment D / 2-lane DP + USB 3.0）；
+  - 但 `debug.x1e_dp0_port = 0`、`debug.x1e_dp0_changes = 0`、`debug.x1e_dp0_status = unprobed`，后台 `x1e-dp0d` 未触发建链（`/var/log/x1e-dp0.log` 为空）。
+- **根因（源码定位）**：
+  1. `tools/stage1-kc/native-display/X1ETypecDp.h:218-222` 的 `desktopPort()` 硬性限定 `port.mux == 2u && (port.pinAssign == 3u || port.pinAssign == 5u)`（仅放行纯 4-lane DP Pin C/E），直接过滤掉扩展坞的 `mux=3, pin=4`；
+  2. 后续 AUX/EDID（`X1ETypecDp.h:2456`）与链路训练（`X1ETypecDp.h:2638`）同样写死了 `p0.mux != 2u` 报错退出。
+- **后续如需修复时的注意事项**：
+  - `ps8830Encode`、`comboUsb3`、`pinLanes = 2` 等已预留部分 2-lane 逻辑，但不可直接放开 `mux == 3`，否则会干扰同口 USB 3.0（如 `RTL8153` 掉线）：
+    1. `qmpComInitDp()`（`X1ETypecDp.h:1957-1989`）会写 `kQmpComResetOvrdCtrl |= 0x3F` 与 `kQmpComSwReset`，在 USB 3.0 活动时会重置公共 Combo PHY；
+    2. `qmpDpPhyPowerOn()`（`X1ETypecDp.h:800-862`）同时覆写了 `TXA` 与 `TXB` 两组 lane，Combo 模式下需按正反插方向（`flipped`）仅配置 DP 对应的半边 TX lane；
+    3. `releasePortLocked()`（`X1ETypecDp.h:2413-2417`）当前对 `mux >= 3` 跳过 PHY 路由恢复，需一并梳理清理路径；
+    4. 2-lane HBR2 有效带宽上限约 8.64 Gbps（不支持 4-lane 专属高刷切换路径）。
+- **当前绕行方案与策略（2026-12-18）**：暂不修改；有外接 HDMI/DP 需求时优先使用纯 Type-C 转 HDMI/DP 线或直连显示器（协商 `mux=2, pin=3/5`）插至空闲 Type-C 口，后续按需再补 2-lane Combo 支持。
 
 ---
 

@@ -1778,6 +1778,83 @@ ifconfig en0
   3. **附记**：`State:/Network/Interface/en0/AirPort` 中 `BusyUI` 仍留 `TRUE`（实测顶部菜单栏 UI 显示正常，暂不影响使用）；
   4. **待测遗留**：第十二轮补齐的 Hexagon CDSP NPU `apps_mem`（需先在 macOS `bash tools/cdsp-npu/build.sh` 并安装新版 `libcdsprpc.dylib` 后跑 `x1e_npu_bench`）尚未在本轮测试，可择机单测。
 
+### 3. 附记：VIA Labs 扩展坞 HDMI 口无信号排查结论（暂缓 · 留待按需实现）
+- **实机现象与采证（2026-12-18 18:30）**：在已正常跑通 `USB3.0 Hub` + `RTL8153` 有线网卡的 VIA Labs 扩展坞上接入 HDMI 线无画面输出；采集 `sysctl debug.x1e_typec_status` 确认 Port 2 已正常完成 DP Alt Mode 与 HPD 握手：`p2(v=1,o=1,m=3,pin=4,hpd=1,svid=0xff01,ext=0x44)`，但 `debug.x1e_dp0_port=0`、`debug.x1e_dp0_changes=0`、`debug.x1e_dp0_status=unprobed`，`x1e-dp0d` 未触发建链。
+- **定位结论**：`X1ETypecDp.h` 的 `desktopPort()`（`L218-L222`）及 AUX/链路训练入口（`L2456`、`L2638`）当前仅放行纯 4-lane DP（`mux=2, pin=3/5`），主动过滤了扩展坞协商的 **USB 3.0 + 2-lane DP Combo 模式（`mux=3, pin=4`）**；且 `qmpComInitDp()` 复位公共 PHY、`qmpDpPhyPowerOn()` 同时覆写 TXA/TXB 在 Combo 模式下会干扰同口 USB 3.0。
+- **结论**：暂不改动内核，详记于 `NOTES.md` 第三章第 13 节；日常如需 HDMI 输出先用纯 Type-C 转 HDMI/DP 线（`mux=2`）直连空闲 C 口，后续有需要再补 2-lane Combo PHY 安全适配。
+
+---
+
+## 二十五、2026-12-18 第十五轮 macOS 实机验收（前半：NVRAM 持久化写入 / Wi-Fi 定向快连 / Hexagon CDSP NPU 首通与 2 个实机 Bug / S2Idle 只读基线）
+
+> **验收环境与产物核对**：
+> - 机型/系统：Lenovo Yoga Slim 7x 83ED，macOS 27.3（`25.5.0`），KC `9158032dd903`（`S2Idle-待验证-Codex-9158032dd903.md` 同次构建，含 `X1ENVRAMController`、Wi-Fi `hint_freqs`、CDSP NPU `apps_mem` 与分阶段 S2Idle）。
+> - 本轮生效用户态产物（2026-12-18 20:53–21:52 由 Linux 侧部署）：
+>   1. `/usr/local/libexec/x1e-wpa_supplicant`（`851,072 B`，SHA-256 `81abee6a1fd9f7b3ca7d9c8921c2da8c07f1b26a793a628903a1d45679125440`）；
+>   2. `/usr/local/lib/libcdsprpc.dylib`（`72,256 B`，SHA-256 `4c109047793299b1dcf1461bc7171f90770d4944806d28cc3902de1f5ca06349`）；
+>   3. `/usr/local/bin/x1e_npu_bench`（`68,112 B`，SHA-256 `59419871cd594e05402ec8cd3f85377b88d276186fb4475981cc500165198619`）；
+>   4. `/usr/local/bin/x1e-npud`（`71,328 B`，SHA-256 `a4f29766560eaad3a305ea6c864452a020e8e38bac816be616820dd429568137`）；
+>   5. `/usr/local/lib/dsp/libx1e_npu_skel.so`（`133,112 B`，SHA-256 `8500cae334138fce19caaec003ec82765cc2b5bed5911642cc360e0b368a7965`）。
+
+### 1. 本次（重启前）4 项实机验收汇总
+
+| 测项 | 当前结论 | 关键实测证据 |
+| :--- | :---: | :--- |
+| **① `X1ENVRAMController` 双 Bank NVMe NVRAM 持久化** | **✅ 写入与刷盘通过（待重启读回终验）** | • `ioreg`: `X1ENVRAMController` active，`nvram-bank-count=2`，`nvram-bank-size=0x2000`；`IODTNVRAM` `SystemUsed=825`，`01:battery-health`（`Present=Yes, Size=193, Write=157`），电池健康保持 `Condition: Normal / Maximum Capacity: 94% / Cycle Count: 64`；<br>• 写入前 `debug.x1e_nvram_status`: `ready=1 banks=2 bank=1 reads=2 writes=1 syncs=1 errs=0 lastGen=2 dirty=00 lba=1320272832`；<br>• 执行 `sudo nvram x1e-persist-test="ok-20261218"` 后立即读回正常，约 15 s 后 `IODTNVRAM` 自动刷盘切 Bank：`bank=0 writes=2 syncs=2 errs=0 lastGen=3 dirty=00`；<br>• **重启后待验**：执行 `nvram x1e-persist-test` 确认值仍为 `ok-20261218` 即可毕业。 |
+| **② Wi-Fi 定向频点快连优化（`20:53` 新版 `x1e-wpa_supplicant`）** | **✅ 5 GHz 开机快连通过（802.1X 切网待有企业网环境补测）** | • 开机实测日志命中新路径：`sheng: loaded 40 non-6GHz fast-join fallback channels` → `sheng: join request enterprise=0 hint_freqs=2 first=5180 stage=1`；<br>• 从 `join request` 到 `CTRL-EVENT-CONNECTED` 仅耗时 **0.354 s**（`22:46:31.373 → 22:46:31.727`，5 GHz CH 36 / `5180 MHz`，`tx 576.4 Mbps`），`State:/Network/Interface/en0/AirPort` `BusyUI : FALSE`。 |
+| **③ Hexagon CDSP NPU 全栈（`21:52` 新版）** | **🧪 核心算子历史首通；抓到 2 个实机 Bug** | • `debug.x1e_cdsp_pas=2` **56 ms 一次性拉起**（`st=11, glinkUp=1, rootPdStage=5, err=0`）；<br>• `x1e_npu_open(unsigned=1) rc=0 in 45.73 ms`（`cb=2, bank=68, sid=0xc02, clientId=100`）；**`module_open(libx1e_npu_skel.so) rc=0`（`apps_mem` 反向 RPC 彻底打通）**；<br>• `SYS_INFO`: Hexagon v73 (`arch=0x73`)、`hvx_units=1024`、`vtcm_kb=8192`、`hmx_flags=0x3`、`hmx_lock_rc=0`、`dsp_mhz=1401`；<br>• 关键实测成绩与 2 个实机 Bug 详列下文第 2 节。 |
+| **④ #2 S2Idle 睡眠与唤醒（KC `9158032dd903`）** | **✅ 第 1 步只读检查通过（重启清现场并接电源后测阶段 1–3）** | • 开机只读检查全部符合预期：`debug.x1e_sleep_enable=0`、`stage=3`、`flags=0`、`max=0`，`machdep.x1e_sleep` `count=0 aborts=0 last_reason=none(0) missing=0`，无内核电源断言；<br>• 因当前测试完 NPU 后残留一个 `?E` 僵尸 `X1ECdspUserClient` 且未插电源，按安全流程先重启验 NVRAM + 清现场，再接电源逐轮测 `1 0` → `2 0` → `3 3` → `3 10`。 |
+
+### 2. Hexagon CDSP NPU 完整实机跑分与 2 个待修 Bug（供 Linux 侧定位）
+- **实测跑分明细（`invOk=1651, invErr=0, invTo=0`）**：
+  - `ECHO 1000x`：`avg_rtt=0.155 ms`（`155.4 us/call`）
+  - `GEMM_FP16 256×256×256`：`single=1.05 ms`, `avg=0.41 ms`（`82.65 GFLOPS`, `max_err=0.00777`）
+  - `GEMM_Q4_0 4×256×512`：`0.39 ms`（`max_err=0.000007`）；`1×1024×2048`：`3.21 ms`（`1.31 GOPS`, `sample_err=0.000000`）；`64×1024×2048`：`33.59 ms`（`7.99 GOPS`, `sample_err=0.000001`）
+  - `PACK_Q4_F16 1024×2048`：`11.96 ms`（`max_err=0.000244`）
+  - `GEMM_FP16 1024×1024×1024`：`f=0` **`4.15 ms`（`517.09 GFLOPS`）** / `f=1` `4.48 ms`（`479.67 GFLOPS`），`sample_err=0.000030`
+  - `GEMM_FP16 1×1024×2048(f=1)`：`2.25 ms`（`1.86 GFLOPS`, `diff_vs_q4=0.000000`）；`64×1024×2048(f=1)`：`9.84 ms`（`27.28 GFLOPS`, `diff_vs_q4=0.000724`）
+  - `CONV2D_FP16 8→8 16×16`：`rc=0`（`corner=1.699 center=3.699`）；`DWCONV3_FP16 8ch 16×16`：`rc=0`（`corner=0.300 center=0.550`）
+  - `HMX_GEMM_FP16_PREPACK 1024×1024×1024`：`prepack=2.89 ms`, `avg=3.85 ms`（**`0.558 TFLOPS`**, `max_err=0.000002`）
+  - `HMX_GEMM_UNALIGNED_BIAS_SILU 77×95×65`：`rc=0`（`max_err=0.000229`）
+  - `HMX_CONV3X3_NHWC 56×56×64→64`：`avg=1.47 ms`（**`157.51 GFLOPS`**, `sample_err=0.000061`）
+  - `HVX_DWCONV3_NHWC 112×112×64`：`avg=3.17 ms`（`4.57 GFLOPS`）
+  - `EXEC_GRAPH_6LAYER_CNN`：`2.83 ms`（`max_err=0.000005`）
+  - `EXEC_GRAPH_8LAYER_VTCM 512×512×512`：`avg=1.48 ms`（**`1.448 TFLOPS`**, `row0_err=0.000384`）
+  - `STRESS_HMX_500x 256×256×256`：`total=264.01 ms`（`0.528 ms/iter`, **`fail=0`**）
+- **🔴 实机 Bug 1：`HMX_GEMM_W8A8` 数值精度错误且性能极低**：
+  - `HMX_GEMM_W8A8_VERIFY 64×32×32` 输出多处 `W8A8_BAD`（如 `m=0 n=0 C=-0.6147 ref=-0.0550 err=0.5597`，`m=0 n=2 C=-0.1613 ref=0.1450 err=0.3063`），`max_err=0.799629`、`C[0..2]=[-0.615 -0.323 -0.161]`；
+  - `HMX_GEMM_W8A8_1024 1024×1024×1024` 耗时 `118.82 ms`（仅 `18.1 GOPS`，`sample_err=0.098000`），需回 Linux 核查 W8A8 tile 排布/量化缩放与 HMX 指令路径。
+- **🔴 实机 Bug 2：`--child-leak-test` 子进程异常退出在内核态永久卡死（`?E`）**：
+  - `STRESS_HMX_500x` 结束后进入默认 `--child-leak-test`（子进程打开 NPU 后不调用 `close` 直接退出），父进程 PID `1491` 经 `sample` 确认永久阻塞在 `main+26708 -> __wait4`；
+  - 子进程 PID `1498` 卡死在内核退出态 **`?E+`**（对父进程 `Ctrl+C` 后被 `PID 1` 领养仍持续处于 `?E`），`ioreg` 显示 `X1ECdspUserClient`（`id 0x100000512`）未释放，`debug.x1e_cdsp_stats` 停在 `activeNpu=1 cbMask=0x3 tx=1653 rx=1651`（存在 2 个未返回的 in-flight RPC）；
+  - 根因方向：核查 `X1ECdspUserClient::clientClose()` / `clientDied()` 在用户态反向 `adsp_listener` 线程已终止且仍有挂起 RPC 时是否发生锁竞争或无超时等待（需保证 teardown 路径有界退出/取消阻塞中的 listener RPC）。
+
+### 3. 重启后（第十五轮后半）实机验收结果（2026-12-18 23:13–23:24）
+
+#### ① `X1ENVRAMController` 跨重启 NVRAM 持久化 — **✅ 彻底毕业**
+- 重启后（`kern.boottime = 23:13:52`）实测：
+  - `nvram x1e-persist-test` 完整读回 **`ok-20261218`**；
+  - `debug.x1e_nvram_status`: `ready=1 banks=2 bank=0 reads=2 writes=1 syncs=1 errs=0 lastGen=6 dirty=00 lba=1320272832`；
+  - `IODTNVRAM` `"01:battery-health"={"Write"=29,"Read"=1,"Init"=11,"Size"=193,"Present"=Yes}`（`Init=11` 实锤开机直接从持久 NVMe NVRAM 恢复），`system_profiler SPPowerDataType` 显示 `Condition: Normal / Maximum Capacity: 94% / Cycle Count: 64`；
+  - 另附带实锤：随后在 S2Idle 阶段 1 黑屏强制断电重启后（`23:21:27`），`x1e-persist-test` 仍为 `ok-20261218`、`debug.x1e_nvram_status` 为 `bank=1 lastGen=8 errs=0`（此前 `sudo nvram -d` 发生在黑屏前 <15 s 的 debounce 窗口内尚未刷盘，且异常掉电未损坏双 Bank 镜像）。
+- 顺带复测 **② Wi-Fi 定向频点快连**：重启开机再次命中 `sheng: join request enterprise=0 hint_freqs=2 first=5180 stage=1` → `sheng: scan stage=1 freqs=2 first=5180 -> 0`，`23:14:30.286 → 23:14:31.815`（**1.53 s**）自动连网，CDSP 归零干净（`activeNpu=0`）。
+
+#### ④ #2 S2Idle 睡眠与唤醒（KC `9158032dd903`，阶段 1）— **❌ 黑屏卡死，已停止后续阶段**
+- **测试条件**：接通交流电源（`Using AC (Charge: 74%)`）、保持开盖、开机只读基线全部通过（`enable=0, stage=3, flags=0, max=0, count=0, aborts=0`），严格按 `S2Idle-待验证-Codex-9158032dd903.md` 仅执行阶段 1：`x1e_s2_once 1 0`。
+- **实机现象**：执行后直接黑屏，等待约 **2.5 分钟**既未唤醒也未触发自动重启（与第八轮立刻硬重启不同），用户长按电源键强制重启；无 panic 报告（`/Library/Logs/DiagnosticReports/*panic*` 为空），桌面记录 `~/Desktop/S2Idle-1-0-58XLcu` 仅有睡前快照（`23:18:28`, `stage=1 flags=0 count=0`），**未写入睡后快照**（说明未从睡眠路径返回至用户态 45 s 轮询）。
+- **精确时间线采证（`pmset -g log` + `/var/log/wifi.log` + Unified Logs）**：
+  1. `23:18:28.183`：`PMRD` 降级至 DarkWake（`cap f -> 9`, `Display is turned off`），向 `Bluetooth` / `NVMeBlock` / `Wifi` / `IOHIDFamily` / `AppleTopCaseHIDEventDriver` / `GopDisplay` 下发 `kIOMessageSystemCapabilityChange`；
+  2. `23:18:28.924 .. 23:18:30.155`（息屏后仅 0.7 s）：`X1EAdrenoProbe` 连续出现 **6 次 `wake HFI/OOB FAILED (GX_GDSCR=0xf8222800)`**，随后 Unified Log 停止落盘；
+  3. `23:18:33`：`darkwakelinger`（5 s）结束，`powerd` 记录 `Entering Sleep state due to 'Software Sleep pid=1088':TCPKeepAlive=active Using AC (Charge:74%)`；`23:18:33.286` `airportd` 回复 `Acknowledging sleep event`；
+  4. `23:18:34`：`PM Client Acks: Delays to Sleep notifications: [com.apple.bluetooth.sleep is slow(1523 ms)]`——用户态 PM 客户端全部完成确认；
+  5. **`23:18:34` 之后完全静默**：从未出现 `Kernel Client Acks` 或 `Wake`，直至 `23:21:27` 强制重启后 `powerd process is started`。
+- **诊断结论与回 Linux 排查方向**：
+  - 相比第八轮（立刻硬复位），本次 `stage=1`（跳过 TLMM/副核/SPMI/GWDT）**不再触发立刻硬重启**，而是**卡死在 `PM Client Acks` 之后的内核驱动下电/睡前通知阶段（`IOPMrootDomain` `setPowerState(0)` / `x1e-sleep` `clients-down` 或 `clients-up`）**，且息屏瞬间 `X1EAdrenoProbe` 已连续触发 `wake HFI/OOB FAILED (GX_GDSCR=0xf8222800)`；
+  - 提示：本次强重启后先回了 macOS（iSC klog 可能已被 `23:21:27` 开机覆盖）；如在 Linux 排查需拿到 `[x1e-sleep]` 精确停点（`will-sleep` / `clients-down` / `clients-up`），下次复现黑屏卡死后强重启**务必直接进 Omarchy Linux** 执行 `sudo bash tools/fetch-xnu-log.sh` 再进 macOS。
+- **状态确认**：当前 `debug.x1e_sleep_enable = 0`，已停止阶段 2/3 测试。
+
+
+
 
 
 
