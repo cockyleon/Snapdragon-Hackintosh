@@ -1643,6 +1643,66 @@ X1E_NPU_DEBUG=1 "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/build/cdsp-np
 sysctl debug.x1e_cdsp_stats
 ```
 
+---
+
+## 二十二、2026-12-18 第十三轮 Wi-Fi & 802.1X 专项根治交付
+
+### 1. 本轮修复汇总（全部代码行级实锤）
+- **802.1X 企业网 4-way 握手阻塞（EAP 110 ms 死循环）**：
+  - 实锤根因：`supplicant.config` 未定义 `CONFIG_IEEE8021X_EAPOL` 导致 `src/rsn_supp/pmksa_cache.c` 编译为空桩（`pmksa_cache_add/get` 仅 8 B 恒返 `NULL`），收到带 PMKID KDE 的 EAPOL-Key M1 后 `wpa_supplicant_get_pmk()` 无法清零 `abort_cached`，4.1 ms 内经控制口回发 `EAPOL-Start` 触发 AP 重启 `EAP-Request/Identity`。
+  - 修复：`patches/drivers/Ath12kWifi-8021x-enterprise.patch` 在 `prepare-supplicant.py` 为 `CONFIG_DRIVER_SHENG` 启用真实 `pmksa_cache.c`（已校验 `_pmksa_cache_add` 476 B / `_pmksa_cache_get` 132 B / `_pmksa_cache_flush` 408 B），并在 `nw_supplicant_frontend.c` / `driver_sheng.c` 加入 PMKSA 清理与 `MSG_INFO` 日志；`X1EEthernet.cpp` + `X1EWifiEthernet.h` + `X1EWifi.cpp` + `X1EApple80211.cpp` 在 4-way 完成后补发 `IOMessage 0xe0000130`（`kIOMessageServicePropertyChange`）唤醒 `eapolclient`，并修正 `kAuthUpperWpa (0x1)` / `kAuthUpperWpa2 (0x4)` 位掩码。
+- **开机无网、必须手动开关一次 Wi-Fi**：
+  - 修复：`patches/drivers/Ath12kWifi-control-toplevel.patch` 让 `nw_mainline.c:ready()` 尊重 `radio.enabled` 不再误置 `NW_STA_IDLE`；`X1EWifi.cpp` 推迟首次 `nw_wifi_power(1)` 至 `st.channels > 0`（`ath12k` 注册完主网卡后）并移除阻塞 `airportd` 的开机全频段首扫。
+- **重启/停用 `x1e-wpa_supplicant` 触发 `lx_rt.c:249` 内核 Wi-Fi 停机**：
+  - 修复：`patches/drivers/Ath12kWifi-control-toplevel.patch` 在 `lx_os.h` / `lx_rt.c` 新增 `LX_WQ_TOPLEVEL`（`system_toplevel_wq`），`nw_control.c` 将 `control_work` 切至顶层队列，确保 `closed()` → `dev_close()` → `cancel_work_sync()` 永不嵌套在运行中的工作项里触发 `BUG_ON(is_running(work))`。
+- **同步交付**：新版 `x1e-wpa_supplicant` 已直接写入 macOS `/usr/local/libexec/x1e-wpa_supplicant`（SHA-256 校验通过），无需在 macOS 端手动重装；新 KC + `.gpuaddon` + `.adt` 已部署至 `/boot`。
+
+### 2. 第十三轮回 macOS 验收步骤（直接重启进入 macOS 即可，无需手动开关 Wi-Fi）
+```bash
+# 1) 验证开机无需手动开关 Wi-Fi 即自动扫网/连网（不再出现 scan -> 50 ENETDOWN）
+sysctl -b debug.x1e_wifi_a80211_log | grep -E "scan request|power set|driver_available" | head -n 30
+
+# 2) 连接企业 802.1X Wi-Fi，确认 4-way handshake 完成、拿到 IP 且不再 110ms 循环 EAP
+/usr/bin/log show --last 2m --predicate 'process == "eapolclient" OR process == "x1e-wpa_supplicant"' --style compact | tail -n 50
+sysctl -b debug.x1e_wifi_a80211_log | grep -E "cipher key|802\.1X|4-way|enterprise" | tail -n 25
+ifconfig en0
+```
+
+### 5. 第十二轮补充：USB 扩展坞有线网卡（`2109:0817` → `0bda:8153`）精准采证与对照清单（2026-12-18）
+
+> **阶段定性（已排除硬件/驱动不兼容）**：
+> - **硬件与驱动链均正常**：同机 Linux 实测 `a600000.usb` → `4-1`（VIA Labs VL817 `2109:0817`，5 Gbps）→ `4-1.4`（Realtek RTL8153 `0bda:8153`，Rev `31.00`，5 Gbps，`carrier on`），芯片原生提供 **Config 2 = 标准 USB CDC-ECM**（`02/06/00` + `0a/00/00`）；当前 `kc-x1e.macho` 已完整内置 `com.apple.driver.usb.realtek8153patcher`（含 `0bda:8153`，无 `IOMatchDefer`）、`AppleUSBCDCCompositeDevice` 与 `AppleUSBECMControl`/`AppleUSBECMData`；反汇编确认 `AppleUSBXHCI` 的 Slot Context / Route String / EP0 MPS(512) 均符合 xHCI 规范。
+> - **前两轮未生效原因**：① 第十一轮仅改了驱动层 CDC-ECM personality，但实机卡在更底层的 Hub 下游枚举（`02240000` 读 18 B 设备描述符报 `0xe00002ed`，连 VID/PID 都未读出）；② 第十二轮关闭的 DWC31 ParkMode 在 Linux 基线（`GUCTL1=0x81001808`）本就未关闭，且 1 小时运行后 512 KiB 内核日志环被 GPU 日志回绕覆盖，尚未拿到 `DWC3 pre` / `PORTPMSC` / `Slot1..4` / `IR[0..1]` 现场。
+> - **待精准定位的 3 个真嫌疑**：① **USB 3.0 LPM（U1/U2）**：本机 Linux DT 明确设置了 `snps,dis-u1-entry-quirk` 与 `snps,dis-u2-entry-quirk`，需核查 macOS 是否向 `PORTPMSC` / Hub 下游口写入了 U1/U2 超时；② **DWC3 寄存器与 Linux 基线差异**（Linux 正常工作值：`GCTL=0x00101000`、`GUSB3PIPECTL=0x030e1002`、`GUCTL1=0x81001808`）；③ **SS/HS 回落竞争或 `usbU3GuardianThread` 干预**。
+
+#### 下次进 macOS 的 1 分钟实测步骤（无需改代码，直接采证）
+
+1. **插着当前 VIA Labs 扩展坞 + 网线进入 macOS 后，执行以下命令采集完整现场（自动存到 `~/Desktop/usb-round12-diag.txt` 并在终端预览）**：
+```bash
+{
+  echo "=== 1. X1EUsbXhci boot & diag (DWC3 pre / PORTPMSC / Slot1..4 / IR[0..1]) ==="
+  /usr/bin/log show --boot --predicate 'processID == 0 AND eventMessage CONTAINS "[x1e-usb]"' --style compact | head -n 160
+
+  echo ""
+  echo "=== 2. IOUSB tree & network ports ==="
+  ioreg -p IOUSB -w0
+  networksetup -listallhardwareports
+
+  echo ""
+  echo "=== 3. com.apple.usb enumeration / error trace ==="
+  /usr/bin/log show --boot --predicate 'processID == 0 AND subsystem == "com.apple.usb"' --style compact \
+    | grep -E "02240000|02140000|02200000|02100000|8153|0817|2817|02ed|enumerate|LPM|U1|U2|resetAndCreateDevice" | head -n 80
+} | tee "$HOME/Desktop/usb-round12-diag.txt"
+```
+
+2. **顺手做 2 个 10 秒对照实验（记录结果即可）**：
+   - **对照 A（区分「所有 Hub 下游口不通」还是「仅 RTL8153 异常」）**：在同一个 VIA Labs 扩展坞的**其他空闲 USB 口**插一个普通 USB 3.0 U 盘或 USB 2.0 鼠标/键盘，看 macOS 能否正常识别，并再跑一次 `ioreg -p IOUSB -w0`；
+   - **对照 B（排除单口 PHY/Retimer 差异）**：把扩展坞换插到机身**另一侧的 Type-C 口**（`usb-host0` 或 `usb-host2`），看 `ioreg -p IOUSB -w0` 与 `networksetup -listallhardwareports` 是否有变化。
+
+3. **采集完后**：
+   - 若要顺手同步回仓库，可直接把 `$HOME/Desktop/usb-round12-diag.txt` 里的关键输出贴回对话，或切回 Linux 后从 `/mnt/macos/Users/music/Desktop/usb-round12-diag.txt` 直接读取分析。
+
+
 
 
 
