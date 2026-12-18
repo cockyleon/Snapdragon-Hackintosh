@@ -19,6 +19,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/nvram/IONVRAMController.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
@@ -27,7 +28,9 @@
 #include <libkern/OSByteOrder.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include "../native-aes/X1EEanStore.h"
+#include "X1ENvramChrp.h"
 
 extern "C" {
 extern char x1e_klog_early[16384];
@@ -238,8 +241,13 @@ private:
                                      IOService *provider, void *messageArgument, vm_size_t argSize);
     static int eanReadSlotThunk(void *ctx, uint32_t slot, void *buf, uint32_t len);
     static int eanWriteSlotThunk(void *ctx, uint32_t slot, const void *buf, uint32_t len);
+    static int nvramReadBankThunk(void *ctx, uint32_t bank, void *buf, uint32_t len);
+    static int nvramWriteBankThunk(void *ctx, uint32_t bank, const void *buf, uint32_t len);
     int read_ean_slot(uint32_t slot, void *buf, uint32_t len);
     int write_ean_slot(uint32_t slot, const void *buf, uint32_t len);
+    int read_nvram_bank(uint32_t bank, void *buf, uint32_t len);
+    int write_nvram_bank(uint32_t bank, const void *buf, uint32_t len);
+    void setup_nvram_controller();
     void setup_klog_ring();
     void flush_klog(bool panic_ctx);
     IOWorkLoop *log_wl_ = nullptr;
@@ -248,6 +256,7 @@ private:
     uint32_t klog_seq_ = 0;
     uint32_t klog_last_pos_ = 0;
     bool klog_ready_ = false;
+    IONVRAMController *nvram_ctrl_ = nullptr;
     IONotifier *sleep_notifier_ = nullptr;
     volatile uint32_t sleeping_ = 0;
     static X1ENVMeBlock *s_instance_;
@@ -283,12 +292,225 @@ X1ENVMeBlock *X1ENVMeBlock::s_instance_ = nullptr;
 
 namespace {
 constexpr uint64_t kLogRingFirstLba = X1E_NVME_LOG_RING_LBA;  // last 1 MiB of the iSC partition (tail slack after the 500 MiB container)
-constexpr uint32_t kLogRingTotalBytes = 512 * 1024;   // 1024 LBAs = 512 KiB (first half)
+constexpr uint32_t kLogRingTotalBytes = kX1ENvramLogRingBytes; // 960 LBAs = 480 KiB (carves 32 KiB at +960..+1023 for NVRAM)
 constexpr uint32_t kLogRingHdrBytes = 64;
 constexpr uint32_t kLogRingBodyCap = kLogRingTotalBytes - kLogRingHdrBytes;
+constexpr uint64_t kNvramFirstLba = kLogRingFirstLba + kX1ENvramLbaOffset; // 2 x 8 KiB CHRP NVRAM banks (+960..+991, +16 KiB spare)
 constexpr uint64_t kEanFirstLba = kLogRingFirstLba + 1024;    // second half of 1 MiB iSC tail slack: 2 x 256 KiB A/B slots
 constexpr uint32_t kEanSlotLbas = kX1EEanSlotBytes / 512;     // 512 LBAs = 256 KiB per slot
 } // namespace
+
+class X1ENVRAMController : public IONVRAMController {
+    OSDeclareDefaultStructors(X1ENVRAMController)
+
+public:
+    bool initWithOps(const x1e_nvram::BackendOps &ops);
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
+
+    void sync(void) override;
+    IOReturn select(uint32_t bank) override;
+    IOReturn eraseBank(void) override;
+    IOReturn read(IOByteCount offset, UInt8 *buffer, IOByteCount length) override;
+    IOReturn write(IOByteCount offset, UInt8 *buffer, IOByteCount length) override;
+
+    void formatStatus(char *buf, size_t len);
+
+private:
+    x1e_nvram::BackendOps ops_{};
+    x1e_nvram::BankControllerCore *core_ = nullptr;
+    IOLock *lock_ = nullptr;
+    bool ready_ = false;
+};
+
+OSDefineMetaClassAndStructors(X1ENVRAMController, IONVRAMController)
+
+static X1ENVRAMController *gX1ENvramCtrl = nullptr;
+
+static int
+x1eNvramStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char buf[160];
+    if (gX1ENvramCtrl) {
+        gX1ENvramCtrl->formatStatus(buf, sizeof(buf));
+    } else {
+        snprintf(buf, sizeof(buf), "ready=0 banks=%u", (unsigned)kX1ENvramBankCount);
+    }
+    return sysctl_io_string(req, buf, sizeof(buf), 0, nullptr);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, x1e_nvram_status,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_NOAUTO,
+            nullptr, 0, x1eNvramStatusSysctl, "A",
+            "X1E persistent CHRP NVRAM controller status");
+
+static bool gX1ENvramSysctlRegistered = false;
+
+bool
+X1ENVRAMController::initWithOps(const x1e_nvram::BackendOps &ops)
+{
+    if (!IONVRAMController::init()) {
+        return false;
+    }
+    ops_ = ops;
+    return true;
+}
+
+bool
+X1ENVRAMController::start(IOService *provider)
+{
+    if (!IONVRAMController::start(provider)) {
+        return false;
+    }
+    lock_ = IOLockAlloc();
+    core_ = static_cast<x1e_nvram::BankControllerCore *>(
+        IOMallocData(sizeof(x1e_nvram::BankControllerCore)));
+    if (!lock_ || !core_) {
+        if (core_) {
+            IOFreeData(core_, sizeof(x1e_nvram::BankControllerCore));
+            core_ = nullptr;
+        }
+        if (lock_) {
+            IOLockFree(lock_);
+            lock_ = nullptr;
+        }
+        return false;
+    }
+    core_->init(ops_);
+    ready_ = true;
+    gX1ENvramCtrl = this;
+    if (!gX1ENvramSysctlRegistered) {
+        sysctl_register_oid(&sysctl__debug_x1e_nvram_status);
+        gX1ENvramSysctlRegistered = true;
+    }
+    IOLog("X1ENVRAMController: registered 2x8KiB persistent CHRP NVRAM at iSC tail LBA %llu\n",
+          (unsigned long long)kNvramFirstLba);
+    registerService();
+    return true;
+}
+
+void
+X1ENVRAMController::stop(IOService *provider)
+{
+    if (lock_) {
+        IOLockLock(lock_);
+        ready_ = false;
+        IOLockUnlock(lock_);
+    }
+    if (gX1ENvramCtrl == this) {
+        gX1ENvramCtrl = nullptr;
+    }
+    IONVRAMController::stop(provider);
+}
+
+void
+X1ENVRAMController::free()
+{
+    if (gX1ENvramCtrl == this) {
+        gX1ENvramCtrl = nullptr;
+    }
+    if (core_) {
+        IOFreeData(core_, sizeof(x1e_nvram::BankControllerCore));
+        core_ = nullptr;
+    }
+    if (lock_) {
+        IOLockFree(lock_);
+        lock_ = nullptr;
+    }
+    IONVRAMController::free();
+}
+
+IOReturn
+X1ENVRAMController::select(uint32_t bank)
+{
+    if (!lock_ || !core_) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(lock_);
+    const int rc = ready_ ? core_->select(bank) : -2;
+    IOLockUnlock(lock_);
+    return (rc == 0) ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
+IOReturn
+X1ENVRAMController::eraseBank(void)
+{
+    if (!lock_ || !core_) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(lock_);
+    const int rc = ready_ ? core_->eraseBank() : -2;
+    IOLockUnlock(lock_);
+    return (rc == 0) ? kIOReturnSuccess : kIOReturnError;
+}
+
+IOReturn
+X1ENVRAMController::read(IOByteCount offset, UInt8 *buffer, IOByteCount length)
+{
+    if (!lock_ || !core_) {
+        return kIOReturnNotReady;
+    }
+    if (!buffer || offset > kX1ENvramBankBytes || length > (kX1ENvramBankBytes - offset)) {
+        return kIOReturnBadArgument;
+    }
+    IOLockLock(lock_);
+    const int rc = ready_ ? core_->read(static_cast<uint32_t>(offset), buffer, static_cast<uint32_t>(length)) : -2;
+    IOLockUnlock(lock_);
+    return (rc == 0) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn
+X1ENVRAMController::write(IOByteCount offset, UInt8 *buffer, IOByteCount length)
+{
+    if (!lock_ || !core_) {
+        return kIOReturnNotReady;
+    }
+    if (!buffer || offset > kX1ENvramBankBytes || length > (kX1ENvramBankBytes - offset)) {
+        return kIOReturnBadArgument;
+    }
+    IOLockLock(lock_);
+    const int rc = ready_ ? core_->write(static_cast<uint32_t>(offset), buffer, static_cast<uint32_t>(length)) : -2;
+    IOLockUnlock(lock_);
+    return (rc == 0) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+void
+X1ENVRAMController::sync(void)
+{
+    if (!lock_ || !core_) {
+        return;
+    }
+    IOLockLock(lock_);
+    const int rc = ready_ ? core_->sync() : -2;
+    const uint32_t bank = core_->selectedBank();
+    const uint32_t gen = core_->lastGen();
+    const uint32_t syncs = core_->syncs();
+    IOLockUnlock(lock_);
+    if (rc != 0) {
+        IOLog("X1ENVRAMController: sync failed rc=%d (bank=%u)\n", rc, bank);
+    } else {
+        IOLog("X1ENVRAMController: synced bank=%u gen=%u totalSyncs=%u\n", bank, gen, syncs);
+    }
+}
+
+void
+X1ENVRAMController::formatStatus(char *buf, size_t len)
+{
+    if (!lock_ || !core_) {
+        snprintf(buf, len, "ready=0 banks=%u", (unsigned)kX1ENvramBankCount);
+        return;
+    }
+    IOLockLock(lock_);
+    snprintf(buf, len,
+             "ready=%u banks=%u bank=%u reads=%u writes=%u syncs=%u errs=%u lastGen=%u dirty=%u%u lba=%llu",
+             ready_ ? 1u : 0u, (unsigned)kX1ENvramBankCount,
+             core_->selectedBank(), core_->reads(), core_->writes(),
+             core_->syncs(), core_->errors(), core_->lastGen(),
+             core_->isDirty(0) ? 1u : 0u, core_->isDirty(1) ? 1u : 0u,
+             (unsigned long long)kNvramFirstLba);
+    IOLockUnlock(lock_);
+}
 
 void
 X1ENVMeBlock::setup_klog_ring()
@@ -961,6 +1183,7 @@ X1ENVMeBlock::start(IOService *provider)
         sleep_notifier_ = registerPrioritySleepWakeInterest(&X1ENVMeBlock::sleepWakeHandler, this, nullptr);
     }
     publishResource("X1ENVMeRaw", this);
+    setup_nvram_controller();
 
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
@@ -1081,6 +1304,100 @@ X1ENVMeBlock::write_ean_slot(uint32_t slot, const void *buf, uint32_t len)
     return rc;
 }
 
+int
+X1ENVMeBlock::nvramReadBankThunk(void *ctx, uint32_t bank, void *buf, uint32_t len)
+{
+    auto *self = static_cast<X1ENVMeBlock *>(ctx);
+    return self ? self->read_nvram_bank(bank, buf, len) : -1;
+}
+
+int
+X1ENVMeBlock::nvramWriteBankThunk(void *ctx, uint32_t bank, const void *buf, uint32_t len)
+{
+    auto *self = static_cast<X1ENVMeBlock *>(ctx);
+    return self ? self->write_nvram_bank(bank, buf, len) : -1;
+}
+
+int
+X1ENVMeBlock::read_nvram_bank(uint32_t bank, void *buf, uint32_t len)
+{
+    if (bank >= kX1ENvramBankCount || !buf || len != kX1ENvramBankBytes || block_size_ != 512 || !io_lock_) {
+        return -1;
+    }
+    if (__atomic_load_n(&sleeping_, __ATOMIC_ACQUIRE) != 0) {
+        return -4;
+    }
+    const uint64_t base_lba = kNvramFirstLba + (uint64_t)bank * kX1ENvramBankLbas;
+    IOLockLock(io_lock_);
+    const uint32_t csts = bar_.r32(kCSTS);
+    if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
+        IOLockUnlock(io_lock_);
+        return -3;
+    }
+    const int rc = rw_blocks_locked(false, base_lba, kX1ENvramBankLbas);
+    if (rc == 0) {
+        memcpy(buf, bounce_.va, kX1ENvramBankBytes);
+    }
+    IOLockUnlock(io_lock_);
+    return rc;
+}
+
+int
+X1ENVMeBlock::write_nvram_bank(uint32_t bank, const void *buf, uint32_t len)
+{
+    if (bank >= kX1ENvramBankCount || !buf || len != kX1ENvramBankBytes || block_size_ != 512 || !io_lock_) {
+        return -1;
+    }
+    if (__atomic_load_n(&sleeping_, __ATOMIC_ACQUIRE) != 0) {
+        return -4;
+    }
+    const uint64_t base_lba = kNvramFirstLba + (uint64_t)bank * kX1ENvramBankLbas;
+    if (!is_write_allowed(base_lba, kX1ENvramBankLbas)) {
+        return -2;
+    }
+    IOLockLock(io_lock_);
+    const uint32_t csts = bar_.r32(kCSTS);
+    if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
+        IOLockUnlock(io_lock_);
+        return -3;
+    }
+    memcpy(bounce_.va, buf, kX1ENvramBankBytes);
+    int rc = rw_blocks_locked(true, base_lba, kX1ENvramBankLbas);
+    if (rc == 0) {
+        SQE fl = {};
+        fl.cdw0 = 0x00; // NVMe Flush
+        fl.nsid = 1;
+        rc = submit(io_, fl, nullptr);
+    }
+    IOLockUnlock(io_lock_);
+    return rc;
+}
+
+void
+X1ENVMeBlock::setup_nvram_controller()
+{
+    if (!is_write_allowed(kNvramFirstLba, kX1ENvramBankLbas * kX1ENvramBankCount)) {
+        IOLog("X1ENVMeBlock: NVRAM LBA range %llu+%u not writable, skipping IONVRAMController\n",
+              (unsigned long long)kNvramFirstLba, (unsigned)(kX1ENvramBankLbas * kX1ENvramBankCount));
+        return;
+    }
+    auto *ctrl = OSTypeAlloc(X1ENVRAMController);
+    if (!ctrl) {
+        return;
+    }
+    x1e_nvram::BackendOps ops{this, &X1ENVMeBlock::nvramReadBankThunk, &X1ENVMeBlock::nvramWriteBankThunk};
+    if (!ctrl->initWithOps(ops) || !ctrl->attach(this)) {
+        ctrl->release();
+        return;
+    }
+    if (!ctrl->start(this)) {
+        ctrl->detach(this);
+        ctrl->release();
+        return;
+    }
+    nvram_ctrl_ = ctrl;
+}
+
 IOReturn
 X1ENVMeBlock::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                    void *param1, void *param2, void *param3, void *param4)
@@ -1102,6 +1419,11 @@ X1ENVMeBlock::callPlatformFunction(const OSSymbol *functionName, bool waitForFun
 void
 X1ENVMeBlock::stop(IOService *provider)
 {
+    if (nvram_ctrl_) {
+        nvram_ctrl_->stop(this);
+        nvram_ctrl_->detach(this);
+        OSSafeReleaseNULL(nvram_ctrl_);
+    }
     if (sleep_notifier_) {
         sleep_notifier_->remove();
         sleep_notifier_ = nullptr;
@@ -1113,6 +1435,7 @@ X1ENVMeBlock::stop(IOService *provider)
 void
 X1ENVMeBlock::free()
 {
+    OSSafeReleaseNULL(nvram_ctrl_);
     if (sleep_notifier_) {
         sleep_notifier_->remove();
         sleep_notifier_ = nullptr;

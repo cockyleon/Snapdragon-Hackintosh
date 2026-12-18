@@ -1,0 +1,300 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -12,6 +12,7 @@
+ #include <Guid/HobList.h>
+ #include <Protocol/UniXNULoader.h>
+ #include <Protocol/BlockIo.h>
++#include <Protocol/PartitionInfo.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/SimpleFileSystem.h>
+@@ -287,7 +288,7 @@
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset, UINTN *UtcTimeOffset)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset, UINTN *UtcTimeOffset, UINTN *NvramProxyOffset, UINTN *NvramBankOffset)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -303,6 +304,8 @@
+   UINTN  ExcludedLength;
+   UINTN  InputsCandidate;
+   UINTN  UtcCandidate;
++  UINTN  NvramProxyCandidate;
++  UINTN  NvramBankCandidate;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -317,6 +320,8 @@
+   ExcludedLength = 0;
+   InputsCandidate = MAX_UINTN;
+   UtcCandidate = MAX_UINTN;
++  NvramProxyCandidate = MAX_UINTN;
++  NvramBankCandidate = MAX_UINTN;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+   Children = U32 (Data + *Offset + 4);
+@@ -376,6 +381,14 @@
+           !IsZeroBuffer (Data + *Offset, Length)) { return FALSE; }
+       UtcCandidate = *Offset;
+     }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "nvram-proxy-data") == 0) {
++      if ((NvramProxyCandidate != MAX_UINTN) || (Length != 8192)) { return FALSE; }
++      NvramProxyCandidate = *Offset;
++    }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "nvram-current-bank") == 0) {
++      if ((NvramBankCandidate != MAX_UINTN) || (Length != 4)) { return FALSE; }
++      NvramBankCandidate = *Offset;
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -418,9 +431,17 @@
+     if ((Path != 1) || (*UtcTimeOffset != MAX_UINTN)) { return FALSE; }
+     *UtcTimeOffset = UtcCandidate;
+   }
++  if (NvramProxyCandidate != MAX_UINTN) {
++    if ((Path != 1) || (*NvramProxyOffset != MAX_UINTN)) { return FALSE; }
++    *NvramProxyOffset = NvramProxyCandidate;
++  }
++  if (NvramBankCandidate != MAX_UINTN) {
++    if ((Path != 1) || (*NvramBankOffset != MAX_UINTN)) { return FALSE; }
++    *NvramBankOffset = NvramBankCandidate;
++  }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset, UtcTimeOffset)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset, UtcTimeOffset, NvramProxyOffset, NvramBankOffset)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -461,6 +482,185 @@
+ }
+ 
+ STATIC
++UINT8
++ChrpHeaderChecksum (CONST UINT8 *Hdr)
++{
++  UINT32 Sum;
++  UINTN  Idx;
++
++  Sum = Hdr[0];
++  for (Idx = 2; Idx < 16; Idx++) {
++    Sum += Hdr[Idx];
++  }
++  while (Sum > 0xffU) {
++    Sum = (Sum & 0xffU) + (Sum >> 8);
++  }
++  return (UINT8)Sum;
++}
++
++STATIC
++UINT32
++ChrpAdler32 (CONST UINT8 *Data, UINTN Len)
++{
++  UINT32 S1;
++  UINT32 S2;
++  UINTN  Idx;
++
++  S1 = 1U;
++  S2 = 0U;
++  for (Idx = 0; Idx < Len; Idx++) {
++    S1 += Data[Idx];
++    if (S1 >= 65521U) { S1 -= 65521U; }
++    S2 += S1;
++    if (S2 >= 65521U) { S2 -= 65521U; }
++  }
++  return (S2 << 16) | S1;
++}
++
++STATIC
++BOOLEAN
++ChrpNameMatches (CONST UINT8 *Field, CONST CHAR8 *Expected)
++{
++  UINTN Idx;
++
++  for (Idx = 0; (Expected[Idx] != '\0') && (Idx < 12); Idx++) {
++    if (Field[Idx] != (UINT8)Expected[Idx]) { return FALSE; }
++  }
++  if (Expected[Idx] != '\0') { return FALSE; }
++  for (; Idx < 12; Idx++) {
++    if (Field[Idx] != 0) { return FALSE; }
++  }
++  return TRUE;
++}
++
++STATIC
++BOOLEAN
++ValidChrpNvramBank (CONST UINT8 *Buf, UINTN Len, UINT32 *OutGen)
++{
++  UINTN   Off;
++  UINTN   Parts;
++  BOOLEAN HasCommon;
++  UINT32  HdrBlocks;
++  UINT32  PartBlocks;
++  UINT32  PartBytes;
++
++  if ((Buf == NULL) || (Len != 8192)) { return FALSE; }
++  if (Buf[0] != 0x70U) { return FALSE; }
++  if (ChrpHeaderChecksum (Buf) != Buf[1]) { return FALSE; }
++  HdrBlocks = (UINT32)Buf[2] | ((UINT32)Buf[3] << 8);
++  if ((HdrBlocks != 2U) || !ChrpNameMatches (Buf + 4, "nvram")) { return FALSE; }
++  if (U32 (Buf + 16) != ChrpAdler32 (Buf + 20, Len - 20)) { return FALSE; }
++
++  Off = 0;
++  Parts = 0;
++  HasCommon = FALSE;
++  while (Off < Len) {
++    if ((Len - Off < 16) || (Parts >= 64)) { return FALSE; }
++    if (ChrpHeaderChecksum (Buf + Off) != Buf[Off + 1]) { return FALSE; }
++    PartBlocks = (UINT32)Buf[Off + 2] | ((UINT32)Buf[Off + 3] << 8);
++    PartBytes = PartBlocks * 16U;
++    if ((PartBlocks == 0U) || (PartBytes > Len - Off)) { return FALSE; }
++    if ((Off > 0) && ChrpNameMatches (Buf + Off + 4, "common")) {
++      HasCommon = TRUE;
++    }
++    Off += PartBytes;
++    Parts++;
++  }
++  if ((Off != Len) || !HasCommon) { return FALSE; }
++  if (OutGen != NULL) { *OutGen = U32 (Buf + 20); }
++  return TRUE;
++}
++
++STATIC
++VOID
++LoadPersistedNvram (UINT64 TreeAddress, UINTN ProxyOffset, UINTN BankOffset)
++{
++  STATIC CONST EFI_GUID AppleIscGuid = {
++    0x69646961, 0x6700, 0x11AA,
++    { 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC }
++  };
++  EFI_STATUS                  Status;
++  EFI_HANDLE                  *Handles;
++  UINTN                       Count;
++  UINTN                       Idx;
++  EFI_PARTITION_INFO_PROTOCOL *PartInfo;
++  EFI_BLOCK_IO_PROTOCOL       *BlockIo;
++  UINT8                       *Banks;
++  UINT8                       *Bank0;
++  UINT8                       *Bank1;
++  BOOLEAN                     Valid0;
++  BOOLEAN                     Valid1;
++  UINT32                      Gen0;
++  UINT32                      Gen1;
++  UINT32                      BestBank;
++  UINT32                      BestGen;
++  EFI_LBA                     LastLba;
++
++  if (ProxyOffset == MAX_UINTN) { return; }
++  Handles = NULL;
++  Count = 0;
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status) || (Handles == NULL)) { return; }
++
++  Banks = AllocatePool (8192 * 2);
++  if (Banks == NULL) {
++    FreePool (Handles);
++    return;
++  }
++  Bank0 = Banks;
++  Bank1 = Banks + 8192;
++
++  for (Idx = 0; Idx < Count; Idx++) {
++    Status = gBS->HandleProtocol (Handles[Idx], &gEfiPartitionInfoProtocolGuid, (VOID **)&PartInfo);
++    if (EFI_ERROR (Status) || (PartInfo == NULL) || (PartInfo->Type != PARTITION_TYPE_GPT)) {
++      continue;
++    }
++    if (!CompareGuid (&PartInfo->Info.Gpt.PartitionTypeGUID, &AppleIscGuid)) {
++      continue;
++    }
++    Status = gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
++    if (EFI_ERROR (Status) || (BlockIo == NULL) || (BlockIo->Media == NULL) ||
++        !BlockIo->Media->MediaPresent || (BlockIo->Media->BlockSize != 512) ||
++        (BlockIo->Media->LastBlock < 2047)) {
++      continue;
++    }
++    LastLba = BlockIo->Media->LastBlock;
++    Valid0 = FALSE;
++    Valid1 = FALSE;
++    Gen0 = 0;
++    Gen1 = 0;
++    if (!EFI_ERROR (BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, LastLba - 1087, 8192, Bank0))) {
++      Valid0 = ValidChrpNvramBank (Bank0, 8192, &Gen0);
++    }
++    if (!EFI_ERROR (BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, LastLba - 1071, 8192, Bank1))) {
++      Valid1 = ValidChrpNvramBank (Bank1, 8192, &Gen1);
++    }
++    if (Valid0 || Valid1) {
++      if (Valid1 && (!Valid0 || (Gen1 >= Gen0))) {
++        BestBank = 1;
++        BestGen = Gen1;
++        CopyMem ((VOID *)(UINTN)(TreeAddress + ProxyOffset), Bank1, 8192);
++      } else {
++        BestBank = 0;
++        BestGen = Gen0;
++        CopyMem ((VOID *)(UINTN)(TreeAddress + ProxyOffset), Bank0, 8192);
++      }
++      if (BankOffset != MAX_UINTN) {
++        WriteUnaligned32 ((UINT32 *)(UINTN)(TreeAddress + BankOffset), BestBank);
++      }
++      Print (L"DARWINBOOT: NVRAM loaded bank=%u gen=%u (v0=%u g0=%u v1=%u g1=%u)\n",
++             BestBank, BestGen, Valid0 ? 1U : 0U, Gen0, Valid1 ? 1U : 0U, Gen1);
++    } else {
++      Print (L"DARWINBOOT: NVRAM uninitialized on iSC (using default proxy)\n");
++    }
++    break;
++  }
++
++  FreePool (Banks);
++  FreePool (Handles);
++}
++
++STATIC
+ BOOLEAN
+ ValidTrustCaches (CONST UINT8 *Data, UINTN Size)
+ {
+@@ -911,6 +1111,8 @@
+   UINT64                          Cursor;
+   UINTN                           InputsOffset;
+   UINTN                           UtcTimeOffset;
++  UINTN                           NvramProxyOffset;
++  UINTN                           NvramBankOffset;
+   UINTN                           OutsideOffset;
+   UINTN                           OutsideCapacity;
+   UINTN                           OutsideCount;
+@@ -980,10 +1182,12 @@
+   ExcludedCapacity = 0;
+   InputsOffset = MAX_UINTN;
+   UtcTimeOffset = MAX_UINTN;
++  NvramProxyOffset = MAX_UINTN;
++  NvramBankOffset = MAX_UINTN;
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset, &UtcTimeOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset, &UtcTimeOffset, &NvramProxyOffset, &NvramBankOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -1132,6 +1336,9 @@
+       }
+     }
+   }
++  if (NvramProxyOffset != MAX_UINTN) {
++    LoadPersistedNvram (TreeAddress, NvramProxyOffset, NvramBankOffset);
++  }
+   if (InputsOffset != MAX_UINTN) { LocateInputs (Request, Inputs); }
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -38,6 +38,7 @@
+   gEfiLoadedImageProtocolGuid ## CONSUMES
+   gEfiGraphicsOutputProtocolGuid ## CONSUMES
+   gEfiBlockIoProtocolGuid ## SOMETIMES_CONSUMES
++  gEfiPartitionInfoProtocolGuid ## SOMETIMES_CONSUMES
+ 
+ [Guids]
+   gEfiFileInfoGuid

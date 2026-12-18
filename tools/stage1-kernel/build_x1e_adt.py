@@ -106,7 +106,7 @@ def empty_nvram_proxy():
     struct.pack_into("<I", image, 16, zlib.adler32(image[20:]))
     return [
         ("nvram-bank-size", u32(len(image))),
-        ("nvram-bank-count", u32(1)),
+        ("nvram-bank-count", u32(2)),
         ("nvram-current-bank", u32(0)),
         ("nvram-proxy-data", bytes(image)),
     ]

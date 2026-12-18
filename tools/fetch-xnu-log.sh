@@ -13,7 +13,7 @@ OUT="${1:-xnu-klog-$(date +%Y%m%d-%H%M%S).txt}"
 DISK="${2:-/dev/nvme0n1}"
 : "${X1E_NVME_LOG_RING_LBA:?config/machine.env 未设置 X1E_NVME_LOG_RING_LBA}"
 
-dd if="$DISK" bs=512 skip="$X1E_NVME_LOG_RING_LBA" count=1024 status=none of="$OUT.raw"
+dd if="$DISK" bs=512 skip="$X1E_NVME_LOG_RING_LBA" count=960 status=none of="$OUT.raw"
 python3 - "$OUT.raw" "$OUT" <<'PY'
 import struct, sys
 raw = open(sys.argv[1], "rb").read()
