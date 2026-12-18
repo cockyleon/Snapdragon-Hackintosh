@@ -559,13 +559,16 @@
  unsigned nw_rx_dropped(void) { return rx_drops; }
 --- a/tools/prepare-supplicant.py
 +++ b/tools/prepare-supplicant.py
-@@ -61,6 +61,9 @@
+@@ -61,6 +61,12 @@
          '#include "notify.h"\n#ifdef CONFIG_DRIVER_SHENG\n#include "nw_supplicant_frontend.h"\n#endif')
  replace("wpa_supplicant/notify.c", "\twpas_dbus_signal_sae_password_mismatch(wpa_s);",
          '#ifdef CONFIG_DRIVER_SHENG\n\tnw_supplicant_auth_failed(wpa_s, "WRONG_KEY");\n#endif\n\twpas_dbus_signal_sae_password_mismatch(wpa_s);')
 +replace("src/eapol_supp/eapol_supp_sm.h",
 +        "static inline int eapol_sm_get_key(struct eapol_sm *sm, u8 *key, size_t len)\n{\n\treturn -1;\n}",
 +        "static inline int eapol_sm_get_key(struct eapol_sm *sm, u8 *key, size_t len)\n{\n#ifdef CONFIG_DRIVER_SHENG\n\textern int nw_supplicant_get_pmk(u8 *key, size_t len);\n\t(void)sm;\n\treturn nw_supplicant_get_pmk(key, len);\n#else\n\treturn -1;\n#endif\n}")
++replace("src/rsn_supp/pmksa_cache.c",
++        "#if defined(IEEE8021X_EAPOL) && !defined(CONFIG_NO_WPA)",
++        "#if (defined(IEEE8021X_EAPOL) || defined(CONFIG_DRIVER_SHENG)) && !defined(CONFIG_NO_WPA)")
  for name, data in staged.items():
      write_changed(out / name, data)
  for relative, source in {
@@ -626,7 +629,7 @@
      }
      nw_supplicant_request(driver->context, view);
      return;
-@@ -456,23 +482,82 @@
+@@ -456,23 +482,87 @@
        event.assoc_info.req_ies = nw_control_get(view, NW_CONTROL_ATTR_REQUEST_IE, &event.assoc_info.req_ies_len);
        event.assoc_info.freq = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
        wpa_supplicant_event(driver->context, EVENT_ASSOC, &event);
@@ -642,6 +645,7 @@
 +    driver->pmk_ready = 0;
 +    sheng_clear_pending_eapol(driver);
 +    nw_supplicant_clear_external_pmk();
++    nw_supplicant_flush_pmksa(driver->context);
      event.deauth_info.addr = bssid;
      event.deauth_info.reason_code = sheng_value(view, NW_CONTROL_ATTR_REASON, WLAN_REASON_UNSPECIFIED);
      event.deauth_info.locally_generated = sheng_value(view, NW_CONTROL_ATTR_LOCAL_ONLY, 0);
@@ -663,6 +667,7 @@
 +        os_memcpy(driver->pending_eapol_src, bssid, ETH_ALEN);
 +        driver->pending_eapol_len = eapol_len;
 +        driver->pending_eapol_enc = enc;
++        wpa_printf(MSG_INFO, "sheng: 802.1X buffered EAPOL-Key (%zu bytes) waiting for PMK", eapol_len);
 +      }
 +      break;
 +    }
@@ -685,11 +690,13 @@
 +      driver->pmk_ready = 0;
 +      sheng_clear_pending_eapol(driver);
 +      nw_supplicant_clear_external_pmk();
++      nw_supplicant_flush_pmksa(driver->context);
 +      break;
 +    }
 +    if (key_len < 16 || key_len > 64) break;
 +    nw_supplicant_set_external_pmk(driver->context, key, key_len, bssid);
 +    driver->pmk_ready = 1;
++    wpa_printf(MSG_INFO, "sheng: 802.1X PMK ready (%zu bytes, buffered=%zu)", key_len, driver->pending_eapol_len);
 +    if (driver->enterprise_mode)
 +      nw_supplicant_extend_auth_timeout(driver->context, 15);
 +    if (driver->pending_eapol_data) {
@@ -706,6 +713,7 @@
 +      event.eapol_rx.data_len = data_len;
 +      event.eapol_rx.encrypted = enc_copy;
 +      event.eapol_rx.link_id = -1;
++      wpa_printf(MSG_INFO, "sheng: 802.1X replaying buffered EAPOL-Key (%zu bytes)", data_len);
 +      wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &event);
 +      bin_clear_free(data_copy, data_len);
 +    }
@@ -748,7 +756,7 @@
  #ifdef CONFIG_SAE
  #include "common/sae.h"
  #endif
-@@ -14,6 +15,44 @@
+@@ -14,6 +15,51 @@
  extern void nw_sheng_report_auth_failure(void *priv);
  extern void nw_sheng_report_request_failure(void *priv, unsigned operation, int status);
  
@@ -759,6 +767,13 @@
 +{
 +  forced_memzero(external_pmk, sizeof(external_pmk));
 +  external_pmk_len = 0;
++}
++
++void nw_supplicant_flush_pmksa(void *context)
++{
++  struct wpa_supplicant *supplicant = context;
++  if (supplicant && supplicant->wpa)
++    wpa_sm_pmksa_cache_flush(supplicant->wpa, NULL);
 +}
 +
 +void nw_supplicant_set_external_pmk(void *context, const uint8_t *pmk, size_t len, const uint8_t *bssid)
@@ -793,7 +808,7 @@
  static int command(struct wpa_supplicant *supplicant, char *text, int network_id)
  {
    size_t length = 0;
-@@ -46,9 +85,14 @@
+@@ -46,9 +92,15 @@
    const u8 *password = nw_control_get(event, NW_CONTROL_ATTR_PASSWORD, &password_length);
    size_t bssid_length;
    const u8 *bssid = nw_control_get(event, NW_CONTROL_ATTR_BSSID, &bssid_length);
@@ -806,10 +821,11 @@
 +      (enterprise && password_length) ||
        (bssid && (bssid_length != ETH_ALEN || is_zero_ether_addr(bssid) || is_multicast_ether_addr(bssid)))) return -1;
 +  nw_supplicant_clear_external_pmk();
++  nw_supplicant_flush_pmksa(supplicant);
    int hex_pmk = 0;
    if (password_length == 64) {
      u8 psk[32];
-@@ -72,7 +116,27 @@
+@@ -72,7 +124,27 @@
      if (command(supplicant, text, 0)) goto fail;
    }
    const char *key_mgmt = "NONE";
@@ -838,7 +854,7 @@
  #ifdef CONFIG_SAE
      key_mgmt = "SAE";
  #else
-@@ -91,7 +155,24 @@
+@@ -91,7 +163,24 @@
    }
    os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt %s", id, key_mgmt);
    if (command(supplicant, text, 0)) goto fail;
@@ -864,21 +880,23 @@
      char encoded[4 * 64 + 1];
      int result = 0;
      if (password_length == 64 && hex_pmk) {
-@@ -139,6 +220,7 @@
+@@ -139,6 +228,8 @@
    switch (event->header.operation) {
    case NW_CONTROL_JOIN_REQUEST: result = join(supplicant, event); break;
    case NW_CONTROL_DISCONNECT_REQUEST:
 +    nw_supplicant_clear_external_pmk();
++    nw_supplicant_flush_pmksa(supplicant);
      /* CoreWiFi/airportd owns network selection; clear the active profile too so
       * wpa_supplicant never runs autonomous full-band scan retries in standby. */
      result = (fixed_command(supplicant, "DISCONNECT") ||
-@@ -167,10 +249,12 @@
+@@ -167,10 +258,13 @@
    }
    case NW_CONTROL_POWER_REQUEST: {
      uint32_t state;
 -    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state))
 +    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state)) {
 +      nw_supplicant_clear_external_pmk();
++      nw_supplicant_flush_pmksa(supplicant);
        // Radio power does not select a network. Settings/wifid owns selection.
        result = (fixed_command(supplicant, "DISCONNECT") ||
                  fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
@@ -888,12 +906,13 @@
    }
 --- a/userspace/nw_supplicant_frontend.h
 +++ b/userspace/nw_supplicant_frontend.h
-@@ -6,4 +6,8 @@
+@@ -6,4 +6,9 @@
  void nw_supplicant_auth_failed(void *context, const char *reason);
  int nw_supplicant_sae_confirm_pending(void *context, const uint8_t *bssid);
  void nw_supplicant_sae_confirm_check(void *context, int was_pending);
 +void nw_supplicant_set_external_pmk(void *context, const uint8_t *pmk, size_t len, const uint8_t *bssid);
 +void nw_supplicant_clear_external_pmk(void);
++void nw_supplicant_flush_pmksa(void *context);
 +int nw_supplicant_get_pmk(uint8_t *key, size_t len);
 +void nw_supplicant_extend_auth_timeout(void *context, int sec);
  #endif

@@ -39,6 +39,7 @@ struct X1EWifiEthernetOps {
     void (*inputFlush)(void);                            // end of a receive batch
     void (*link)(int up);                                // 802.1X port authorized (1) / link gone (0)
     void (*address)(const uint8_t mac[6]);               // the radio's address; en0 takes it over
+    void (*notify)(uint32_t message);                    // IOGeneralInterest messageClients on en0's controller (e.g. 0xe0000130)
 };
 
 struct X1EAwdlEthernetOps {

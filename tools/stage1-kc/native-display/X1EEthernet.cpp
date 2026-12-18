@@ -594,12 +594,14 @@ class X1EEthernet : public IOEthernetController {
 
     static IOReturn gatedLink(OSObject *owner, void *up, void *, void *, void *);
     static IOReturn gatedAddress(OSObject *owner, void *mac, void *, void *, void *);
+    static IOReturn gatedNotify(OSObject *owner, void *message, void *, void *, void *);
     static IOReturn gatedAwdlLink(OSObject *owner, void *up, void *, void *, void *);
     static void wifiInput(const uint8_t *eth, size_t length);
     static void wifiInputPacket(void *context, size_t length, x1e_wifi_packet_reader reader);
     static void wifiInputFlush();
     static void wifiLink(int up);
     static void wifiAddress(const uint8_t mac[6]);
+    static void wifiNotify(uint32_t message);
     static void awdlLink(int up);
     static ifnet_t awdlIfnet(void);
     static bool awdlMac(uint8_t out[6]);
@@ -995,6 +997,20 @@ void X1EEthernet::wifiAddress(const uint8_t mac[6])
         gEth->getCommandGate()->runAction(gatedAddress, const_cast<uint8_t *>(mac));
 }
 
+IOReturn X1EEthernet::gatedNotify(OSObject *owner, void *message, void *, void *, void *)
+{
+    X1EEthernet *self = static_cast<X1EEthernet *>(owner);
+    const UInt32 msg = static_cast<UInt32>(reinterpret_cast<uintptr_t>(message));
+    self->messageClients(msg);
+    return kIOReturnSuccess;
+}
+
+void X1EEthernet::wifiNotify(uint32_t message)
+{
+    if (gEth && gEth->getCommandGate())
+        gEth->getCommandGate()->runAction(gatedNotify, reinterpret_cast<void *>(static_cast<uintptr_t>(message)));
+}
+
 IOReturn X1EEthernet::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3,
                                            void *p4)
 {
@@ -1005,6 +1021,7 @@ IOReturn X1EEthernet::callPlatformFunction(const OSSymbol *name, bool waitForFun
         ops->inputFlush = wifiInputFlush;
         ops->link = wifiLink;
         ops->address = wifiAddress;
+        ops->notify = wifiNotify;
         gWifiRequest = ops->request;
         gWifiKernelRequest = ops->kernelRequest;
         gWifiOutput = ops->output;

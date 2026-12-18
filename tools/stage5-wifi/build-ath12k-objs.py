@@ -29,6 +29,7 @@ AWDL_UNIT = "src/nw_awdl_bridge.c"
 AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 ENTERPRISE_PATCH = ROOT / "patches/drivers/Ath12kWifi-8021x-enterprise.patch"
+TOPLEVEL_PATCH = ROOT / "patches/drivers/Ath12kWifi-control-toplevel.patch"
 
 resource = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).strip()
 FLAGS = [
@@ -246,36 +247,43 @@ def patch_dp_peer_id_zero():
     p.write_text(s)
 
 
-def patch_8021x_enterprise():
-    # W12: enable 802.1X Enterprise (WPA/WPA2/WPA3-Enterprise) AKMs, split EAPOL 0x888e RX/TX,
-    # external PMK handoff (nw_wifi_set_pmk / NW_CONTROL_PMK_UPDATE), and M1 buffering.
-    if not ENTERPRISE_PATCH.is_file():
+def apply_src_patch(patch_path):
+    if not patch_path.is_file():
         return ""
-    patch_bytes = ENTERPRISE_PATCH.read_bytes()
+    patch_bytes = patch_path.read_bytes()
     digest = hashlib.sha256(patch_bytes).hexdigest()
     forward = subprocess.run(
-        ["patch", "-p1", "--forward", "--batch", "--dry-run", "-i", str(ENTERPRISE_PATCH)],
+        ["patch", "-p1", "--forward", "--batch", "--dry-run", "-i", str(patch_path)],
         cwd=SRC, capture_output=True, text=True,
     )
     if forward.returncode == 0:
         apply_res = subprocess.run(
-            ["patch", "-p1", "--forward", "--batch", "-i", str(ENTERPRISE_PATCH)],
+            ["patch", "-p1", "--forward", "--batch", "-i", str(patch_path)],
             cwd=SRC, capture_output=True, text=True,
         )
         if apply_res.returncode != 0:
-            raise RuntimeError(f"failed to apply {ENTERPRISE_PATCH.name}:\n{apply_res.stdout}\n{apply_res.stderr}")
-        print(f"applied {ENTERPRISE_PATCH.name} to {SRC}")
+            raise RuntimeError(f"failed to apply {patch_path.name}:\n{apply_res.stdout}\n{apply_res.stderr}")
+        print(f"applied {patch_path.name} to {SRC}")
         return digest
     reverse = subprocess.run(
-        ["patch", "-p1", "--reverse", "--batch", "--dry-run", "-i", str(ENTERPRISE_PATCH)],
+        ["patch", "-p1", "--reverse", "--batch", "--dry-run", "-i", str(patch_path)],
         cwd=SRC, capture_output=True, text=True,
     )
     if reverse.returncode == 0:
         return digest
     raise RuntimeError(
-        f"{ENTERPRISE_PATCH.name} neither applies cleanly nor appears already applied to {SRC}:\n"
+        f"{patch_path.name} neither applies cleanly nor appears already applied to {SRC}:\n"
         f"{forward.stdout}\n{forward.stderr}"
     )
+
+
+def patch_8021x_enterprise():
+    # W12: enable 802.1X Enterprise (WPA/WPA2/WPA3-Enterprise) AKMs, split EAPOL 0x888e RX/TX,
+    # external PMK handoff (nw_wifi_set_pmk / NW_CONTROL_PMK_UPDATE), and M1 buffering.
+    # W13: keep control_work (disconnect -> dev_close) top-level only so cancel_work_sync never nests.
+    d1 = apply_src_patch(ENTERPRISE_PATCH)
+    d2 = apply_src_patch(TOPLEVEL_PATCH)
+    return hashlib.sha256(f"{d1}:{d2}".encode()).hexdigest() if (d1 or d2) else ""
 
 
 def bridge_signature(source, extra):

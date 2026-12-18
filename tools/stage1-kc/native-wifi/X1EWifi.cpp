@@ -1528,7 +1528,8 @@ void worker(void *, wait_result_t)
     nw_wifi_tx_queue_configure(gTxQueueMax, static_cast<size_t>(gTxQueueKb) << 10);
     xlog("tx queue configured: max=%u packets / %u KiB\n", gTxQueueMax, gTxQueueKb);
     msiAttach();
-    nw_wifi_power(1);
+    // Defer initial nw_wifi_power(1) until ath12k registers primary (st.channels > 0) so an early -ENODEV
+    // does not leave radio.enabled=false while ready() sets NW_STA_IDLE and stalls boot AutoJoin with ENETDOWN.
     bsdServicesStart();
     x1e_a80211_init();
     ethAttach();
@@ -1541,7 +1542,7 @@ void worker(void *, wait_result_t)
     joinLoad();
     uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0;
     unsigned scans = 0, joinRounds = 0;
-    bool radioOn = false, sawSupplicant = false, awdlRadioSynced = false;
+    bool radioOn = false, bootPowerSent = false, sawSupplicant = false, awdlRadioSynced = false;
     uint32_t lastState = 0xffffffffu;
     uint64_t sliceStarted = nowNs(), windowStarted = sliceStarted;
     uint64_t activeNs = 0, longestStepNs = 0, rounds = 0, yields = 0;
@@ -1600,8 +1601,14 @@ void worker(void *, wait_result_t)
             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
             lastState = st.state;
         }
-        if (!radioOn && st.state != NW_STA_OFF && st.state != 0xffffffffu) {
-            // Firmware/radio is already online (e.g. brought up by initial nw_wifi_power(1) or airportd);
+        if (!bootPowerSent && st.channels > 0) {
+            bootPowerSent = true;
+            nw_wifi_power(1);
+            nextScan = now + 1000;
+        }
+        if (!radioOn && bootPowerSent && !nw_wifi_teardown_pending() &&
+            st.channels > 0 && st.state != NW_STA_OFF && st.state != 0xffffffffu) {
+            // Firmware/radio is genuinely online (primary registered and nw_wifi_power(1) applied);
             // notify Apple80211 and awdl0 immediately so early-boot wifip2pd does not cache "no Wi-Fi".
             radioOn = true;
             x1e_a80211_driver_available();
@@ -1620,21 +1627,15 @@ void worker(void *, wait_result_t)
             sawSupplicant = supplicant;
             nextJoin = now + 3000; // give it time to send INFO and settle
         }
-        if (!radioOn && now >= nextScan && scans < 30) {
-            // Radio-on handshake from W4i: the first nw_wifi_power(1) can run before ath12k registered the device.
-            int s = nw_wifi_scan(nullptr, 0);
-            if (s == 0) {
-                radioOn = true;
-                x1e_a80211_driver_available();
-            }
-            xlog("radio check (scan request) -> %d\n", s);
-            scans++;
-            nextScan = now + (s == 0 ? 1000 : 3000);
-            if (s == -100) {
-                xlog("radio is off (last err %d); requesting radio on again\n", nw_wifi_stats.last_err);
+        if (!radioOn && bootPowerSent && !nw_wifi_teardown_pending() && now >= nextScan && scans < 30) {
+            // Retry radio-on if an earlier nw_wifi_power(1) raced with bring-up, without launching
+            // an unsolicited 100-channel full scan that would block airportd's boot AutoJoin.
+            if (st.state == NW_STA_OFF) {
+                xlog("radio still off (last err %d); requesting radio on again (%u)\n", nw_wifi_stats.last_err, scans + 1);
                 nw_wifi_power(1);
-                nextScan = now + 2000;
             }
+            scans++;
+            nextScan = now + 1000;
         } else if (gSelfScan && radioOn && now >= nextScan && scans < 30 && !supplicant) {
             // W4j board client, only with x1e-wifi-selfscan=1.
             if (!gSession) {
@@ -1735,6 +1736,11 @@ extern "C" void x1e_wifi_en0_link(int up)
 {
     if (gEthAttached)
         gEth.link(up);
+}
+extern "C" void x1e_wifi_en0_notify(uint32_t message)
+{
+    if (gEthAttached && gEth.notify)
+        gEth.notify(message);
 }
 
 class X1EWifi : public IOService {

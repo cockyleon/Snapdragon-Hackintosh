@@ -49,6 +49,7 @@ static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the 
 extern "C" void x1e_wifi_wake(void);
 extern "C" void x1e_wifi_log(const char *line);
 extern "C" void x1e_wifi_en0_link(int up);
+extern "C" void x1e_wifi_en0_notify(uint32_t message);
 // IOKit's private event post (com.apple.kpi.unsupported): kev_msg_post refuses Apple's vendor code.
 extern "C" int x1e_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 
@@ -173,8 +174,8 @@ constexpr uint32_t kCipherPmk = 6u;
 constexpr uint32_t kCipherPmksa = 7u;
 constexpr uint32_t kCipherMsk = 9u;
 constexpr uint32_t kCipherPwd = 10u;
-constexpr uint32_t kAuthUpperWpa = 0x0002u;
-constexpr uint32_t kAuthUpperWpa2 = 0x0008u;
+constexpr uint32_t kAuthUpperWpa = 0x0001u;
+constexpr uint32_t kAuthUpperWpa2 = 0x0004u;
 constexpr uint32_t kAuthUpperWpa2Psk = 0x0010u;
 constexpr uint32_t kAuthUpperLeap = 0x0020u;
 constexpr uint32_t kAuthUpper8021x = 0x0040u;
@@ -1570,6 +1571,8 @@ extern "C" void x1e_a80211_connect_done(int result)
         // Notify airportd/configd that the RSN 4-way handshake has finished without bouncing en0.
         log("a80211: 802.1X 4-way handshake complete\n");
         post_event(kEvRsnHandshakeDone, nullptr, 0);
+        // Wake macOS eapolclient (listens on en0's parent IOService IOGeneralInterest for kIOMessageServicePropertyChange).
+        x1e_wifi_en0_notify(0xe0000130u);
         link_signal(snapshot.signal_dbm);
         return;
     }
