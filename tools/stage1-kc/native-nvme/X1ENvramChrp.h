@@ -251,15 +251,16 @@ public:
                 ++errors_;
                 return -2;
             }
-            uint8_t tmp[kX1ENvramBankBytes];
-            const int rc = ops_.readBank(ops_.ctx, b, tmp, kX1ENvramBankBytes);
+            // Read directly into heap-backed banks_[b] (caller holds X1ENVRAMController::lock_,
+            // and loaded_[b] is false) to avoid placing an 8 KiB buffer on the 16 KiB kernel stack.
+            const int rc = ops_.readBank(ops_.ctx, b, banks_[b], kX1ENvramBankBytes);
             if (rc != 0) {
+                memset(banks_[b], 0, kX1ENvramBankBytes);
                 ++errors_;
                 return rc;
             }
             uint32_t gen = 0u;
-            if (validateChrpBank(tmp, kX1ENvramBankBytes, &gen)) {
-                memcpy(banks_[b], tmp, kX1ENvramBankBytes);
+            if (validateChrpBank(banks_[b], kX1ENvramBankBytes, &gen)) {
                 if (gen > lastGen_) {
                     lastGen_ = gen;
                 }

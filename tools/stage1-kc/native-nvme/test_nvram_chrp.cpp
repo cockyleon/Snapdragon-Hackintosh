@@ -182,7 +182,19 @@ int main()
     assert(!ctrl2.isDirty(0u));
     assert(x1e_nvram::pickBestBank(disk.banks[0], disk.banks[1], &gen) == 0 && gen == 6u);
 
-    // 7. Bounds guards
+    // 7. Read failure clears buffer, leaves bank unloaded, and recovers on retry
+    x1e_nvram::BankControllerCore ctrl3{};
+    ctrl3.init({&disk, mockRead, mockWrite});
+    disk.failRead = -3;
+    assert(ctrl3.select(0u) == 0);
+    assert(ctrl3.read(0u, hdr32, sizeof(hdr32)) == -3);
+    assert(ctrl3.errors() == 1u);
+    disk.failRead = 0;
+    assert(ctrl3.read(0u, hdr32, sizeof(hdr32)) == 0);
+    assert(hdr32[0] == 0x70u);
+    assert(x1e_nvram::readLe32(hdr32 + 20u) == 6u);
+
+    // 8. Bounds guards
     assert(ctrl2.select(2u) != 0);
     assert(ctrl2.read(kX1ENvramBankBytes - 4u, hdr32, 8u) != 0);
     assert(ctrl2.write(kX1ENvramBankBytes - 4u, hdr32, 8u) != 0);

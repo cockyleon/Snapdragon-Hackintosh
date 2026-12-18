@@ -1870,10 +1870,14 @@ ifconfig en0
 ## 二十七、2026-12-18 第十六轮 NVRAM 跨重启持久化、Hexagon CDSP NPU 并发修复与 NativeMetal `91d38c1` 验收清单
 
 ### 1. 本轮产物与校验值
-- **EFI + KC + ADT**（已部署至 `/boot`，未改 `BootOrder`）：
-  - `DarwinBoot.efi`：合入 `patches/efi/darwinboot-zzz-nvram-load.patch`（启动期校验并载入 iSC 2×8 KiB A/B CHRP NVRAM 最高 generation 银行）；
-  - `kc-x1e.macho`（`85.66 MiB`, `108 fileset entries`, 0 vtable problems）：含 `X1ENVRAMController : public IONVRAMController`（`debug.x1e_nvram_status`）与 `X1ECdspNpu` 6 项并发/RPC/缓存修复；
-  - `kc-x1e.macho.adt`（`20,376 B`, `verify_stage1.py` 全绿）：`nvram-bank-count=2`。
+- **22:16 开机卡死修复附记（已重编并重新部署至 `/boot`）**：
+  - **故障现场**：22:16 实机引导屏幕停在 `[x1e-bt] B0 TLMM gpio57 UART14_RTS`，但 iSC 日志环（`xnu-klog-hang-20261218.txt`）显示内核已运行至 `[x1e-nvme] X1ENVMeBlock ready` 后立即 panic（末尾 `NNNN`）。
+  - **根因与修复**：`43c727e` 在 `tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp` 误用 `SYSCTL_PROC` 定义 `debug.x1e_nvram_status`（`XNU_KERNEL_PRIVATE` 下附加 `CTLFLAG_PERMANENT`），触发 `sysctl_register_oid()` 硬 Panic；已改为 `SYSCTL_OID_MANUAL`（`CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED`），并消除 `X1ENvramChrp.h` `BankControllerCore::read()` 的 8 KiB 内核栈缓冲（改为直读堆缓冲 `banks_[b]`，栈帧 96 B）。GCC/Clang ASan+UBSan 单测（含新增读失败恢复断言）与 S2Idle 单测全绿，含 `0b57dac` S2Idle 的内核与 KC 已重编并经 `verify_stage1.py` 校验通过。
+- **EFI + KC + ADT**（已部署至 `/boot`，SHA-256 校验通过，未改 `BootOrder`）：
+  - `DarwinBoot.efi`（`31f7a822...`）：合入 `patches/efi/darwinboot-zzz-nvram-load.patch`（启动期校验并载入 iSC 2×8 KiB A/B CHRP NVRAM 最高 generation 银行）；
+  - `kc-x1e.macho`（`85.66 MiB`, SHA-256 `41345d090bb9a368fdbb8bad4f4963152f25d46051aed8c349f6857ff515012f`, 0 vtable problems）：含 `0b57dac` 分阶段 S2Idle 内核、修复后的 `X1ENVRAMController : public IONVRAMController`（`SYSCTL_OID_MANUAL` + 0 栈缓冲）与 `X1ECdspNpu` 6 项并发/RPC/缓存修复；
+  - `kc-x1e.macho.adt`（`20,376 B`, SHA-256 `444d93fa0a2580a6bb633774671e441c10d9a00023b28ddb6db34201fd126561`, `verify_stage1.py` 全绿）：`nvram-bank-count=2`；
+  - `kc-x1e.macho.gpuaddon`（SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`）。
 - **macOS 盘 CDSP NPU 用户态二进制（已直接安装）**：
   - `/usr/local/lib/libcdsprpc.dylib`：SHA-256 `4c109047793299b1dcf1461bc7171f90770d4944806d28cc3902de1f5ca06349`
   - `/usr/local/bin/x1e-npud`：SHA-256 `a4f29766560eaad3a305ea6c864452a020e8e38bac816be616820dd429568137`

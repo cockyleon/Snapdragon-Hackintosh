@@ -340,10 +340,13 @@ x1eNvramStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     return sysctl_io_string(req, buf, sizeof(buf), 0, nullptr);
 }
 
-SYSCTL_PROC(_debug, OID_AUTO, x1e_nvram_status,
-            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_NOAUTO,
-            nullptr, 0, x1eNvramStatusSysctl, "A",
-            "X1E persistent CHRP NVRAM controller status");
+// SYSCTL_OID_MANUAL sets CTLFLAG_OID2 without CTLFLAG_PERMANENT (native kexts compile
+// with XNU_KERNEL_PRIVATE, where SYSCTL_PROC expands to CTLFLAG_PERMANENT + __DATA_CONST
+// and sysctl_register_oid() panics with "Use sysctl_register_oid_early to register permanent nodes").
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvram_status,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eNvramStatusSysctl, "A",
+                  "X1E persistent CHRP NVRAM controller status");
 
 static bool gX1ENvramSysctlRegistered = false;
 
