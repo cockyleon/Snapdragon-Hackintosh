@@ -326,25 +326,27 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **上游路线（`sqlsec/Snapdragon-Hackintosh#1`，2026-12-16）**：上游明确走 `0038-x1e-s2idle-system-sleep.patch` S2Idle 路线（含睡眠入口、唤醒原因记录、GPIO 92 盖子信号、CPU/GPU/输入恢复回调及 `bf82e68` 唤醒后重下发 80% 充电上限），但上游同样停留在 `sleep_enable=0` 默认关闭阶段。
 - **策略（2026-12-18）**：暂不修改 `0038`，等待上游 Issue #1 推进后再同步验证。
 
-### 9. 上游 Hexagon CDSP NPU（🧪 CDSP 56 ms 拉起 + `libc++` 加载通过，待对齐同版本 `fastrpc_shell_unsigned_3`）
+### 9. 上游 Hexagon CDSP NPU（🧪 User PD 已 30 ms 拉起，卡在反向 RPC 缺 `apps_mem`）
 
 - **第九轮实测（2026-12-18）**：`X1ECdspNpu` / `H11ANEIn`（16 core）/ `ANEDriver` 全部上线；`debug.x1e_cdsp_pas=2` **56 ms 一次性拉起 CDSP**（`st=11`, `glinkUp=1`, `rootPdStage=5`, `invOk=8`, `invErr=0`）；macOS 侧已零报错编出并安装 `/usr/local/lib/libcdsprpc.dylib`、`/usr/local/bin/x1e-npud`、带 entitlements 签名版 `/usr/local/libexec/x1e-aned` 与 `x1e_npu_bench`。当时因缺少 4 个高通 DSP 文件导致 `x1e_npu_bench` 报 `rc=-2`（`miss="libc++.so.1"`）。
-- **第十轮实测（2026-12-18）**：Linux 侧补齐 4 个 Hexagon ELF 至 `/usr/local/lib/dsp/` 后，macOS 实测 Root PD 已成功加载 `libc++.so.1` 与 `libc++abi.so.1`（`opensOk=2`, `last="libc++abi.so.1"`），但 `x1e_npu_open(unsigned=1)` 在 `INIT_CREATE_ATTR` 返回 **`dsp=0x8000054f`（`AEE_EQURTBADASID`）**（GLINK 与 SMMU 均无故障，`invOk=15, invErr=0, fsr=0x400`）。核对二进制版本串定位实锤根因：当前固件 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/qccdsp8380.mbn` 为 **`CDSP.HT.2.9.c1-00075-HAMOA-1`**（2025-09-05，与上游 `fwMode=1` 一致），而提取到的 `fastrpc_shell_unsigned_3` / `fastrpc_shell_3` 为出厂早期 **`CDSP.HT.2.9.c2-00033-HAMOA-1`**（2024-04-12），两者分支与版本跨度 17 个月导致 QuRT 拒绝创建 User PD。下一轮回 Linux 按 `VERIFY-DEV.md` 第二十章全局扫描 Windows `DriverStore` 对齐同版本 `fastrpc_shell_unsigned_3` 后即可重跑 `x1e_npu_bench`。
+- **第十轮实测（2026-12-18）**：Linux 侧补齐 4 个 Hexagon ELF 至 `/usr/local/lib/dsp/` 后，macOS 实测 Root PD 已成功加载 `libc++.so.1` 与 `libc++abi.so.1`（`opensOk=2`, `last="libc++abi.so.1"`），但因固件 `c1-00075` 与 shell `c2-00033` 分支错配，`INIT_CREATE_ATTR` 报 `dsp=0x8000054f`（`AEE_EQURTBADASID`）。
+- **第十一轮实测（2026-12-18）**：Linux 侧将 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf,cdspr.jsn}` 统一对齐为同源 **`CDSP.HT.2.9.c2-00033-HAMOA-1`**（保留 `.00075.bak`）后，macOS 实测 `debug.x1e_cdsp_pas=2` 57 ms 拉起，**`x1e_npu_open(unsigned=1)` 首次成功（`rc=0 in 30.40–32.37 ms`，`cb=2, bank=68, sid=0xc02`）**，`0x8000054f` 彻底消失；但 `module_open(libx1e_npu_skel.so)` 在 `apps_std` 成功打开 `.so` 后，`rtld` 发起反向 RPC `remotectl_open("apps_mem")` 时被 `X1EFastRpcCore.c`（仅处理 `"apps_std"`）返回 `0x5`（`AEE_EUNSUPPORTED`），导致 `err="mmap hdrs failed (0x1000 B) at 0x0"`。此外两次 `INIT_RELEASE` 约 28 秒后出现一次无 panic 报告的硬复位（待结合 `fetch-xnu-log.sh` 排查是否由 `c2-00033` 固件或 USB Hub 报错循环触发）。下一轮按 `VERIFY-DEV.md` 第二十一章补齐 `apps_mem` 反向 RPC 并排查 `c1-00075` 同源 shell / 硬复位原因。
 
 ### 10. AppleSMC 电池健康「最大容量」显示 `—` 与「建议维修」（✅ 2026-12-18 第十轮实机完全毕业）
 
 - **根因（双层定位）**：① `build_x1e_adt.py` 的 `empty_nvram_proxy()` 原先缺少 2048 B CHRP v1 `system` 分区（`6a75abb` 补齐）；② `ArmDTPlatform::excludeList()` 原返回空表 `"()"`，导致 `IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 后新建空壳 `IOPlatformDevice` 遮蔽 `IODeviceTree:/options` 上的 `IODTNVRAM`，使所有 NVRAM 写入落入基类 `IORegistryEntry::setProperties()` 返回 `kIOReturnUnsupported`（`0xe00002c7`）。
 - **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`（跨重启持久化 `IONVRAMController` 另行按需跟进）。
 
-### 11. 802.1X 企业网 Wi-Fi（⏳ 待修复）
+### 11. 802.1X 企业网 Wi-Fi（🧪 EAP-PEAP 认证已全线跑通，定位最后 2 行权限卡点）
 
-- **现状**：当前 `dev` 基线尚未修复 802.1X（EAP）企业 Wi-Fi 连接。
-- **既有线索**：旧基线归档分支 `archive/dev-a28483e` 中保留有此前的 Wi-Fi 802.1X 实验提交 `78c1f54`，后续需结合当前 `X1EApple80211` / `X1EEthernet` 代码重新适配、补单测并实机验证（含 EAPOL 收发、PMK/PTK 下发及 `eapolclient` 日志排查）。
+- **第十一轮实测（2026-12-18）**：Linux 侧移植 802.1X 内核支持并更新 `/usr/local/libexec/x1e-wpa_supplicant` 后，macOS 实测连接企业 802.1X Wi-Fi（5 GHz）已完整跑通关联、EAPOL 帧收发、证书信任与 **EAP-PEAP 认证成功**（`eapolclient: en0 EAP-PEAP: successfully authenticated`）；
+- **唯一卡点（实锤根因）**：macOS 802.1X User Mode 的 `eapolclient` 以当前普通用户（`uid 501`）运行，持有苹果官方 entitlement **`com.apple.wlan.authentication = true`** 但不是 `root`；在 `eapolclient` 认证成功后调用 `IOUC type 3 / APPLE80211_IOC_CIPHER_KEY`（`len=148`）下发 PMK/MSK 时，被 `X1EEthernet.cpp` 中 `X1EWifiUserClient::request()` 的 `if (set && !fAdministrator)` 直接拦截返回 **`0xe00002c1`（`kIOReturnNotPrivileged`）**，导致 4-way handshake 未触发。
+- **修复**：在 `X1EWifiUserClient::initWithTask()` 增加 `copyClientEntitlement(owningTask, "com.apple.wlan.authentication")` 判定，放行持有该 entitlement 的客户端执行 `APPLE80211_IOC_CIPHER_KEY` 等 802.1X `SET` 请求，重链部署即可毕业。
 
-### 12. USB 有线网卡 / 插入网线不识别（⏳ 待排查修复）
+### 12. USB 有线网卡 / 扩展坞不识别（🧪 实锤卡在 USB 3.0 Hub 下游口 EP0 `0xe00002ed` 枚举失败）
 
-- **现状**：通过 USB（或扩展坞）插入网线后 macOS 未识别出有线网络接口。
-- **排查方向**：先在插着网线/USB 网卡的状态下核对 `ioreg -p IOUSB -w0 -l`、`system_profiler SPUSBDataType` 与 `ifconfig -a` / `networksetup -listallhardwareports`，确认是 ① `X1EUsbXhci` 未枚举出网卡设备或端点/alternate setting 传输失败，还是 ② 网卡芯片（如 Realtek RTL8153/RTL8156、ASIX AX88179 等）对应的 macOS 原生 CDC-ECM/NCM 驱动或 DriverKit Dext 未匹配/拉起。
+- **第十一轮实测（2026-12-18）**：接入 VIA Labs USB-C 扩展坞后，`USB3.0 Hub`（`0x2109/0817`，5 Gbps）与 `USB2.0 Hub`（`0x2109/2817`，480 Mbps）已在 `X1EUsbXhci@02000000` 正常枚举；但扩展坞内置网卡所在的 USB 3.0 Hub 4 号下游口（`AppleUSB30HubPort@02240000`）每次请求 `GET_DESCRIPTOR(type=0x01, len=18)` 均返回 **`status 0xe00002ed (transaction error): 0 bytes transferred`**，连续 8 次失败后触发 `persistent enumeration failures` 并循环重试（同时 `AppleUSB20HubPort@02140000` 报 `reset did not enable port`）。
+- **结论与排查方向**：已排除「缺 Realtek/ASIX 驱动或 DriverKit 未匹配」（连 VID/PID 都未读出），根因位于 `X1EUsbXhci` / DWC3 控制器对 **USB 3.0 Hub 级联下游设备（Route String 非 0）** 的 EP0 事务、LPM/U1/U2 或 SMMU 映射配置；下一轮回 Linux 按 `VERIFY-DEV.md` 第二十一章先通过 `lsusb -t` 确认网卡芯片与拓扑，再针对性修复 `X1EUsbXhci.cpp`。
 
 ---
 

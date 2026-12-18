@@ -1486,6 +1486,82 @@ bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/cdsp-npu/ane_syste
 4. **【后续待办 · P2】USB 有线网卡 / 插入网线不识别排查**：
    - USB 插入网线后未识别出有线网卡；后续在接入网卡/扩展坞时采集 `ioreg -p IOUSB -w0 -l`、`system_profiler SPUSBDataType`、`networksetup -listallhardwareports` 及 `X1EUsbXhci` 内核日志，区分是 xHCI 枚举/配置问题还是 USB 网卡驱动（CDC-ECM/NCM / DriverKit Dext）未匹配。
 
+---
+
+## 二十一、2026-12-18 第十一轮 macOS 实机验收结果与第十二轮 Linux 精准修复清单
+
+> **实测环境**：Lenovo Yoga Slim 7x 83ED，macOS 27.3（`26C60`），已部署 Linux 侧第十一轮产物（802.1X 新 KC + 新版 `/usr/local/libexec/x1e-wpa_supplicant` + 对齐后的 `CDSP.HT.2.9.c2-00033-HAMOA-1` 固件）；电池健康、GPU、ADSP 音频、HID、`X1EEAN` 回归全部正常无退化。
+
+### 1. 第十一轮三项实测结论与精确根因
+
+| 测项 | 实机进展 | 精确根因与关键日志证据 |
+|---|---|---|
+| **① 802.1X 企业网 Wi-Fi** | **🧪 95% 打通（EAP-PEAP 认证成功）** | `a80211_log` 确认新 KC 生效（`enterprise 1 flags 0x1`、`802.1X association complete; bringing en0 up for eapolclient`）；`eapolclient`（User Mode `uid 501 gid 20`）完整跑通证书校验与 EAP-PEAP 认证（`en0 EAP-PEAP: successfully authenticated`）。<br>**唯一卡点**：认证成功后 `eapolclient` 调用 `IOUC type 3 / APPLE80211_IOC_CIPHER_KEY`（`len=148`）下发 PMK/MSK，被 `X1EWifiUserClient::request()`（`X1EEthernet.cpp:372`）的 `if (set && !fAdministrator)` 连续 4 次拦截并返回 **`0xe00002c1`（`kIOReturnNotPrivileged`）**（`a80211_log` 未收到 `type 3`），导致 4-way handshake 未触发。已用 `codesign -d --entitlements` 核实 `eapolclient` 持有苹果官方 entitlement **`com.apple.wlan.authentication = true`**。 |
+| **② Hexagon CDSP 45 TOPS NPU** | **🧪 User PD 首次拉起成功（30 ms）** | 固件对齐 `CDSP.HT.2.9.c2-00033-HAMOA-1` 后，`debug.x1e_cdsp_pas=2` 57 ms 拉起（`st=11, glinkUp=1, rootPdStage=5`）；**`x1e_npu_open(unsigned=1)` 首次返回 `rc=0`（30.40–32.37 ms，`cb=2, bank=68, sid=0xc02`）**，上轮 `0x8000054f` 彻底消失。<br>**新卡点（`X1E_NPU_DEBUG=1` 实测）**：`apps_std` 成功打开 `libx1e_npu_skel.so`（`h=1 m=19 rc=0x0`），但 `c2-00033` 的 `rtld` 紧接着调用 `remotectl_open("apps_mem")`（`h=0 m=0`）为 ELF header 映射 `0x1000 B`，而 `X1EFastRpcCore.c:290` 仅处理 `"apps_std"`、对 `"apps_mem"` 直接返回 **`0x5`（`AEE_EUNSUPPORTED`）**，致 `module_open` 报 `rc=-2147482618` / `err="mmap hdrs failed (0x1000 B) at 0x0"`。 |
+| **③ USB 扩展坞有线网卡** | **🧪 实锤卡在 USB 3.0 Hub 下游口枚举** | VIA Labs 扩展坞的 `USB3.0 Hub`（`0x2109/0817`，5 Gbps）与 `USB2.0 Hub`（`0x2109/2817`，480 Mbps）已在 `X1EUsbXhci@02000000` 正常枚举；但内置网卡所在的 USB 3.0 Hub 4 号口（`AppleUSB30HubPort@02240000`）读设备描述符 `GET_DESCRIPTOR(type=0x01, len=18)` 连续 8 次报 **`status 0xe00002ed (transaction error): 0 bytes transferred`** 并触发 `AppleUSBHostPort::disconnect: persistent enumeration failures` 后每 ~1.2 s 循环重试（`AppleUSB20HubPort@02140000` 同时报 `reset did not enable port`）。**已排除缺 Realtek/ASIX 驱动**（连 VID/PID 均未读出），根因在 `X1EUsbXhci` / DWC3 对 SuperSpeed Hub 级联下游设备（Route String 非 0）的 EP0 事务或端口配置。 |
+| **④ 无 panic 硬复位（`13:50:11`–`13:50:52`）** | **⚠️ 待复核** | `/Library/Logs/DiagnosticReports/` 无 panic 文件；最后落盘日志停在 `13:50:10.919`（`AppleUSB30HubPort@02240000` 枚举报错循环期间，距两次 `c2-00033` `x1e_npu_bench` `INIT_RELEASE` 后约 28 秒）。暂列两个直接嫌疑：① 老版 `c2-00033` CDSP 固件异常触发硬复位；② USB 3.0 Hub 4 号口高频枚举失败/销毁循环。 |
+
+---
+
+### 2. 第十二轮回 Linux 精准修复清单（按优先级执行）
+
+0. **【同步仓库 · 切勿覆盖 Linux 未推送提交！】**：
+   - 检测到第十一轮 Linux 侧 802.1X 源码改动尚未 `git push` 至 `origin/dev`（远端此前仍在 `d488174`）；切回 Linux 后请先 `git status` 检查本地提交/修改，使用 **`git pull --rebase origin dev`** 合并本文档更新（**严禁 `git reset --hard origin/dev`**），并在本轮修完后一并 `git push origin dev`。
+   - 顺手第一时间执行 `sudo tools/fetch-xnu-log.sh` 留存日志环（如已被 `13:50:52` 新启覆盖，后续若再次复现硬复位则直接切 Linux 抓取）。
+
+1. **【P0 · 802.1X 企业网 Wi-Fi 最后 2 行根治（预计直接毕业）】**：
+   - 修改 `tools/stage1-kc/native-display/X1EEthernet.cpp` 中的 `X1EWifiUserClient`：
+     - 新增成员 `bool fWlanAuth = false;`；
+     - 在 `initWithTask(task_t owningTask, void *securityID, UInt32 type)` 中补充 entitlement 校验：
+       ```cpp
+       if (OSObject *ent = copyClientEntitlement(owningTask, "com.apple.wlan.authentication")) {
+           fWlanAuth = (ent == kOSBooleanTrue);
+           ent->release();
+       }
+       ```
+     - 在 `request()` 中先读出 `reqType`（`input + requestAt + 16`），将权限检查从 `if (set && !fAdministrator)` 调整为允许 `fAdministrator || (fWlanAuth && (reqType == 3 /* kCipherKey */ || reqType == 12 /* kAuthType */))`（或确认 `eapolclient` 是否还发送其他 802.1X `SET` 类型，如需要可直接放行 `fAdministrator || fWlanAuth` 并补充单测）；
+   - 核实并提交第十一轮未推送的 802.1X 代码改动，重编 KC 并部署到 ESP。
+
+2. **【P1 · Hexagon CDSP NPU 补齐 `apps_mem` 反向 RPC + 核查硬复位与 `c1-00075` shell】**：
+   - 在 `tools/stage1-kc/native-display/X1EFastRpcCore.h/.c` 中扩展反向 RPC 分发器：
+     - `remotectl_open` 新增识别 `"apps_mem"`（分配本地句柄 `FRPC_LOCAL_HANDLE_APPS_MEM = 2u`）；
+     - 新增 `X1EAppsMemOps` 回调并实现 `apps_mem` 方法：`request_map`（method 0）、`request_unmap`（method 1）、`request_map64`（method 2）、`request_unmap64`（method 3）；
+   - 在 `tools/cdsp-npu/libcdsprpc.c` 实现 `apps_mem` 回调：通过现有 `x1e_npu_alloc()` 分配对齐 DMA 缓冲并映射到用户态与 SMMU，再通过 `X1E_CDSP_HANDLE_INIT` + `X1E_CDSP_RMID_INIT_MEM_MAP` / `INIT_MEM_UNMAP`（若当前 `X1ECdspUserClient::handleInvoke()` 拦截了 `handle == 1` 或需内核配合构造 `MEM_MAP` 页列表，则同步在 `X1ECdspService.cpp` 补齐 `X1ECdspMethodMemMap` / `MemUnmap` IOCTL 与宿主单测）；
+   - 同步核查 `libx1e_npu_skel.so` 的 ELF `p_align`（当前 `0x10000`，而 `libc++abi.so.1` 为 `0x1000`，可在 `tools/cdsp-npu/build.sh` 加 `-Wl,-z,max-page-size=0x1000` 保持一致）；
+   - 核查刚才 13:50 硬复位是否与老版 `c2-00033` 固件相关，若有渠道/驱动包获取与 `c1-00075`（或上游 `c1-00094`）同源的 `fastrpc_shell_unsigned_3`，优先切回新版固件。
+
+3. **【P1 · USB 扩展坞有线网卡（USB 3.0 Hub 下游口 `0xe00002ed` 枚举失败）排查与修复】**：
+   - 先在 Linux 下插着同一款 VIA Labs 扩展坞（接上网线）采集基线信息：
+     ```bash
+     lsusb -tv
+     lsusb -v -d 2109:0817 | head -n 60
+     # 记录挂在 2109:0817 Port 4 下游网卡的精确 VID:PID、USB 速度、bMaxPacketSize0、LPM/U1/U2 能力及所用 Linux 驱动（r8152 / ax88179_178a / cdc_ncm）
+     ```
+   - 重点排查 `tools/stage1-kc/native-usb/X1EUsbXhci.cpp`（对照 Linux `dwc3` / `xhci-plat` 与 X1E80100 DT）：
+     1. 核查启动期 `[x1e-usb] SMMU: map 0x15000000 failed` 是 unified log 格式化字符串偏移假象，还是 `setupUsbSmmuCoherency()` 在当前 KC 中实际映射失败（用 `fetch-xnu-log.sh` 看原始串口/日志环）；
+     2. 排查 DWC3 控制器对 **Hub 下游设备（Multi-tier SuperSpeed，Route String != 0）** 出现 EP0 Transaction Error（`0xe00002ed`）的常见硬件 quirk：`GUCTL1`（`0xC11C`）、`GUSB3PIPECTL`（`0xC2C0` 中 LPM/U1/U2/LFPS/UX_EXIT_IN_PX）、`GFLADJ`（`0xC630`），以及 `X1EUsbXhci::regWrite32` 中 PORTSC 拦截是否误伤了 Hub 端口配置/LPM 状态；
+     3. 确认 `AppleUSBXHCI` 为 VIA USB 3.0 Hub 配置 `Configure Endpoint` / `Hub` Slot Context（`TTT` / `MTT` / `Number of Ports` / `Hub` bit）时是否受 64-bit 寄存器读写顺序或 DMA 缓存一致性影响。
+
+### 3. 下一轮回 macOS 验收步骤
+```bash
+# 1) 802.1X 企业网 Wi-Fi（连接企业网后检查 eapolclient 不再报 0xe00002c1，且 wpa_supplicant 完成 4-way handshake）
+/usr/bin/log show --last 2m --predicate 'process == "eapolclient" OR process == "x1e-wpa_supplicant"' --style compact | tail -n 40
+sysctl -b debug.x1e_wifi_a80211_log | grep -E "type 3|enterprise|802\.1X" | tail -n 20
+ifconfig en0
+
+# 2) USB 扩展坞有线网卡（确认 02240000 读出真实 VID/PID 且不再报 0xe00002ed，networksetup 出现有线网口）
+ioreg -p IOUSB -w0
+networksetup -listallhardwareports
+/usr/bin/log show --last 2m --predicate 'processID == 0 AND subsystem == "com.apple.usb"' --style compact | tail -n 25
+
+# 3) Hexagon CDSP NPU（重编 libcdsprpc.dylib 并跑完整 x1e_npu_bench）
+cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh"
+bash tools/cdsp-npu/build.sh
+sudo install -o root -g wheel -m 755 build/cdsp-npu/libcdsprpc.dylib /usr/local/lib/libcdsprpc.dylib
+sysctl -w debug.x1e_cdsp_pas=2
+X1E_NPU_DEBUG=1 "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/build/cdsp-npu/x1e_npu_bench"
+```
+
 
 
 
