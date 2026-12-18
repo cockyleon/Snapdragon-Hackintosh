@@ -1749,6 +1749,36 @@ ifconfig en0
   2. **治本排查**：顺手排查 `AppleUSBHostPort` / `AppleUSBHubPort` 在 `Address Device` 后卡在 `CurrentPowerState = 1` 的电源状态机根因（若能治本，Root Port 与 Hub Port 均可自然保持 `kPowerStateOn`）。
   3. **日志可观测性**：自定义 KC kext 在 `log show` 中出现 UUID 格式串错位（`<decode: mismatch>` / `<compose failure [UUID]>`），建议给 `X1EUsbXhci` 增加 `debug.x1e_usb_log` sysctl ring buffer（参考 `X1EApple80211.cpp`）以便非 root 直接读取干净日志。
 
+---
+
+## 二十四、2026-12-18 第十四轮 macOS 实机验收（USB 扩展坞/有线千兆网卡/鼠标 & 802.1X 企业网双线毕业）
+
+> **验收环境与产物核对**：
+> - 机型/系统：Lenovo Yoga Slim 7x 83ED，macOS 27.3（`25.5.0`）；Linux 侧第十四轮代码尚未推至 `origin/dev`（切回 Linux 后请先提交本地源码再用 `git pull --rebase origin dev` 合并本文档，严禁 `reset --hard`）。
+> - 本轮生效产物：
+>   1. **新 KC（`X1EUsbXhci` 通用 `x1e-usb-hub-wake=1` + `debug.x1e_usb_log`）**；
+>   2. **新版 `/usr/local/libexec/x1e-wpa_supplicant`**（`851,072 B`，`Dec 18 18:03`，SHA-256 `509e391c32ace399fa7e870ca8feadd478a30173593ea4bcab95d166795184d3`）。
+
+### 1. 验收结果总览
+
+| 测项 | 实机结论 | 关键实测证据 |
+| :--- | :---: | :--- |
+| **① USB 扩展坞 + 有线千兆网卡 (`en1`) + 鼠标** | **✅ 全线毕业** | • `debug.x1e_usb_log` 干净输出：`hub-wake loc=0x1240000 USB3 port=4 PLS=3 0263.0000 -> 0203.0040 (PLS=0) res=0`（`len=18 -> ret=0 xfer=18`）及 `hub-wake loc=0x1110000 USB2 port=1 0107.0000 -> 0103.0004 res=0`（`len=8/18 -> ret=0`）；<br>• `AppleUSB30HubPort@01240000`：**5 Gbps 枚举 `0bda:8153`（RTL8153）**，`EnumerationFailureCount=0`、`AddressFailureCount=0`、`USB3LinkFailureCount=0`，零 `0xe00002ed`；<br>• `AppleUSBCDCCompositeDevice` + DriverKit `AppleUserECM` / `AppleUserECMData` 正常匹配生成 **`en1`**，插网线后协商 **`1000baseT <full-duplex>` / `1.00 Gbps`**、`link quality: 100 (good)`，跑通有线 802.1X EAP-PEAP 与 DHCP；实测 `Ipkts=1204/Ierrs=0`、`Opkts=452/Oerrs=0`，`en1` 直出 `ping 223.5.5.5` **4/4 零丢包（avg 6.58 ms，5.87–6.97 ms）**；<br>• `Razer Basilisk`（`1532:0064`）经 USB 2.0 Hub Port 1 正常枚举并匹配 `AppleUserUSBHostHIDDevice` / `AppleUserHIDEventDriver`，使用正常。 |
+| **② 802.1X 企业网 Wi-Fi (`en0`)** | **✅ 毕业（UI 正常，首次切换偏慢待可选加速）** | • 反汇编确认 `_nw_supplicant_set_external_pmk` 已传真实 `bssid`（为空依次回退 `+0x140` / `+0x146`），`_wpa_supplicant_get_pmk` 已去除 `sm->eapol == NULL` 跳过分支；<br>• 实测完整链路：`en0: PMKSA-CACHE-ADDED` → `sheng: external PMK installed len=32` → `sheng: 802.1X PMK ready (64 bytes, buffered=0)` → `en0 EAP-PEAP: successfully authenticated` → `WPA: Key negotiation completed [PTK=CCMP GTK=CCMP]` → `CTRL-EVENT-CONNECTED` → `a80211: 802.1X 4-way handshake complete` → DHCP `BOUND`；<br>• 5 GHz CH 56（`5280 MHz`），`tx 400.0 Mbps`（MCS 9, NSS 2, RSSI -53），`en0` 直出 `ping 223.5.5.5` **4/4 零丢包（min 8.47 ms）**，菜单栏 UI 显示正常。 |
+| **③ 全子系统回归** | **✅ 无退化** | 开机零手动开关自动连网（`wifip2pd` 零 `there is no Wi-Fi`）；电池健康 `Condition: Normal` / `Maximum Capacity: 94%` / `Cycle Count: 64`；GPU `preempt=1, slumber entries=1 wakes=1 fail=0`；ADSP 音频 `st=12 readyMs=238, audio st=70 err=0`；蓝牙 `status=2 err=0`；HID `hid_irq=2`；温控 `tsens max=55.0C valid=1, ec_fan=3836`；`X1EEAN fails=0`；摄像头 `allowed=3`。 |
+
+### 2. 802.1X 切换偏慢（~42 s）实机时间线与后续可选优化（P2）
+- **实测时间线（个人热点切至 5 GHz 企业 802.1X）**：
+  1. `18:20:13.69`（`587.198 s`）首次点击企业网 → 3 s 后（`18:20:16.66`）`x1e-wpa_supplicant` 发生一次 `CTRL-EVENT-TERMINATING` 重启，新进程重新扫网未及完成，`eapolclient`/`airportd` 在 10 s 处（`597.306 s`）超时发 `leave request 22`；
+  2. `18:20:24.2`（`597.717 s`）第 2 次尝试，关联耗时 **7.45 s**（`605.172 s` `802.1X association complete`），仅 **28 ms 后（`605.200 s`）** 即踩到 `airportd` join 超时收到 `leave request 22`，并触发 `wpa_supplicant` 将目标 BSSID 加入 **10 s ignore list**；
+  3. `18:20:42.89`（`616.421 s`）第 3 次尝试，`623.797 s`（+7.38 s）关联完成 → `628.950 s`（+5.15 s）完成 EAP-PEAP + PMKSA + 4-way 握手 → `18:21:01` DHCP `BOUND`。
+- **可选优化方向（后续回 Linux 顺手可做）**：
+  1. **定向频点扫描加速**：`X1EApple80211.cpp` 在 `join` 阶段已通过 `find_bss_for_join()` 命中缓存 BSS 频点（如 `5280 MHz`），若将该频点（`freq_list`）传递给 `x1e-wpa_supplicant`，可省去每次关联前 ~7.3 s 的全频段扫描，直接避免踩到 `airportd` 7.5 s join 超时与 10 s ignore list，预计连接耗时可由 ~42 s 压至 **<3 s**；
+  2. **避免切换网络时无谓重启 `x1e-wpa_supplicant`**（排查 `18:20:16.66` 触发重启的来源）；
+  3. **附记**：`State:/Network/Interface/en0/AirPort` 中 `BusyUI` 仍留 `TRUE`（实测顶部菜单栏 UI 显示正常，暂不影响使用）；
+  4. **待测遗留**：第十二轮补齐的 Hexagon CDSP NPU `apps_mem`（需先在 macOS `bash tools/cdsp-npu/build.sh` 并安装新版 `libcdsprpc.dylib` 后跑 `x1e_npu_bench`）尚未在本轮测试，可择机单测。
+
+
 
 
 

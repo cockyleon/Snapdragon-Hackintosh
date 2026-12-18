@@ -341,7 +341,7 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **根因（双层定位）**：① `build_x1e_adt.py` 的 `empty_nvram_proxy()` 原先缺少 2048 B CHRP v1 `system` 分区（`6a75abb` 补齐）；② `ArmDTPlatform::excludeList()` 原返回空表 `"()"`，导致 `IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 后新建空壳 `IOPlatformDevice` 遮蔽 `IODeviceTree:/options` 上的 `IODTNVRAM`，使所有 NVRAM 写入落入基类 `IORegistryEntry::setProperties()` 返回 `kIOReturnUnsupported`（`0xe00002c7`）。
 - **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`（跨重启持久化 `IONVRAMController` 另行按需跟进）。
 
-### 11. 802.1X 企业网 Wi-Fi 与开机/断连稳定性（✅ 开机无网已实机毕业；🧪 802.1X 反汇编抓出 `x1e-wpa_supplicant` 双路径跳过 `_pmksa_cache_add` 漏网，待第十四轮仅重编 supplicant 终验）
+### 11. 802.1X 企业网 Wi-Fi 与开机/断连稳定性（✅ 2026-12-18 第十四轮实机毕业；⚡ 后续可选优化：缩短首次切企业网耗时）
 
 - **第十一轮 Linux 移植与实测（2026-12-18）**：将归档分支 `archive/dev-a28483e` 中的 `78c1f54` 适配至当前含 AWDL 的 `dev` 基线并更新 `/usr/local/libexec/x1e-wpa_supplicant` 后，macOS 实测连接企业 802.1X Wi-Fi（5 GHz）已完整跑通关联、EAPOL 帧收发、证书信任与 **EAP-PEAP 认证成功**；唯一卡点为普通用户态 `eapolclient`（`uid 501`，持有 `com.apple.wlan.authentication = true`）下发 `APPLE80211_IOC_CIPHER_KEY`（`len=148`）被 `X1EWifiUserClient::request()` 拦截返回 `0xe00002c1`（`kIOReturnNotPrivileged`）。
 - **第十二轮实测与第十三轮三项根治（2026-12-18，`34df2c3`）**：
@@ -352,8 +352,11 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
   - **开机无网 ✅ 通过**：冷启动 29.2 s `power set 1 -> 0`、29.3 s 首扫 `42 channels -> 0`（零 `ENETDOWN`）、46.8 s 扫出 39 网、61.5 s 未手动开关 Wi-Fi 自动连上 `AndroidAP_60216`（`stage=4 state=6 bss=40 err=0`）。
   - **`0xe0000130` 与 `AUTH_UPPER` ✅ 实锤对口**：反汇编本机 `eapolclient` 确认 `IOGeneralInterest` 回调（`0x10000fea4`）精准比对 `0xe0000130` 触发 `"4-way handshake complete"`，`AUTH_UPPER` 比对 `0x1/0x4/0x80/0x800/0x8000`（顺注：`kAuthUpperFt8021x` 应为 `0x80` 而非 `0x200`）。
   - **🔴 `x1e-wpa_supplicant` 漏网根因（第十四轮修复，无需重链 KC）**：反汇编已部署 `/usr/local/libexec/x1e-wpa_supplicant`（`ce1bb91e...`）证实两条写入 `_pmksa_cache_add` 的路径全被跳过：① `nw_supplicant_set_external_pmk()` 写死 `wpa_sm_set_pmk(..., NULL, NULL)`（`bssid == NULL`），`_wpa_sm_set_pmk`（`0x10001dce8`）见 `bssid == NULL` 直接跳过 `_pmksa_cache_add`；② 未定义 `CONFIG_IEEE8021X_EAPOL` 使 `_wpa_supplicant_init_eapol`（`0x10006794c`）为空函数、`sm->eapol == NULL`，`_wpa_supplicant_get_pmk`（`0x100020350`）`cbz sm->eapol` 直接跳过 `_nw_supplicant_get_pmk` 与 `_pmksa_cache_add`，M1 带 PMKID KDE 时仍会以 `abort_cached=1` 发 `EAPOL-Start`。修复：传入真实 `bssid`（为空回退 `supplicant->bssid`）给 `wpa_sm_set_pmk()`，并放宽 `wpa_supplicant_get_pmk()` 的 `sm->eapol` 判空后重编替换 `/usr/local/libexec/x1e-wpa_supplicant`。
+- **第十四轮 macOS 实机验收（2026-12-18，✅ 毕业）**：
+  - 部署新版 `/usr/local/libexec/x1e-wpa_supplicant`（`851,072 B`，SHA-256 `509e391c...`），反汇编确认两条路径均已生效；实测连接 5 GHz 企业 802.1X Wi-Fi 完整跑通 `PMKSA-CACHE-ADDED` → `sheng: external PMK installed len=32` → `en0 EAP-PEAP: successfully authenticated` → `WPA: Key negotiation completed [PTK=CCMP GTK=CCMP]` → `a80211: 802.1X 4-way handshake complete` → DHCP `BOUND`（`5280 MHz`, `400.0 Mbps`, `ping 223.5.5.5` 4/4 零丢包），菜单栏 UI 显示正常。
+  - **已知小瑕疵（P2 可选加速）**：从其他网络首次点击切换企业 Wi-Fi 耗时偏慢（~42 s）：① 切换触发 `x1e-wpa_supplicant` 重启一次，叠加每次关联前全频段扫网耗时约 7.3–7.5 s；② 前两次尝试恰好踩到 `airportd` join 超时边沿（第 2 次关联完成 28 ms 后收到 `leave request 22` 并触发 10 s BSSID ignore list），第 3 次一把过；③ `State:/Network/Interface/en0/AirPort` 中 `BusyUI` 仍留 `TRUE`（不影响界面正常显示）。后续可在 `join` 已知缓存频点时向 `wpa_supplicant` 传 `freq_list` 免除 7 s 全扫，预计可压至 <3 s。
 
-### 12. USB 有线网卡 / 扩展坞不识别（🔍 第十三轮对照实验彻底破案：所有外置 Hub 下游口在 `Address Device` 后卡死在挂起态，待第十四轮泛化 `resumePort` / 排查端口电源状态机）
+### 12. USB 有线网卡 / 扩展坞不识别（✅ 2026-12-18 第十四轮实机全线毕业）
 
 - **第十一轮实测（2026-12-18）**：接入 VIA Labs USB-C 扩展坞后，`USB3.0 Hub`（`0x2109/0817`，5 Gbps）与 `USB2.0 Hub`（`0x2109/2817`，480 Mbps）均正常枚举；但内置 Realtek RTL8153（`0bda:8153`）所在的 `AppleUSB30HubPort@02240000` 读设备描述符连续 8 次报 `0xe00002ed (transaction error): 0 bytes transferred`。
 - **第十二轮 Linux 定位与修复（2026-12-18，`74a2e60`）**：
@@ -361,7 +364,10 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **第十三轮 macOS 实测与对照 A/B 破案（2026-12-18）**：
   - **对照实锤（已存 `~/Desktop/usb-round12-diag.txt`）**：① 原口 `usb-host1` 上 `GUCTL1` 已生效（`0x81601808 -> 0x81631808`），但 `AppleUSB30HubPort@02240000` 仍报 `0xe00002ed`；② 换插另一侧 Type-C 口 `usb-host0` 后，`USB2.0 Hub@01100000`（`2109:2817`，480 Mbps）直连枚举成功，但下游**鼠标**（`AppleUSB20HubPort@01110000`）报 `0xe0005000 (pipe stalled) / invalid wMaxPacketSize 0x0000`，**USB 2.0 降级态 RTL8153**（`AppleUSB20HubPort@01140000`）同样报 `0xe00002ed`。彻底排除 RTL8153 芯片、USB 3.0 LPM（U1/U2）与单口 PHY 问题，确认为**所有普通外置 Hub 下游口全灭**。
   - **真根因**：`ioreg` 显示 Root Port（`kPowerStateSuspended = 99%`）及全部 Hub 下游口（`01110000` 98%、`01140000` 91%、`02240000` 91%，`CurrentPowerState = 1`）在 `Address Device` 后全部卡死在挂起态。Root Port 靠 `usbU3GuardianThread` 轮询 `PORTSC` 强行踢回 `U0` 才可用；显示器内置 Hub（`1a86:8091` port 3）此前靠 `X1EUsbTouchDevice::resumePort()`（`X1EUsbXhci.cpp:863-911`）在 `GET_DESCRIPTOR(len=8)` 前清 `PORT_SUSPEND` 才可用，但硬编码限定了 `hasDisplayHub() && speed==1 && port==3 && wLength==8`，导致所有普通 USB 2.0/3.0 Hub 下游设备全部卡死在 `PORT_SUSPEND` / `U3`。
-  - **第十四轮修复计划**：① 泛化 `X1EUsbTouchDevice::resumePort()` 至全部 USB 2.0/3.0 Hub 下游设备（拦截 `GET_DESCRIPTOR` `wLength == 8 || 18`，USB 2.0 清 `PORT_SUSPEND`，USB 3.0 置 `PORT_LINK_STATE = U0`）；② 同步排查 `AppleUSBHostPort` 卡在 `CurrentPowerState = 1` 的治本原因；③ 为 `X1EUsbXhci` 增加 `debug.x1e_usb_log` sysctl ring buffer（绕开 `log show` 中自定义 KC kext 的 UUID 格式串错位）。
+  - **第十四轮修复与实机验收（2026-12-18，✅ 全线毕业）**：
+    - `X1EUsbXhci` 启用通用 `x1e-usb-hub-wake=1` 并新增 `debug.x1e_usb_log` sysctl ring buffer；实测 `hub-wake` 在 USB 3.0 Hub Port 4（`PLS=3 0263.0000 -> 0203.0040 (PLS=0) res=0`, `len=18 -> ret=0 xfer=18`）与 USB 2.0 Hub Port 1（`0107.0000 -> 0103.0004 res=0`, `len=8/18 -> ret=0`）均精准生效，全程零 `0xe00002ed`（`EnumerationFailureCount=0`）。
+    - **Realtek RTL8153（`0bda:8153`）**：5 Gbps 枚举，`AppleUSBCDCCompositeDevice` + DriverKit `AppleUserECM` / `AppleUserECMData` 正常匹配生成 `en1`；插网线后自动协商 **`1000baseT <full-duplex>` / `1.00 Gbps`**、通过有线 802.1X EAP-PEAP 与 DHCP，实测 `Ipkts=1204/Ierrs=0`、`Opkts=452/Oerrs=0`、`ping 223.5.5.5` **4/4 零丢包（avg 6.58 ms）**。
+    - **Razer Basilisk 鼠标（`1532:0064`）**：经同一扩展坞 USB 2.0 Hub 下游口正常枚举并挂载 `AppleUserUSBHostHIDDevice` / `AppleUserHIDEventDriver`，移动/点击正常。
 
 ---
 
