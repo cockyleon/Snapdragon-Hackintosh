@@ -1391,6 +1391,50 @@ sysctl debug.x1e_ane_chipid_hits debug.x1e_ane_trace debug.x1e_cdsp_stats
 # sudo sysctl -w debug.x1e_ane_chipid=0
 ```
 
+---
+
+## 十九、2026-12-18 第九轮实机结果与第十轮 Linux 收尾交付（电池健康 + NPU 运行库）
+
+### 1. 第九轮实机验收结果汇总（开机 36 分钟，零崩溃无退化）
+
+- **GPU（Issue #15）& Metal & 90 Hz 显示**：✅ **通过** — `WindowServer` 满时长 35:30 零崩溃、零 `StaleGeneration`、`slumber fail=0`、`xring hit=46,741`（0 超时）、`X1EDpuUnderrunCount=0`；371 字符长名 Metal Compute 测试返回 `0xCAFEBABE`。
+- **`SnapI2CHID`（PR #17）**：✅ **全线上线** — 键盘 / 触控板 / 触控屏 / ALS 均正常，`debug.x1e_hid_irq=2`（待人工顺手划触控板连按 10 次 `Caps Lock` 复核）。
+- **全子系统回归**：✅ **全部正常** — 蓝牙（`BCM_4355` 35m20s 零重启）、Wi-Fi / AWDL（5 GHz `ch 149`）、摄像头（`X1E FaceTime HD Camera`）、音频 / ADSP（`st=12 readyMs=241`）、iCloud / `X1EEAN`（`fails=0`）、`AppleSMC`（`8452/9067`, `CycleCount=64`）。
+- **Hexagon CDSP NPU**：⚠️ **90% 打通** — `debug.x1e_cdsp_pas=2` **56 ms 一次性拉起**（`st=11`, `glinkUp=1`, `rootPdStage=5`, `invOk=8`, `invErr=0`），macOS 侧已编译安装 `libcdsprpc.dylib` / `x1e-npud` / 签名版 `x1e-aned` / `x1e_npu_bench`；因 macOS 27 移除 `mount_ntfs` 缺本机同源 4 个高通 DSP 文件导致 `x1e_npu_bench` 报 `rc=-2`（`miss="libc++.so.1"`）。
+- **电池健康 NVRAM**：❌ **`.adt` 生效，命中第二层根因** — `IODTNVRAM` 已建出 `options-system`（`SystemUsed=11`），但 `sudo nvram` 写任何键均返回 `kIOReturnUnsupported`（`0xe00002c7`），`powerd` 归并报 `0xe00002ca`。
+
+### 2. 第十轮 Linux 根因修复与交付
+
+1. **电池健康 1 行根治（`patches/drivers/ArmDTPlatform-z-nvram-options.patch`）**：
+   - 核对 XNU `iokit/Kernel/IONVRAM.cpp` 与 `IOPlatformExpert.cpp` 实锤：`IODTNVRAM::setProperties()` 写内存字典不检查 `_nvramController` 也不返回 `kIOReturnUnsupported`；真正返回 `kIOReturnUnsupported` 的是基类 `IORegistryEntry::setProperties()`——因 `ArmDTPlatform::excludeList()` 返回 `"()"`，`IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 之后 12 行执行 `createNubs()` 时为 `/options` 新建了空壳 `IOPlatformDevice` nub 遮蔽了 `IODeviceTree:/options` 上的 `IODTNVRAM`。
+   - 将 `ArmDTPlatform::excludeList()` 改为返回 **`"('options')"`**，全量重链 `kernel-x1e-kc.macho` 与 `kc-x1e.macho`（反汇编确认 `__ZN13ArmDTPlatform11excludeListEv` 返回 `"('options')"`，`ALL STAGE 1 OFFLINE CHECKS PASSED`，0 problem slots，含 `X1ECdspNpu` 与 `X1ECamera`），并经 `sudo tools/deploy-esp.sh --esp /boot` SHA-256 校验落盘（`BootNext=0003`，`BootOrder` 未改，`args` `340/1023` B）。
+2. **NPU 同源 DSP 运行库补齐**：
+   - 从本机 Windows 分区 `DriverStore/FileRepository/qcsubsys_ext_cdsp8380.inf_arm64_...` 提取并校验为 Hexagon ELF（`EM_HEXAGON=164`）的 4 个文件写入 macOS `/usr/local/lib/dsp/`（`root:wheel 0644`）：
+     - `fastrpc_shell_unsigned_3`（1,196,432 B）
+     - `fastrpc_shell_3`（1,196,268 B）
+     - `libc++.so.1`（3,335,344 B）
+     - `libc++abi.so.1`（820,792 B）
+
+### 3. 回 macOS 终验清单
+
+```bash
+# 1) 电池健康与 NVRAM 写入验证（预期 IODeviceTree:/options 为 IODTNVRAM，Condition: Normal，Maximum Capacity ~93%）
+ioreg -p IODeviceTree -n options -w0
+log show --last 3m --predicate 'process == "powerd" AND eventMessage CONTAINS[c] "batteryHealth"' --style compact | tail -n 20
+system_profiler SPPowerDataType | grep -E "Cycle Count|Condition|Maximum Capacity"
+
+# 2) Hexagon CDSP 45 TOPS NPU 端到端基准测试（无需重编，直接拉起并跑分）
+ls -lh /usr/local/lib/dsp/
+sudo sysctl -w debug.x1e_cdsp_pas=2
+"$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/build/cdsp-npu/x1e_npu_bench"
+sysctl debug.x1e_cdsp_stats
+
+# 3) （可选）bench 通过后启用系统 CoreML / ANE 桥接（随时可 rollback-aned.sh 回退）
+sudo sysctl -w debug.x1e_ane_chipid=1
+bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/cdsp-npu/ane_system/install-aned.sh"
+```
+
+
 
 
 

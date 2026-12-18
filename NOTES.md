@@ -326,15 +326,16 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **上游路线（`sqlsec/Snapdragon-Hackintosh#1`，2026-12-16）**：上游明确走 `0038-x1e-s2idle-system-sleep.patch` S2Idle 路线（含睡眠入口、唤醒原因记录、GPIO 92 盖子信号、CPU/GPU/输入恢复回调及 `bf82e68` 唤醒后重下发 80% 充电上限），但上游同样停留在 `sleep_enable=0` 默认关闭阶段。
 - **策略（2026-12-18）**：暂不修改 `0038`，等待上游 Issue #1 推进后再同步验证。
 
-### 9. 上游 Hexagon CDSP NPU（🧪 已于 2026-12-18 编入 `legacy` KC 并生成 Hexagon 载荷，待实机拉起）
+### 9. 上游 Hexagon CDSP NPU（🧪 内核 56 ms 拉起 + 两端编译与同源 DSP 运行库全就位，待跑 `x1e_npu_bench` 与按需启用 `x1e-aned`）
 
-- **已完成（`142d970`）**：核实 `legacy` 内核已内置 `0040`（`debug.x1e_ane_chipid`）且 `kc27.bin` 包含全部 `IOSurface` / `IOSurfaceSharedEvent` 符号，无需切换 26C60 IPSW。已通过 `X1E_ENABLE_CDSP=1`（默认开启）将 `X1ECdspNpu`（含 `H11ANEIn` / `ANEDriver`）编入 `kc-x1e.macho`（0 问题槽），并以本机 `clang` 23.1.5 Hexagon 后端编出 `build/cdsp-npu/libx1e_npu_skel.so`（130 KiB DSP6 ELF）并预部署至 macOS `/usr/local/lib/dsp/libx1e_npu_skel.so`。
-- **实机启用路径**：按 `VERIFY-DEV.md` 第十八章 测项 ③ 分三步验证：先测 `debug.x1e_cdsp_pas=2` 拉起 CDSP，再在 macOS 编出 `libcdsprpc.dylib` / `x1e-npud` / `x1e-aned` 跑 `x1e_npu_bench`，最后按需开启 `debug.x1e_ane_chipid=1` 与 `ane_system/install-aned.sh`（支持 `rollback-aned.sh` 一键回退）。
+- **第九轮实测（2026-12-18）**：`X1ECdspNpu` / `H11ANEIn`（16 core）/ `ANEDriver` 全部上线；`debug.x1e_cdsp_pas=2` **56 ms 一次性拉起 CDSP**（`st=11`, `glinkUp=1`, `rootPdStage=5`, `invOk=8`, `invErr=0`）；macOS 侧已零报错编出并安装 `/usr/local/lib/libcdsprpc.dylib`、`/usr/local/bin/x1e-npud`、带 entitlements 签名版 `/usr/local/libexec/x1e-aned` 与 `x1e_npu_bench`。当时因 macOS 27 移除内置 `mount_ntfs`，缺少本机同源 4 个高通 DSP 文件导致 `x1e_npu_bench` 报 `rc=-2`（`miss="libc++.so.1"`）。
+- **第十轮 Linux 补齐（2026-12-18）**：已从本机 Windows 分区 `DriverStore/FileRepository/qcsubsys_ext_cdsp8380.inf_arm64_...` 提取并校验为 Hexagon ELF（`EM_HEXAGON=164`）的 4 个同源运行库（`fastrpc_shell_unsigned_3` 1.2 MiB、`fastrpc_shell_3` 1.2 MiB、`libc++.so.1` 3.2 MiB、`libc++abi.so.1` 802 KiB），连同既有 `libx1e_npu_skel.so`（130 KiB）一并落盘至 macOS `/usr/local/lib/dsp/`（`root:wheel 0644`）。回 macOS 直接拉起 `debug.x1e_cdsp_pas=2` 即可运行 `x1e_npu_bench` 出分，并按需开启 `debug.x1e_ane_chipid=1` 与 `ane_system/install-aned.sh`（支持 `rollback-aned.sh` 一键回退）。
 
-### 10. AppleSMC 电池健康「最大容量」显示 `—` 与「建议维修」（🧪 已于 2026-12-18 补齐 NVRAM `system` 分区，待实机验证）
+### 10. AppleSMC 电池健康「最大容量」显示 `—` 与「建议维修」（🧪 2026-12-18 补齐 `ArmDTPlatform::excludeList("('options')")` 根治，待实机复核）
 
-- **现状与实锤根因（2026-12-17 反汇编 `powerd` 定位）**：驱动已正确上报 `NominalChargeCapacity=8476` / `DesignCapacity=9067`（93.5%）/ `CycleCount=64` / `AppleSmartBatteryPack`；`powerd`（`BHPersistentStorage::nvramRawDataWrite:`）向 `IODeviceTree:/options` 写入 System NVRAM 变量 `40A0DDD2-77F8-4392-B4A3-1E7304206516:battery-health`（且忽略后续 `IONVRAM-SYNCNOW-PROPERTY` 返回值），原 `tools/stage1-kernel/build_x1e_adt.py` 的 `empty_nvram_proxy()` 仅创建了 CHRP `common` 分区、缺少 `system` 分区。
-- **已实施修复（`6a75abb`）**：对照 XNU `IONVRAMCHRPHandler.cpp` 在 `empty_nvram_proxy()` 补齐 2048 B CHRP v1 `system` 分区（`common@0x30` + `system@0x840` + `free@0x1050`），更新 `verify_stage1.py` CHRP 分区校验并重生成 `.adt` 部署至 ESP，待回 macOS 验证 `options-system` 与「最大容量 / Condition: Normal」。
+- **第一层根因（`6a75abb`，第九轮已验证生效）**：原 `build_x1e_adt.py` 的 `empty_nvram_proxy()` 缺少 CHRP `system` 分区；补齐 2048 B `system` 分区后，macOS 实测 `IODTNVRAM` 已成功建出 `options-system`（`SystemUsed=11`）。
+- **第二层真因（2026-12-18 第九轮实测 + XNU 源码定案）**：第九轮实测即使 `sudo nvram` 写 `common`/`system` 均报 **`kIOReturnUnsupported`（`0xe00002c7`）**，`powerd` 归并报 `0xe00002ca`。对照 `iokit/Kernel/IONVRAM.cpp` 与 `IOPlatformExpert.cpp` 确认：`IODTNVRAM::setProperties()` 写内存字典并不依赖 `_nvramController`、也不会返回 `kIOReturnUnsupported`；真正元凶是 `ArmDTPlatform::excludeList()` 返回空表 `"()"`，导致 `IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 之后 12 行执行 `createNubs()` 时给 `/options` 新建了一个普通 `IOPlatformDevice` nub，把 `IODeviceTree:/options` 上的 `IODTNVRAM` 顶替遮蔽，从而落入基类 `IORegistryEntry::setProperties()` 返回 `kIOReturnUnsupported`。
+- **已实施修复（第十轮）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch`，将 `ArmDTPlatform::excludeList()` 改为返回 `"('options')"`，全量重链 XNU + `kc-x1e.macho`（反汇编已确认返回 `"('options')"`，`ALL STAGE 1 OFFLINE CHECKS PASSED`，0 problem slots）并已 SHA-256 校验部署到 `/boot`。待回 macOS 复核 `IODeviceTree:/options` 类为 `IODTNVRAM`、`powerd` 零报错写入 `battery-health` 并显示 `Condition: Normal` 与最大容量 `93%`（跨重启持久化 `IONVRAMController` 另行按需跟进）。
 
 ---
 
