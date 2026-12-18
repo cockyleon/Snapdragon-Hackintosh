@@ -1818,6 +1818,11 @@ ifconfig en0
   3. **附记**：`State:/Network/Interface/en0/AirPort` 中 `BusyUI` 仍留 `TRUE`（实测顶部菜单栏 UI 显示正常，暂不影响使用）；
   4. **待测遗留**：第十二轮补齐的 Hexagon CDSP NPU `apps_mem`（需先在 macOS `bash tools/cdsp-npu/build.sh` 并安装新版 `libcdsprpc.dylib` 后跑 `x1e_npu_bench`）尚未在本轮测试，可择机单测。
 
+### 3. 附记：VIA Labs 扩展坞 HDMI 口无信号排查结论（暂缓 · 留待按需实现）
+- **实机现象与采证（2026-12-18 18:30）**：在已正常跑通 `USB3.0 Hub` + `RTL8153` 有线网卡的 VIA Labs 扩展坞上接入 HDMI 线无画面输出；采集 `sysctl debug.x1e_typec_status` 确认 Port 2 已正常完成 DP Alt Mode 与 HPD 握手：`p2(v=1,o=1,m=3,pin=4,hpd=1,svid=0xff01,ext=0x44)`，但 `debug.x1e_dp0_port=0`、`debug.x1e_dp0_changes=0`、`debug.x1e_dp0_status=unprobed`，`x1e-dp0d` 未触发建链。
+- **定位结论**：`X1ETypecDp.h` 的 `desktopPort()`（`L218-L222`）及 AUX/链路训练入口（`L2456`、`L2638`）当前仅放行纯 4-lane DP（`mux=2, pin=3/5`），主动过滤了扩展坞协商的 **USB 3.0 + 2-lane DP Combo 模式（`mux=3, pin=4`）**；且 `qmpComInitDp()` 复位公共 PHY、`qmpDpPhyPowerOn()` 同时覆写 TXA/TXB 在 Combo 模式下会干扰同口 USB 3.0。
+- **结论**：暂不改动内核，详记于 `NOTES.md` 第三章第 13 节；日常如需 HDMI 输出先用纯 Type-C 转 HDMI/DP 线（`mux=2`）直连空闲 C 口，后续有需要再补 2-lane Combo PHY 安全适配。
+
 
 
 

@@ -370,6 +370,22 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
     - **Realtek RTL8153（`0bda:8153`）**：5 Gbps 枚举，`AppleUSBCDCCompositeDevice` + DriverKit `AppleUserECM` / `AppleUserECMData` 正常匹配生成 `en1`；插网线后自动协商 **`1000baseT <full-duplex>` / `1.00 Gbps`**、通过有线 802.1X EAP-PEAP 与 DHCP，实测 `Ipkts=1204/Ierrs=0`、`Opkts=452/Oerrs=0`、`ping 223.5.5.5` **4/4 零丢包（avg 6.58 ms）**。
     - **Razer Basilisk 鼠标（`1532:0064`）**：经同一扩展坞 USB 2.0 Hub 下游口正常枚举并挂载 `AppleUserUSBHostHIDDevice` / `AppleUserHIDEventDriver`，移动/点击正常。
 
+### 13. USB-C 扩展坞 HDMI 口无信号（暂缓 · 仅放行 4-lane 纯 DP，未启用 2-lane Combo 模式）
+
+- **实测现状（2026-12-18 第十四轮）**：在 VIA Labs USB-C 扩展坞（同时挂载 `USB3.0 Hub` `2109:0817`、`RTL8153` 有线网卡与鼠标）上接入 HDMI 线后外接显示器无反应；`sysctl debug.x1e_typec_status` 显示底层 PD / PMIC GLINK PAN 已正常握手并检测到显示器热插拔：
+  - `p2(v=1,o=1,m=3,pin=4,hpd=1,svid=0xff01,ext=0x44)`（`svid=0xff01` DP Alt Mode、`hpd=1`、`mux=3` USB3+DP 共享、`pin=4` Pin Assignment D / 2-lane DP + USB 3.0）；
+  - 但 `debug.x1e_dp0_port = 0`、`debug.x1e_dp0_changes = 0`、`debug.x1e_dp0_status = unprobed`，后台 `x1e-dp0d` 未触发建链（`/var/log/x1e-dp0.log` 为空）。
+- **根因（源码定位）**：
+  1. `tools/stage1-kc/native-display/X1ETypecDp.h:218-222` 的 `desktopPort()` 硬性限定 `port.mux == 2u && (port.pinAssign == 3u || port.pinAssign == 5u)`（仅放行纯 4-lane DP Pin C/E），直接过滤掉扩展坞的 `mux=3, pin=4`；
+  2. 后续 AUX/EDID（`X1ETypecDp.h:2456`）与链路训练（`X1ETypecDp.h:2638`）同样写死了 `p0.mux != 2u` 报错退出。
+- **后续如需修复时的注意事项**：
+  - `ps8830Encode`、`comboUsb3`、`pinLanes = 2` 等已预留部分 2-lane 逻辑，但不可直接放开 `mux == 3`，否则会干扰同口 USB 3.0（如 `RTL8153` 掉线）：
+    1. `qmpComInitDp()`（`X1ETypecDp.h:1957-1989`）会写 `kQmpComResetOvrdCtrl |= 0x3F` 与 `kQmpComSwReset`，在 USB 3.0 活动时会重置公共 Combo PHY；
+    2. `qmpDpPhyPowerOn()`（`X1ETypecDp.h:800-862`）同时覆写了 `TXA` 与 `TXB` 两组 lane，Combo 模式下需按正反插方向（`flipped`）仅配置 DP 对应的半边 TX lane；
+    3. `releasePortLocked()`（`X1ETypecDp.h:2413-2417`）当前对 `mux >= 3` 跳过 PHY 路由恢复，需一并梳理清理路径；
+    4. 2-lane HBR2 有效带宽上限约 8.64 Gbps（不支持 4-lane 专属高刷切换路径）。
+- **当前绕行方案与策略（2026-12-18）**：暂不修改；有外接 HDMI/DP 需求时优先使用纯 Type-C 转 HDMI/DP 线或直连显示器（协商 `mux=2, pin=3/5`）插至空闲 Type-C 口，后续按需再补 2-lane Combo 支持。
+
 ---
 
 ## 四、后续与上游同步常用命令
