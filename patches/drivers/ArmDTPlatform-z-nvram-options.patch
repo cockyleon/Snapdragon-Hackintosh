@@ -1,0 +1,13 @@
+--- a/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -58,7 +58,9 @@
+ 
+ const char *ArmDTPlatform::excludeList (void)
+ {
+-  return "()";
++  // Keep /options bound to IODTNVRAM in IODeviceTree so IODTPlatformExpert::processTopLevel()
++  // does not shadow it with a generic IOPlatformDevice nub (whose setProperties returns Unsupported).
++  return "('options')";
+ }
+ 
+ long ArmDTPlatform::getGMTTimeOfDay (void)
