@@ -1152,8 +1152,10 @@ int apple80211(bool set, apple80211req &rq)
             leave();
             return 0;
         case kAuthType: {
+            // Before 802.1X support this SET was ignored, and PSK/SAE/open joins were verified that way (4.33).
+            // Only an 802.1X join takes the selectors from it; every other join keeps the old behaviour.
             uint32_t in[4] = {};
-            if (rq.req_len >= 12 && !copy_in(rq, in, rq.req_len >= 16 ? 16 : 12)) {
+            if (gEnterpriseJoin && rq.req_len >= 12 && !copy_in(rq, in, rq.req_len >= 16 ? 16 : 12)) {
                 if (in[1])
                     gAuthLower = in[1];
                 if (in[2])
@@ -1162,16 +1164,21 @@ int apple80211(bool set, apple80211req &rq)
             return 0;
         }
         case kCipherKey: {
-            // macOS eapolclient delivers the 802.1X MSK/PMK here via wireless_set_wpa_msk().
-            if (rq.req_len < 80)
-                return EINVAL;
+            // macOS eapolclient delivers the 802.1X MSK/PMK here via wireless_set_wpa_msk(). airportd abandons a join
+            // (-3903) when any SET fails (4.33c), so this case never returns an error: shapes it cannot use are logged
+            // and ignored, exactly like before 802.1X support. The request layout (key[64] at 16, ea at 92) and the
+            // cipher numbers are not confirmed yet: the log line below is what to read on the first enterprise join.
             cipher_key_req key{};
             struct ClearKey { cipher_key_req &k; ~ClearKey() { memset(&k, 0, sizeof k); } } clearKey{key};
             const uint32_t copyLen = rq.req_len < sizeof key ? rq.req_len : static_cast<uint32_t>(sizeof key);
-            if (copy_in(rq, &key, copyLen))
-                return EFAULT;
-            log("a80211: cipher key set: cipher %u len %u flags %#x index %u\n",
-                key.key_cipher_type, key.key_len, key.key_flags, key.key_index);
+            if (copyLen < 16 || copy_in(rq, &key, copyLen)) {
+                log("a80211: cipher key set: unreadable request (len %u), ignored\n", rq.req_len);
+                return 0;
+            }
+            log("a80211: cipher key set: req %u cipher %u len %u flags %#x index %u enterprise %d\n",
+                rq.req_len, key.key_cipher_type, key.key_len, key.key_flags, key.key_index, gEnterpriseJoin);
+            if (!gEnterpriseJoin)
+                return 0;
             if (key.key_cipher_type == kCipherNone || key.key_len == 0) {
                 (void)nw_wifi_set_pmk(nullptr, 0, nullptr);
                 x1e_wifi_wake();
@@ -1179,14 +1186,17 @@ int apple80211(bool set, apple80211req &rq)
             }
             if (key.key_cipher_type == kCipherPmk || key.key_cipher_type == kCipherPmksa ||
                 key.key_cipher_type == kCipherMsk) {
-                if (key.key_len < 16 || key.key_len > sizeof key.key)
-                    return EINVAL;
+                if (copyLen < 80 || key.key_len < 16 || key.key_len > sizeof key.key) {
+                    log("a80211: cipher key set: unexpected shape, ignored\n");
+                    return 0;
+                }
                 const bool hasEa = copyLen >= 98 &&
                     (key.key_ea[0] | key.key_ea[1] | key.key_ea[2] | key.key_ea[3] | key.key_ea[4] | key.key_ea[5]) != 0;
                 const int r = nw_wifi_set_pmk(key.key, key.key_len, hasEa ? key.key_ea : nullptr);
-                if (!r)
+                if (r)
+                    log("a80211: cipher key set: set_pmk failed %d\n", r);
+                else
                     x1e_wifi_wake();
-                return r ? ENETDOWN : 0;
             }
             return 0;
         }
@@ -1268,7 +1278,8 @@ int apple80211(bool set, apple80211req &rq)
                 authUpper = (sec.has_sae && (!sec.has_psk || gUsedPassphrase)) ? kAuthUpperWpa3Sae : kAuthUpperWpa2Psk;
             }
         }
-        w[0] = 1; w[1] = gAuthLower ? gAuthLower : 1; w[2] = authUpper; w[3] = 0;
+        // lower stays 1 (open system) for every non-802.1X join, as verified before 802.1X support
+        w[0] = 1; w[1] = (gEnterpriseJoin && gAuthLower) ? gAuthLower : 1; w[2] = authUpper; w[3] = 0;
         return copy_out(rq, w, 16);
     }
     case kPowerSave: return answer_value(rq, 0);

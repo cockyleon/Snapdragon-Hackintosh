@@ -330,7 +330,7 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 
 - **第九轮实测（2026-12-18）**：`X1ECdspNpu` / `H11ANEIn`（16 core）/ `ANEDriver` 全部上线；`debug.x1e_cdsp_pas=2` **56 ms 一次性拉起 CDSP**（`st=11`, `glinkUp=1`, `rootPdStage=5`, `invOk=8`, `invErr=0`）；macOS 侧已零报错编出并安装 `/usr/local/lib/libcdsprpc.dylib`、`/usr/local/bin/x1e-npud`、带 entitlements 签名版 `/usr/local/libexec/x1e-aned` 与 `x1e_npu_bench`。当时因缺少 4 个高通 DSP 文件导致 `x1e_npu_bench` 报 `rc=-2`（`miss="libc++.so.1"`）。
 - **第十轮实测（2026-12-18）**：Linux 侧补齐 4 个 Hexagon ELF 至 `/usr/local/lib/dsp/` 后，macOS 实测 Root PD 已成功加载 `libc++.so.1` 与 `libc++abi.so.1`（`opensOk=2`, `last="libc++abi.so.1"`），但因固件 `c1-00075` 与 shell `c2-00033` 分支错配，`INIT_CREATE_ATTR` 报 `dsp=0x8000054f`（`AEE_EQURTBADASID`）。
-- **第十一轮实测（2026-12-18）**：Linux 侧将 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf,cdspr.jsn}` 统一对齐为同源 **`CDSP.HT.2.9.c2-00033-HAMOA-1`**（保留 `.00075.bak`）后，macOS 实测 `debug.x1e_cdsp_pas=2` 57 ms 拉起，**`x1e_npu_open(unsigned=1)` 首次成功（`rc=0 in 30.40–32.37 ms`，`cb=2, bank=68, sid=0xc02`）**，`0x8000054f` 彻底消失；但 `module_open(libx1e_npu_skel.so)` 在 `apps_std` 成功打开 `.so` 后，`rtld` 发起反向 RPC `remotectl_open("apps_mem")` 时被 `X1EFastRpcCore.c`（仅处理 `"apps_std"`）返回 `0x5`（`AEE_EUNSUPPORTED`），导致 `err="mmap hdrs failed (0x1000 B) at 0x0"`。此外两次 `INIT_RELEASE` 约 28 秒后出现一次无 panic 报告的硬复位（待结合 `fetch-xnu-log.sh` 排查是否由 `c2-00033` 固件或 USB Hub 报错循环触发）。下一轮按 `VERIFY-DEV.md` 第二十一章补齐 `apps_mem` 反向 RPC 并排查 `c1-00075` 同源 shell / 硬复位原因。
+- **第十一轮 Linux 修复与实测（2026-12-18）**：Linux 侧将 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf,cdspr.jsn}` 统一对齐为本机 Windows `DriverStore` 同源 **`CDSP.HT.2.9.c2-00033-HAMOA-1`**（保留 `.00075.bak`）后，macOS 实测 `debug.x1e_cdsp_pas=2` 57 ms 拉起，**`x1e_npu_open(unsigned=1)` 首次成功（`rc=0 in 30.40–32.37 ms`，`cb=2, bank=68, sid=0xc02`）**，`0x8000054f` 彻底消失；但 `module_open(libx1e_npu_skel.so)` 在 `apps_std` 成功打开 `.so` 后，`rtld` 发起反向 RPC `remotectl_open("apps_mem")` 时被 `X1EFastRpcCore.c`（仅处理 `"apps_std"`）返回 `0x5`（`AEE_EUNSUPPORTED`），导致 `err="mmap hdrs failed (0x1000 B) at 0x0"`。此外两次 `INIT_RELEASE` 约 28 秒后出现一次无 panic 报告的硬复位（待结合 `fetch-xnu-log.sh` 排查是否由 `c2-00033` 固件或 USB Hub 报错循环触发）。下一轮按 `VERIFY-DEV.md` 第二十一章补齐 `apps_mem` 反向 RPC 并排查 `c1-00075` 同源 shell / 硬复位原因。
 
 ### 10. AppleSMC 电池健康「最大容量」显示 `—` 与「建议维修」（✅ 2026-12-18 第十轮实机完全毕业）
 
@@ -339,14 +339,14 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 
 ### 11. 802.1X 企业网 Wi-Fi（🧪 EAP-PEAP 认证已全线跑通，定位最后 2 行权限卡点）
 
-- **第十一轮实测（2026-12-18）**：Linux 侧移植 802.1X 内核支持并更新 `/usr/local/libexec/x1e-wpa_supplicant` 后，macOS 实测连接企业 802.1X Wi-Fi（5 GHz）已完整跑通关联、EAPOL 帧收发、证书信任与 **EAP-PEAP 认证成功**（`eapolclient: en0 EAP-PEAP: successfully authenticated`）；
+- **第十一轮 Linux 移植与实测（2026-12-18）**：将归档分支 `archive/dev-a28483e` 中的 `78c1f54` 适配至当前含 AWDL 的 `dev` 基线（含 Claude 审查收敛：非企业网 join 保持旧行为、`kCipherKey` 容错不报 -3903、修 PMK 空转）并更新 `/usr/local/libexec/x1e-wpa_supplicant` 后，macOS 实测连接企业 802.1X Wi-Fi（5 GHz）已完整跑通关联、EAPOL 帧收发、证书信任与 **EAP-PEAP 认证成功**（`eapolclient: en0 EAP-PEAP: successfully authenticated`）；
 - **唯一卡点（实锤根因）**：macOS 802.1X User Mode 的 `eapolclient` 以当前普通用户（`uid 501`）运行，持有苹果官方 entitlement **`com.apple.wlan.authentication = true`** 但不是 `root`；在 `eapolclient` 认证成功后调用 `IOUC type 3 / APPLE80211_IOC_CIPHER_KEY`（`len=148`）下发 PMK/MSK 时，被 `X1EEthernet.cpp` 中 `X1EWifiUserClient::request()` 的 `if (set && !fAdministrator)` 直接拦截返回 **`0xe00002c1`（`kIOReturnNotPrivileged`）**，导致 4-way handshake 未触发。
 - **修复**：在 `X1EWifiUserClient::initWithTask()` 增加 `copyClientEntitlement(owningTask, "com.apple.wlan.authentication")` 判定，放行持有该 entitlement 的客户端执行 `APPLE80211_IOC_CIPHER_KEY` 等 802.1X `SET` 请求，重链部署即可毕业。
 
 ### 12. USB 有线网卡 / 扩展坞不识别（🧪 实锤卡在 USB 3.0 Hub 下游口 EP0 `0xe00002ed` 枚举失败）
 
-- **第十一轮实测（2026-12-18）**：接入 VIA Labs USB-C 扩展坞后，`USB3.0 Hub`（`0x2109/0817`，5 Gbps）与 `USB2.0 Hub`（`0x2109/2817`，480 Mbps）已在 `X1EUsbXhci@02000000` 正常枚举；但扩展坞内置网卡所在的 USB 3.0 Hub 4 号下游口（`AppleUSB30HubPort@02240000`）每次请求 `GET_DESCRIPTOR(type=0x01, len=18)` 均返回 **`status 0xe00002ed (transaction error): 0 bytes transferred`**，连续 8 次失败后触发 `persistent enumeration failures` 并循环重试（同时 `AppleUSB20HubPort@02140000` 报 `reset did not enable port`）。
-- **结论与排查方向**：已排除「缺 Realtek/ASIX 驱动或 DriverKit 未匹配」（连 VID/PID 都未读出），根因位于 `X1EUsbXhci` / DWC3 控制器对 **USB 3.0 Hub 级联下游设备（Route String 非 0）** 的 EP0 事务、LPM/U1/U2 或 SMMU 映射配置；下一轮回 Linux 按 `VERIFY-DEV.md` 第二十一章先通过 `lsusb -t` 确认网卡芯片与拓扑，再针对性修复 `X1EUsbXhci.cpp`。
+- **第十一轮 Linux 改动与实测（2026-12-18）**：Linux 侧先补齐去掉 `IOMatchDefer` 的 `X1EGenericUSBECMControl` / `X1EGenericUSBCDCComposite`（面向 Realtek RTL8153 `0bda:8153` Config 2 CDC-ECM）；但 macOS 实测接入 VIA Labs USB-C 扩展坞后，`USB3.0 Hub`（`0x2109/0817`，5 Gbps）与 `USB2.0 Hub`（`0x2109/2817`，480 Mbps）已在 `X1EUsbXhci@02000000` 正常枚举，而扩展坞内置网卡所在的 USB 3.0 Hub 4 号下游口（`AppleUSB30HubPort@02240000`）每次请求 `GET_DESCRIPTOR(type=0x01, len=18)` 均返回 **`status 0xe00002ed (transaction error): 0 bytes transferred`**，连续 8 次失败后触发 `persistent enumeration failures` 并循环重试（同时 `AppleUSB20HubPort@02140000` 报 `reset did not enable port`）。
+- **结论与排查方向**：在到达 CDC-ECM 匹配之前就卡在了设备枚举阶段（连 VID/PID 都未读出），根因位于 `X1EUsbXhci` / DWC3 控制器对 **USB 3.0 Hub 级联下游设备（Route String 非 0）** 的 EP0 事务、LPM/U1/U2 或 SMMU 映射配置；待解决 `0xe00002ed` 后，已预置的 `X1EGenericUSBECMControl` 将承接后续 RTL8153 Config 2 匹配。
 
 ---
 

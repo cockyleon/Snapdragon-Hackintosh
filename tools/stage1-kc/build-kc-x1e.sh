@@ -673,8 +673,7 @@ print(f"  remapped {len(redefs)} AppleUSBXHCI/AppleUSBHostController vtable symb
             "IOProviderClass": "IOUSBHostInterface",
             "bInterfaceClass": 2,
             "bInterfaceSubClass": 6,
-            "bInterfaceProtocol": "*",
-            "IOProbeScore": 10000
+            "bInterfaceProtocol": "*"
         },
         "X1EGenericUSBCDCComposite": {
             "CFBundleIdentifier": "com.apple.driver.usb.cdc",
@@ -682,8 +681,7 @@ print(f"  remapped {len(redefs)} AppleUSBXHCI/AppleUSBHostController vtable symb
             "IOProviderClass": "IOUSBHostDevice",
             "bDeviceClass": 2,
             "bDeviceSubClass": "*",
-            "bDeviceProtocol": "*",
-            "IOProbeScore": 10000
+            "bDeviceProtocol": "*"
         }
     },
     "vtable": [{

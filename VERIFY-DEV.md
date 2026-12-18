@@ -1497,6 +1497,11 @@ bash "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/tools/cdsp-npu/ane_syste
 >   2. **`/usr/local/libexec/x1e-wpa_supplicant`**：`850,656 B`（`Dec 18 12:40`，`wpa_supplicant v2.12`，含 `WPA-EAP-SUITE-B` / `PMK from EAPOL state machines`；备份 `.pre-8021x.bak` 为 `812,064 B`）；
 >   3. **CDSP 固件（已对齐 `c2-00033`）**：`/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn (2,990,504 B), cdsp_dtbs.elf (24,376 B), cdspr.jsn (534 B)}`（`CDSP.HT.2.9.c2-00033-HAMOA-1_20240412_203645`，保留 `.00075.bak`），与 `/usr/local/lib/dsp/{fastrpc_shell_unsigned_3, fastrpc_shell_3}` 完全同源。
 
+### 0. 第十一轮 Linux 侧代码与固件交付摘要
+1. **【P1 · Hexagon CDSP NPU 同源固件对齐】**：将 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf,cdspr.jsn}` 从 `c1-00075`（备份为 `*.00075.bak`）对齐为 Windows `DriverStore` 同源 `CDSP.HT.2.9.c2-00033-HAMOA-1`；
+2. **【P2 · USB 有线网卡 CDC-ECM personality】**：在 `tools/stage1-kc/build-kc-x1e.sh` 中新增无 `IOMatchDefer` 的 `X1EGenericUSBECMControl` 与 `X1EGenericUSBCDCComposite`；
+3. **【P2 · 802.1X 企业网 Wi-Fi】**：适配 `78c1f54` 至 `dev` 基线（`Ath12kWifi-8021x-enterprise.patch`、`X1EApple80211.cpp`、`X1EWifi.cpp`、`X1EEthernet.cpp`、新版 `x1e-wpa_supplicant` 850,656 B），并按 Claude 审查收敛非企业网 join 行为、kCipherKey 容错与 PMK 空转。
+
 ### 1. 第十一轮三项实测结论与完整实机证据
 
 | 测项 | 实机进展 | 精确根因与关键日志证据 |
@@ -1622,7 +1627,7 @@ networksetup -listallhardwareports
 cd "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh"
 bash tools/cdsp-npu/build.sh
 sudo install -o root -g wheel -m 755 build/cdsp-npu/libcdsprpc.dylib /usr/local/lib/libcdsprpc.dylib
-sysctl -w debug.x1e_cdsp_pas=2
+sudo sysctl -w debug.x1e_cdsp_pas=2
 X1E_NPU_DEBUG=1 "$HOME/Documents/yoga on mac/Snapdragon-Hackintosh/build/cdsp-npu/x1e_npu_bench"
 ```
 

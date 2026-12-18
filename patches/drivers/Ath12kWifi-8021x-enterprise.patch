@@ -511,20 +511,21 @@
    u64 now_ch = lx_now_ms();
    if (now_ch >= next_chan_refresh) {
      next_chan_refresh = now_ch + 2000;
-@@ -904,6 +1070,12 @@
+@@ -904,6 +1070,13 @@
    lx_shared_spin_unlock(&boundary_lock);
    return pending ? 1 : 0;
  }
 +static int nw_mainline_eapol_pending(void) {
 +  lx_shared_spin_lock(&boundary_lock);
-+  bool pending = eapol_tx_count != 0 || pending_pmk.pending;
++  /* A PMK is only forwarded once the JOIN has left ui (see nw_mainline_run): do not spin the worker before that. */
++  bool pending = eapol_tx_count != 0 || (pending_pmk.pending && !ui.operation);
 +  lx_shared_spin_unlock(&boundary_lock);
 +  return pending ? 1 : 0;
 +}
  void nw_mainline_poll(void) {
    /* ndo_start_xmit is a nonblocking softirq entry in Linux. Let data move
     * through firmware/control waits; it never acquires the wiphy mutex.
-@@ -912,8 +1084,9 @@
+@@ -912,8 +1085,9 @@
    if (nw_mainline_tx_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
  }
  void nw_mainline_shutdown(void) {
@@ -535,7 +536,7 @@
    clear_connection(NW_STA_OFF); epoch++;
    sync_p2p_coex_locked(); p2p_preempt_reason = NW_ROC_END_NONE;
    lx_shared_spin_unlock(&boundary_lock);
-@@ -926,10 +1099,12 @@
+@@ -926,10 +1100,12 @@
    struct nw_bss_info *snapshot = bsses; bsses = NULL; bss_count = 0;
    struct nw_wifi_channel *csnap = channels_snap; channels_snap = NULL; channel_snap_count = 0;
    struct tx_slot *ring = tx_ring; tx_ring = NULL; tx_head = tx_tail = tx_count = tx_bytes = 0;
@@ -548,7 +549,7 @@
  }
  unsigned nw_mainline_next_wait_ms(unsigned maximum) {
    lx_shared_spin_lock(&boundary_lock);
-@@ -945,6 +1120,6 @@
+@@ -945,6 +1121,6 @@
    lx_shared_spin_lock(&boundary_lock); sync_p2p_coex_locked(); *out = p2p_coex; lx_shared_spin_unlock(&boundary_lock);
  }
  struct nw_roc_engine *nw_mainline_p2p_roc(void) { return &p2p_roc; }
