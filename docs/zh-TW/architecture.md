@@ -31,9 +31,11 @@
 | 電源 | 0002、0020（重設追蹤）、0028、0029（開機卡住看門狗）、0038（S2Idle） |
 | 效能 | 0024（UI 關鍵執行緒群組）、0025（熱路徑快取與 idle）、0033、0037 |
 
-### 睡眠階段 1 診斷（實機待驗）
+### 睡眠階段 1 診斷（2026-12-19 實測未通過）
 
-系統睡眠預設關閉。實測發現，螢幕熄滅後 GPU 從 Slumber 恢復時，命令處理器初始化逾時。僅在 `debug.x1e_sleep_enable=1` 且 `debug.x1e_sleep_stage=1` 時，驅動程式阻止 GPU 自動斷電及睡眠前強制斷電，保留暫停提交與恢復通知。此階段只檢查驅動程式通知往返，不進入定時 WFI。睡眠檢查點在一般執行緒環境中持有 NVMe I/O 鎖寫入 iSC，寫入範圍不變。若當機，重新開機後直接進入 Linux 執行 `sudo bash tools/fetch-xnu-log.sh`，再次啟動 macOS 會覆寫現場。
+系統睡眠預設關閉。前一版螢幕熄滅後 GPU 從 Slumber 恢復時，命令處理器初始化逾時。僅在 `debug.x1e_sleep_enable=1` 且 `debug.x1e_sleep_stage=1` 時，驅動程式阻止 GPU 自動及強制斷電，保留暫停提交與恢復通知。階段 1 只檢查通知往返，跳過定時 WFI。睡眠檢查點在一般執行緒環境中持有 NVMe I/O 鎖，寫入原有的 iSC 日誌區。
+
+KC `92add15f0435` 實測仍然黑畫面。日誌記錄了 `gpu-skip-collapse` 和 `clients-up`，缺少 `clients-down`、`clients-only` 和 `gpu-post`。離線核對發現根電源域的 `powerChangeDone()` 回呼辨識有誤，修正效果待實機驗證。請暫停睡眠測試。若遇黑畫面，直接重新啟動進入 Linux，執行 `sudo bash tools/fetch-xnu-log.sh`，避免再次進入 macOS 覆寫日誌。
 
 ## 原生驅動程式（`tools/stage1-kc/`）
 

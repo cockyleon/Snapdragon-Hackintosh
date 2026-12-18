@@ -1,6 +1,6 @@
 # `dev` 分支（`226d5a9`）本次构建改动记录与六项特性逐项验收清单
 
-> **当前睡眠验收（2026-12-19）** 请直接看[第二十八节 S2Idle 阶段 1 复测](#s2idle-92add15f0435)，仅在 KC `92add15f0435` 上执行一次，在该节回填结果。此前的睡眠步骤仅留作历史记录。
+> **睡眠暂停测试（2026-12-19）** KC `92add15f0435` 阶段 1 黑屏，已强制重启。详见[第二十八节实测与排查](#s2idle-92add15f0435)。保留睡眠默认关闭，暂勿重跑任何旧版脚本或继续后续阶段。
 
 > 构建时间：2026-12-15  
 > 内核分支：`origin/dev` @ `226d5a9`  
@@ -1860,12 +1860,75 @@ sysctl -b debug.x1e_wifi_a80211_log | grep -E "switching network|join from|leave
 ifconfig en0
 ```
 
+### 3. 2026-12-18 第十五轮 macOS 实机验收
 
+> 本节合并自 macOS 侧的历史记录，使用 KC `9158032dd903`。该版阶段 1 黑屏后已停测。后续诊断版的结果见[第二十八节](#s2idle-92add15f0435)。
 
+> **验收环境与产物核对**：
+> - 机型/系统：Lenovo Yoga Slim 7x 83ED，macOS 27.3（`25.5.0`），KC `9158032dd903`（`S2Idle-待验证-Codex-9158032dd903.md` 同次构建，含 `X1ENVRAMController`、Wi-Fi `hint_freqs`、CDSP NPU `apps_mem` 与分阶段 S2Idle）。
+> - 本轮生效用户态产物（2026-12-18 20:53–21:52 由 Linux 侧部署）：
+>   1. `/usr/local/libexec/x1e-wpa_supplicant`（`851,072 B`，SHA-256 `81abee6a1fd9f7b3ca7d9c8921c2da8c07f1b26a793a628903a1d45679125440`）；
+>   2. `/usr/local/lib/libcdsprpc.dylib`（`72,256 B`，SHA-256 `4c109047793299b1dcf1461bc7171f90770d4944806d28cc3902de1f5ca06349`）；
+>   3. `/usr/local/bin/x1e_npu_bench`（`68,112 B`，SHA-256 `59419871cd594e05402ec8cd3f85377b88d276186fb4475981cc500165198619`）；
+>   4. `/usr/local/bin/x1e-npud`（`71,328 B`，SHA-256 `a4f29766560eaad3a305ea6c864452a020e8e38bac816be616820dd429568137`）；
+>   5. `/usr/local/lib/dsp/libx1e_npu_skel.so`（`133,112 B`，SHA-256 `8500cae334138fce19caaec003ec82765cc2b5bed5911642cc360e0b368a7965`）。
 
+#### 重启前的四项实测
 
+| 测项 | 当前结论 | 关键实测证据 |
+| :--- | :---: | :--- |
+| **① `X1ENVRAMController` 双 Bank NVMe NVRAM 持久化** | **✅ 写入、刷盘和重启读回通过** | • `ioreg`: `X1ENVRAMController` active，`nvram-bank-count=2`，`nvram-bank-size=0x2000`；`IODTNVRAM` `SystemUsed=825`，`01:battery-health`（`Present=Yes, Size=193, Write=157`），电池健康保持 `Condition: Normal / Maximum Capacity: 94% / Cycle Count: 64`；<br>• 写入前 `debug.x1e_nvram_status`: `ready=1 banks=2 bank=1 reads=2 writes=1 syncs=1 errs=0 lastGen=2 dirty=00 lba=1320272832`；<br>• 执行 `sudo nvram x1e-persist-test="ok-20261218"` 后立即读回正常，约 15 s 后 `IODTNVRAM` 自动刷盘切 Bank：`bank=0 writes=2 syncs=2 errs=0 lastGen=3 dirty=00`；<br>• 重启读回结果见下文。 |
+| **② Wi-Fi 定向频点快连优化（`20:53` 新版 `x1e-wpa_supplicant`）** | **✅ 5 GHz 开机快连通过（802.1X 切网待有企业网环境补测）** | • 开机实测日志命中新路径：`sheng: loaded 40 non-6GHz fast-join fallback channels` → `sheng: join request enterprise=0 hint_freqs=2 first=5180 stage=1`；<br>• 从 `join request` 到 `CTRL-EVENT-CONNECTED` 仅耗时 **0.354 s**（`22:46:31.373 → 22:46:31.727`，5 GHz CH 36 / `5180 MHz`，`tx 576.4 Mbps`），`State:/Network/Interface/en0/AirPort` `BusyUI : FALSE`。 |
+| **③ Hexagon CDSP NPU 全栈（`21:52` 新版）** | **🧪 核心算子历史首通；抓到 2 个实机 Bug** | • `debug.x1e_cdsp_pas=2` **56 ms 一次性拉起**（`st=11, glinkUp=1, rootPdStage=5, err=0`）；<br>• `x1e_npu_open(unsigned=1) rc=0 in 45.73 ms`（`cb=2, bank=68, sid=0xc02, clientId=100`）；**`module_open(libx1e_npu_skel.so) rc=0`（`apps_mem` 反向 RPC 彻底打通）**；<br>• `SYS_INFO`: Hexagon v73 (`arch=0x73`)、`hvx_units=1024`、`vtcm_kb=8192`、`hmx_flags=0x3`、`hmx_lock_rc=0`、`dsp_mhz=1401`；<br>• 实测成绩与两项异常见下文。 |
+| **④ #2 S2Idle 睡眠与唤醒（KC `9158032dd903`）** | **✅ 第 1 步只读检查通过（重启后阶段 1 黑屏，已停测）** | • 开机只读检查全部符合预期：`debug.x1e_sleep_enable=0`、`stage=3`、`flags=0`、`max=0`，`machdep.x1e_sleep` `count=0 aborts=0 last_reason=none(0) missing=0`，无内核电源断言；<br>• 因当前测试完 NPU 后残留一个 `?E` 僵尸 `X1ECdspUserClient` 且未插电源，重启清理现场、验证 NVRAM 并接通电源后，仅测了阶段 1。 |
 
+#### Hexagon CDSP NPU 跑分与两项异常
+- **实测跑分明细（`invOk=1651, invErr=0, invTo=0`）**：
+  - `ECHO 1000x`：`avg_rtt=0.155 ms`（`155.4 us/call`）
+  - `GEMM_FP16 256×256×256`：`single=1.05 ms`, `avg=0.41 ms`（`82.65 GFLOPS`, `max_err=0.00777`）
+  - `GEMM_Q4_0 4×256×512`：`0.39 ms`（`max_err=0.000007`）；`1×1024×2048`：`3.21 ms`（`1.31 GOPS`, `sample_err=0.000000`）；`64×1024×2048`：`33.59 ms`（`7.99 GOPS`, `sample_err=0.000001`）
+  - `PACK_Q4_F16 1024×2048`：`11.96 ms`（`max_err=0.000244`）
+  - `GEMM_FP16 1024×1024×1024`：`f=0` **`4.15 ms`（`517.09 GFLOPS`）** / `f=1` `4.48 ms`（`479.67 GFLOPS`），`sample_err=0.000030`
+  - `GEMM_FP16 1×1024×2048(f=1)`：`2.25 ms`（`1.86 GFLOPS`, `diff_vs_q4=0.000000`）；`64×1024×2048(f=1)`：`9.84 ms`（`27.28 GFLOPS`, `diff_vs_q4=0.000724`）
+  - `CONV2D_FP16 8→8 16×16`：`rc=0`（`corner=1.699 center=3.699`）；`DWCONV3_FP16 8ch 16×16`：`rc=0`（`corner=0.300 center=0.550`）
+  - `HMX_GEMM_FP16_PREPACK 1024×1024×1024`：`prepack=2.89 ms`, `avg=3.85 ms`（**`0.558 TFLOPS`**, `max_err=0.000002`）
+  - `HMX_GEMM_UNALIGNED_BIAS_SILU 77×95×65`：`rc=0`（`max_err=0.000229`）
+  - `HMX_CONV3X3_NHWC 56×56×64→64`：`avg=1.47 ms`（**`157.51 GFLOPS`**, `sample_err=0.000061`）
+  - `HVX_DWCONV3_NHWC 112×112×64`：`avg=3.17 ms`（`4.57 GFLOPS`）
+  - `EXEC_GRAPH_6LAYER_CNN`：`2.83 ms`（`max_err=0.000005`）
+  - `EXEC_GRAPH_8LAYER_VTCM 512×512×512`：`avg=1.48 ms`（**`1.448 TFLOPS`**, `row0_err=0.000384`）
+  - `STRESS_HMX_500x 256×256×256`：`total=264.01 ms`（`0.528 ms/iter`, **`fail=0`**）
+- **🔴 实机 Bug 1：`HMX_GEMM_W8A8` 数值精度错误且性能极低**：
+  - `HMX_GEMM_W8A8_VERIFY 64×32×32` 输出多处 `W8A8_BAD`（如 `m=0 n=0 C=-0.6147 ref=-0.0550 err=0.5597`，`m=0 n=2 C=-0.1613 ref=0.1450 err=0.3063`），`max_err=0.799629`、`C[0..2]=[-0.615 -0.323 -0.161]`；
+  - `HMX_GEMM_W8A8_1024 1024×1024×1024` 耗时 `118.82 ms`（仅 `18.1 GOPS`，`sample_err=0.098000`），需回 Linux 核查 W8A8 tile 排布/量化缩放与 HMX 指令路径。
+- **🔴 实机 Bug 2：`--child-leak-test` 子进程异常退出在内核态永久卡死（`?E`）**：
+  - `STRESS_HMX_500x` 结束后进入默认 `--child-leak-test`（子进程打开 NPU 后不调用 `close` 直接退出），父进程 PID `1491` 经 `sample` 确认永久阻塞在 `main+26708 -> __wait4`；
+  - 子进程 PID `1498` 卡死在内核退出态 **`?E+`**（对父进程 `Ctrl+C` 后被 `PID 1` 领养仍持续处于 `?E`），`ioreg` 显示 `X1ECdspUserClient`（`id 0x100000512`）未释放，`debug.x1e_cdsp_stats` 停在 `activeNpu=1 cbMask=0x3 tx=1653 rx=1651`（存在 2 个未返回的 in-flight RPC）；
+  - 根因方向：核查 `X1ECdspUserClient::clientClose()` / `clientDied()` 在用户态反向 `adsp_listener` 线程已终止且仍有挂起 RPC 时是否发生锁竞争或无超时等待（需保证 teardown 路径有界退出/取消阻塞中的 listener RPC）。
 
+#### 重启后的实机验收（2026-12-18 23:13–23:24）
+
+##### ① `X1ENVRAMController` 跨重启 NVRAM 持久化 — **✅ 彻底毕业**
+- 重启后（`kern.boottime = 23:13:52`）实测：
+  - `nvram x1e-persist-test` 完整读回 **`ok-20261218`**；
+  - `debug.x1e_nvram_status`: `ready=1 banks=2 bank=0 reads=2 writes=1 syncs=1 errs=0 lastGen=6 dirty=00 lba=1320272832`；
+  - `IODTNVRAM` `"01:battery-health"={"Write"=29,"Read"=1,"Init"=11,"Size"=193,"Present"=Yes}`（`Init=11` 实锤开机直接从持久 NVMe NVRAM 恢复），`system_profiler SPPowerDataType` 显示 `Condition: Normal / Maximum Capacity: 94% / Cycle Count: 64`；
+  - 另附带实锤：随后在 S2Idle 阶段 1 黑屏强制断电重启后（`23:21:27`），`x1e-persist-test` 仍为 `ok-20261218`、`debug.x1e_nvram_status` 为 `bank=1 lastGen=8 errs=0`（此前 `sudo nvram -d` 发生在黑屏前 <15 s 的 debounce 窗口内尚未刷盘，且异常掉电未损坏双 Bank 镜像）。
+- 顺带复测 **② Wi-Fi 定向频点快连**：重启开机再次命中 `sheng: join request enterprise=0 hint_freqs=2 first=5180 stage=1` → `sheng: scan stage=1 freqs=2 first=5180 -> 0`，`23:14:30.286 → 23:14:31.815`（**1.53 s**）自动连网，CDSP 归零干净（`activeNpu=0`）。
+
+##### ④ #2 S2Idle 睡眠与唤醒（KC `9158032dd903`，阶段 1）— **❌ 黑屏卡死，已停止后续阶段**
+- **测试条件**：接通交流电源（`Using AC (Charge: 74%)`）、保持开盖、开机只读基线全部通过（`enable=0, stage=3, flags=0, max=0, count=0, aborts=0`），严格按 `S2Idle-待验证-Codex-9158032dd903.md` 仅执行阶段 1：`x1e_s2_once 1 0`。
+- **实机现象**：执行后直接黑屏，等待约 **2.5 分钟**既未唤醒也未触发自动重启（与第八轮立刻硬重启不同），用户长按电源键强制重启；无 panic 报告（`/Library/Logs/DiagnosticReports/*panic*` 为空），桌面记录 `S2Idle-1-0-58XLcu` 仅有睡前快照（`23:18:28`, `stage=1 flags=0 count=0`），**未写入睡后快照**（说明未从睡眠路径返回至用户态 45 s 轮询）。
+- **精确时间线采证（`pmset -g log` + `/var/log/wifi.log` + Unified Logs）**：
+  1. `23:18:28.183`：`PMRD` 降级至 DarkWake（`cap f -> 9`, `Display is turned off`），向 `Bluetooth` / `NVMeBlock` / `Wifi` / `IOHIDFamily` / `AppleTopCaseHIDEventDriver` / `GopDisplay` 下发 `kIOMessageSystemCapabilityChange`；
+  2. `23:18:28.924 .. 23:18:30.155`（息屏后仅 0.7 s）：`X1EAdrenoProbe` 连续出现 **6 次 `wake HFI/OOB FAILED (GX_GDSCR=0xf8222800)`**，随后 Unified Log 停止落盘；
+  3. `23:18:33`：`darkwakelinger`（5 s）结束，`powerd` 记录 `Entering Sleep state due to 'Software Sleep pid=1088':TCPKeepAlive=active Using AC (Charge:74%)`；`23:18:33.286` `airportd` 回复 `Acknowledging sleep event`；
+  4. `23:18:34`：`PM Client Acks: Delays to Sleep notifications: [com.apple.bluetooth.sleep is slow(1523 ms)]`——用户态 PM 客户端全部完成确认；
+  5. **`23:18:34` 之后完全静默**：从未出现 `Kernel Client Acks` 或 `Wake`，直至 `23:21:27` 强制重启后 `powerd process is started`。
+- **当时的推断与排查方向（旧版未保留当次 iSC，停点未确认）**：
+  - 相比第八轮（立刻硬复位），本次 `stage=1`（跳过 TLMM/副核/SPMI/GWDT）**不再触发立刻硬重启**，而是**怀疑卡在 `PM Client Acks` 之后的内核驱动下电/睡前通知阶段（`IOPMrootDomain` `setPowerState(0)` / `x1e-sleep` `clients-down` 或 `clients-up`）**，且息屏瞬间 `X1EAdrenoProbe` 已连续触发 `wake HFI/OOB FAILED (GX_GDSCR=0xf8222800)`；
+  - 提示：本次强重启后先回了 macOS（iSC klog 可能已被 `23:21:27` 开机覆盖）；如在 Linux 排查需拿到 `[x1e-sleep]` 精确停点（`will-sleep` / `clients-down` / `clients-up`），下次复现黑屏卡死后强重启**务必直接进 Omarchy Linux** 执行 `sudo bash tools/fetch-xnu-log.sh` 再进 macOS。
+- **状态确认**：当前 `debug.x1e_sleep_enable = 0`，已停止阶段 2/3 测试。
 
 ---
 
@@ -1954,35 +2017,36 @@ sudo bash -euo pipefail -c '
 
 <a id="s2idle-92add15f0435"></a>
 
-## 二十八、2026-12-19 S2Idle 阶段 1 复测（KC `92add15f0435`，待实机验收）
+## 二十八、2026-12-19 S2Idle 阶段 1 复测（KC `92add15f0435`，黑屏未通过）
 
-**本轮只做一次驱动睡前与恢复通知测试。** 保持开盖，不测合盖、阶段 2/3、定时唤醒或功耗。不要执行前文旧版 `9158032dd903` 的 `x1e_s2_once 1 0` 或 `test-s2idle.sh`。
+**本版停测。** 开盖接电请求一次软件睡眠后，屏幕熄灭，未自行恢复。用户强制重启并直接进入 Omarchy Linux，已保存 iSC 日志。本轮没有进入后续阶段，未测合盖、定时唤醒和功耗。不要重跑本版或旧版睡眠脚本。
 
-上次黑屏前，息屏约 754 ms 后出现 `CP[ME_INIT] TIMEOUT`，随后 GPU 固件握手重试。最后一个卡住的回调尚未确定。Linux 提交 `e2bf850` 在阶段 1 启用期间阻止 GPU 自动和强制下电，保留提交暂停与恢复通知，并让睡眠检查点改用加锁的 NVMe 刷盘路径。两项同时验证，单次通过不能确定根因。
+### 1. 实机结果（北京时间）
 
-### 1. macOS 端操作
+本轮使用提交 `e2bf850` 对应的诊断内核。桌面脚本 `S2Idle-92add15f0435.command` 通过运行内核检查，ESP 上的 KC 与本地构建 SHA-256 一致。
 
-1. 保存工作，接交流电，保持开盖。刚启动后先测这一项，不要先跑压测或手动打开睡眠开关。**若卡死后被迫重启，下次开机直接进 Omarchy Linux 抓日志**，详见第 3 节。
-2. 在 macOS 项目根目录以普通用户执行下列命令。脚本已随本次部署放在项目根目录，内置配套内核标识。桌面是同一脚本的副本，不要运行两遍。
+| 检查项 | 实测 |
+|---|---|
+| 基线 | 00:26:08 启动，00:30:27 脚本核对内核标识通过。开盖、交流供电、电量 100%。`enable=0 stage=3 flags=0 max_s=0 count=0 aborts=0`。 |
+| 睡前 | 00:38:11 已设 `stage=1 flags=0 max_s=0`。脚本最后记录“已开启阶段 1，准备请求一次睡眠。”内核随后记录了 `Software Sleep`。 |
+| GPU 与磁盘 | 睡前 `slumber=0 gx=1 entries=1 wakes=1 fail=0`。记录到 `gpu-skip-collapse` 和 `WillSleep flush rc=0`。无返回时计数，无法比较睡前睡后变化。 |
+| 通知往返 | **失败**。缺少 `clients-down`、`clients-only`、`gpu-post`、`gpu-post-done`。没有脚本返回快照，无法确认 `count=1 last_reason=clients(7)`。 |
+| 恢复 | 屏幕未自动点亮，黑屏时长未记录。强制重启前无法确认开关复原及输入、网络、蓝牙、音频、文件读写和电池状态。 |
+| 现场 | 桌面记录 `S2Idle-stage1-20261219-003027-x37xLF`。iSC 环已回绕，`seq=246 pos=1137103 cap=491456`，保留 3,114 行。原始日志仅在本机保存。 |
 
-   ```bash
-   /bin/bash ./S2Idle-92add15f0435.command
-   ```
+### 2. 日志与内核核对
 
-3. 脚本核对运行内核、供电、盖子和睡眠状态。提示时由用户输入 `1` 并回车，再按本机提示授权。直接回车取消。任一检查失败就保留终端输出并停止，禁止绕过检查或手动补跑 `pmset sleepnow`。
-4. 观察是否自行亮屏、黑屏持续时间和脚本退出结果。保留桌面 `S2Idle-stage1-日期-时间-随机字符` 记录。脚本中断而系统仍可用时执行 `sudo sysctl -w debug.x1e_sleep_enable=0`，再用 `sysctl debug.x1e_sleep_enable` 确认已关闭。
+**实测**（行号对应本次解码的 `xnu.log`）
 
-### 2. 判定与回填
+- 第 2992–2994 行显示 OLED 亮度降至 0。第 3045–3061 行依次记录 `will-sleep`、`will-sleep-priority`、NVMe 刷盘成功、`gpu-pre` 和 `gpu-skip-collapse`。本段未见上轮的 `CP[ME_INIT] TIMEOUT` 或 `panic(cpu`。
+- 第 3070 行出现 `PMRD: tasks suspend`。第 3083、3085 行从 `ON_STATE->SLEEP_STATE` 完成直接转入 `SLEEP_STATE->ON_STATE, 0->9`，并显示 `msg 0, tag 440008`。能力位 `0x9` 仅含 CPU 和网络。第 3106 行仍为 `sys=1 api=0 fDisplayOn=0`。
+- 第 3113 行为 `PM notification timeout (pid 113, powerd)`，末行为 `step=clients-up`。黑屏后内核仍在执行。`tellChangeUp()` 即使未通知到内核优先级客户端也能写出此标记，单独出现不能证明恢复成功。
 
-**请在本表回填实测值**，注明未测项。即使脚本通过也要人工检查外设，到此停止。
+**离线核对**　最终 KC 与带符号内核的七个相关函数逐字节一致。`iokit/Kernel/IOServicePM.cpp` 中 `PMinit()` 通过比较两个对象的成员函数指针判断是否重写了 `powerChangeDone()`。这版 arm64e 的两次转换使用同一个虚函数跳板，`_ptmf2ptf()` 仅重新签名，未读取对象的虚表。两次结果相等，跳过设置 `fPCDFunctionOverride`。实际虚表中基类与根电源域的实现不同。`all_done()` 在常规切换时检查该标志和 `fParentsKnowState`，前者未置位就跳过回调。
 
-| 检查项 | 通过条件或需记录的内容 | 实测 |
-|---|---|---|
-| 版本及基线 | 内核匹配，开盖接电，`enable=0 stage=3 flags=0 max=0 count=0 aborts=0` | 待测 |
-| 通知往返 | 未重启，`count=1 aborts=0 last_stage=1 last_flags=0 last_reason=clients(7) missing=0` | 待测 |
-| GPU | 前后 `entries` 和 `fail` 不变，返回时 `slumber=0 gx=1` | 待测 |
-| 恢复 | 自行亮屏，亮度、键盘、触控板、Wi-Fi、蓝牙、声音、文件读写、电池状态正常，退出后 `enable=0` | 待测 |
-| 结论与证据 | 通过、失败或未执行，附时间、黑屏时长、是否强制重启、日志文件名和异常原文 | 待测 |
+**推断**　跳过 `IOPMrootDomain::powerChangeDone()` 可以同时解释缺失的 `clients-down` 和 `clients-only`、用户任务未按预期恢复以及没有请求完整图形唤醒。`tag 440008` 的低 16 位为 8（一般电源调整），常规唤醒原因为 2。GPU 已暂停提交，未见负责解除暂停的 `Driver PostWake`。现有证据不足以把根因归于 `powerd`，也无法判定最后一次刷盘后内核是否完全停转。
+
+**待验证**　优先检查 X1E 构建的 `IOService::PMinit()`，针对 `IS_ROOT_DOMAIN` 显式设置 `fPCDFunctionOverride`，保留其他设备和调用保护。补充根电源域回调与用户任务恢复检查点并核对最终 KC。本轮未修改内核。新版本先单测阶段 1，确认 `clients-down → clients-only → gpu-post → gpu-post-done → clients-up`、`count=1 aborts=0 last_stage=1 last_flags=0 last_reason=clients(7) missing=0`、GPU 的 `entries` 和 `fail` 不增加、`slumber=0 gx=1`、退出后 `enable=0`，并人工确认亮屏和外设恢复。
 
 ### 3. 黑屏或启动失败时保留现场
 
