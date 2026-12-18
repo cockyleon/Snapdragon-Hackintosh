@@ -1681,7 +1681,7 @@ ifconfig en0
 ```bash
 {
   echo "=== 1. X1EUsbXhci boot & diag (DWC3 pre / PORTPMSC / Slot1..4 / IR[0..1]) ==="
-  /usr/bin/log show --boot --predicate 'processID == 0 AND eventMessage CONTAINS "[x1e-usb]"' --style compact | head -n 160
+  /usr/bin/log show --last boot --predicate 'processID == 0 AND eventMessage CONTAINS "[x1e-usb]"' --style compact | head -n 160
 
   echo ""
   echo "=== 2. IOUSB tree & network ports ==="
@@ -1690,7 +1690,7 @@ ifconfig en0
 
   echo ""
   echo "=== 3. com.apple.usb enumeration / error trace ==="
-  /usr/bin/log show --boot --predicate 'processID == 0 AND subsystem == "com.apple.usb"' --style compact \
+  /usr/bin/log show --last boot --predicate 'processID == 0 AND subsystem == "com.apple.usb"' --style compact \
     | grep -E "02240000|02140000|02200000|02100000|8153|0817|2817|02ed|enumerate|LPM|U1|U2|resetAndCreateDevice" | head -n 80
 } | tee "$HOME/Desktop/usb-round12-diag.txt"
 ```
@@ -1701,6 +1701,53 @@ ifconfig en0
 
 3. **采集完后**：
    - 若要顺手同步回仓库，可直接把 `$HOME/Desktop/usb-round12-diag.txt` 里的关键输出贴回对话，或切回 Linux 后从 `/mnt/macos/Users/music/Desktop/usb-round12-diag.txt` 直接读取分析。
+
+---
+
+## 二十三、2026-12-18 第十三轮 macOS 实机验收与根因破案（Linux 第十四轮交接清单）
+
+### 1. Wi-Fi 开机自动连网、断连队列与 `eapolclient` 机制验收
+- **开机无网 / `ENETDOWN (50)` 修复：✅ 实机通过**
+  - 本机 `17:28:55` 冷启动后，29.201 s `power set 1 -> 0`，29.341 s 首次 `scan request 10 (42 channels)` 直接返回 `0`（全程零 `ENETDOWN`），46.841 s 扫出 `39 networks held`，61.571 s **未手动开关 Wi-Fi** 即自动连接 `AndroidAP_60216` 并拿到 `192.168.43.71`。
+  - `sysctl -b debug.x1e_wifi_stats`：`station: stage=4 state=6 freq=2462 sig=-37 rate_100kbps=1300 scans=4 frames=6106 bss=40 err=0`。
+- **`control_work` 顶层队列（`Ath12kWifi-control-toplevel.patch`）：✅ 代码逻辑确认无问题**
+  - `LX_WQ_TOPLEVEL` 在 `work_runnable()` 中限制 `g_nrunning == 0` 才派发，能彻底隔离 `closed() -> dev_close() -> cancel_work_sync()` 嵌套；`ready()` 尊重 `radio.enabled` 与 `X1EWifi.cpp` `bootPowerSent` 匹配。
+- **`IOMessage 0xe0000130` 与 `AUTH_UPPER`：✅ 反汇编本机 `eapolclient` 确认完全对口**
+  - `/System/Library/SystemConfiguration/EAPOLController.bundle/Contents/Resources/eapolclient` 对 `IORegistryEntryGetParentEntry(en0)`（即 `X1EEthernet`）注册 `IOGeneralInterest`，回调 `0x10000fea4` 精准比对 `messageType == 0xe0000130` 后直接走 `"4-way handshake complete"`。
+  - `eapolclient` 查询 `APPLE80211_IOC_AUTH_TYPE`（`AUTH_UPPER`）比对集合为 `0x1 / 0x4 / 0x80 / 0x800 / 0x8000`（`0x1`/`0x4` 已正确修正；顺注：`X1EApple80211.cpp` 中 `kAuthUpperFt8021x` 当前写的是 `0x200`，实际 Apple80211 FT-802.1X 为 `0x80`，可在后续顺手补齐）。
+
+### 2. 🔴 802.1X 漏网根因（反汇编已部署 `/usr/local/libexec/x1e-wpa_supplicant` 实锤）
+- 已部署二进制 SHA-256 为 `ce1bb91e9cfe411758178bfec690c0faba010a6b11f34c8e5634aa24e8fc7c0c`，`_pmksa_cache_add` / `_pmksa_cache_get` 确实已编入，但**两条写入 PMKSA cache 的路径全被跳过**：
+  1. **路径 A（`NW_CONTROL_PMK_UPDATE`）**：`nw_supplicant_set_external_pmk()` 中 `(void)bssid;` 后写死 `wpa_sm_set_pmk(supplicant->wpa, external_pmk, use_len, NULL, NULL)`；反汇编 `_wpa_sm_set_pmk`（`0x10001dce8`）为 `cbz x20, 0x10001dd28`（`x20 = bssid`），只要 `bssid == NULL` 就直接跳过 `_pmksa_cache_add`，`sm->cur_pmksa` 保持 `NULL`。
+  2. **路径 B（M1 到来时 `_wpa_supplicant_get_pmk` 兜底）**：因未定义 `CONFIG_IEEE8021X_EAPOL`，反汇编 `_wpa_supplicant_init_eapol`（`0x10006794c`）仅两行 `mov w0, #0; ret`，导致 `sm->eapol`（`[x19, #0x4a0]`）恒为 `NULL`；反汇编 `_wpa_supplicant_get_pmk`：
+     - `0x1000202f0`：`bl _pmksa_cache_get` 查空表返回 `NULL` → 置 `abort_cached (w24) = 1`；
+     - `0x100020350`：`ldr x9, [x19, #0x4a0]; cbz x9, 0x100020530` → 因 `sm->eapol == NULL` **直接跳过 `_nw_supplicant_get_pmk` 与 `_pmksa_cache_add`**；
+     - `0x100020530`：`w24 == 1` → 打印 `"RSN: no PMKSA entry found - trigger full EAP authentication"` 并再次发 `EAPOL-Start` 返回 `-2`。
+- **Linux 第十四轮修复（仅改 `patches/drivers/Ath12kWifi-8021x-enterprise.patch` 重编 `x1e-wpa_supplicant` 即可，无需重链 KC）**：
+  1. `nw_supplicant_set_external_pmk()` 传入真实 BSSID（优先入参 `bssid`，为空/全零时回退 `supplicant->bssid`）给 `wpa_sm_set_pmk()`，使 `_pmksa_cache_add` 立即计算 PMKID 并写入 `sm->cur_pmksa`；
+  2. 在 `prepare-supplicant.py` 中放宽 `src/rsn_supp/wpa.c` `wpa_supplicant_get_pmk()` 里的 `sm->eapol` 判空（`CONFIG_DRIVER_SHENG` 下不要求 `sm->eapol != NULL`），让 `_nw_supplicant_get_pmk` 与兜底 `_pmksa_cache_add` 真正可达。
+
+### 3. 🔍 USB 扩展坞 / Hub 下游全灭破案（实机对照 A + B 铁证）
+- **实测结果（完整日志已存 `~/Desktop/usb-round12-diag.txt`）**：
+  - **原口 `usb-host1`（`02000000`）**：`USB3.0 Hub@02200000`（`2109:0817`）与 `USB2.0 Hub@02100000`（`2109:2817`）正常枚举，`X1EUsbXhci` 日志漏出寄存器值确认 `GUCTL1` 已改 `0x81601808 -> 0x81631808`，但下游 `AppleUSB30HubPort@02240000`（RTL8153）仍持续 `getDescriptorGated length 18 -> 0xe00002ed`（`port-status = 13313 (0x3401)`、`ConnectCount = 98`、`AddressFailureCount = 5`、`EnumerationFailureCount = 94`）。
+  - **对照 A + B（换插另一侧 Type-C 口 `usb-host0` + 扩展坞空闲口插鼠标）**：
+    - `USB2.0 Hub@01100000`（`2109:2817`，480 Mbps）直连枚举成功（注：`debug.x1e_typec_status` 显示 `p0(o=2, m=0)`，本次未建立 USB 3.0 链路，反而刚好验证了纯 USB 2.0 Hub 路径）；
+    - 下游**鼠标**（`AppleUSB20HubPort@01110000`）无反应：`endpoint 0x00: status 0xe0005000 (pipe stalled): 0 bytes transferred` / `invalid wMaxPacketSize 0x0000`；
+    - 下游 **RTL8153（USB 2.0 降级态）**（`AppleUSB20HubPort@01140000`）同样报 `getDescriptorGated length 18 -> 0xe00002ed (transaction error)`。
+  - **定性**：彻底排除 RTL8153 芯片、USB 3.0 LPM（U1/U2）与单口 PHY 问题——**所有普通外置 USB Hub 下游口（USB 2.0/3.0、低速/全速/高速/超高速）全部失败**。
+- **真根因（与 `X1EUsbXhci.cpp` 已有代码完美互证）**：
+  - `ioreg` 显示所有端口电源状态几乎全程卡在挂起/睡眠态：
+    - Root Port `AppleUSB20XHCIPort@01100000`：`kPowerStateSuspended = 99%`（`769854ms`）vs `kPowerStateOn = 0%`（`194ms`）；
+    - Hub 下游口 `01110000`（鼠标）：`kPowerStateSleep = 98%`、`CurrentPowerState = 1`；
+    - Hub 下游口 `01140000`（USB 2.0 RTL8153）：`kPowerStateSleep = 91%`、`CurrentPowerState = 1`；
+    - Hub 下游口 `02240000`（USB 3.0 RTL8153）：`kPowerStateSleep = 91%`、`CurrentPowerState = 1`。
+  - `AppleUSBHostPort` 在 `Address Device` 后、首条 `GET_DESCRIPTOR` 前会把端口切入挂起态且因缺 Apple PM 回调卡死不恢复：Root Port 靠 `usbU3GuardianThread` 轮询 `PORTSC` 踢回 `U0` 才存活；外接显示器内置 Hub（`1a86:8091` port 3）此前靠 `X1EUsbTouchDevice::resumePort()`（`X1EUsbXhci.cpp:863-911`）在 `GET_DESCRIPTOR(len=8)` 前清 `PORT_SUSPEND` 才存活，但硬编码限定了 `hasDisplayHub() && speed==1 && port==3 && wLength==8`，无法覆盖普通 USB 2.0/3.0 Hub 及 `wLength==18` 设备。
+- **Linux 第十四轮修复清单（`tools/stage1-kc/native-usb/X1EUsbXhci.cpp` + 重链 KC）**：
+  1. **通用落地修复**：在 `X1EUsbXhci::opaque299_226219` 对所有设备统一创建带 Hub 唤醒能力的 `IOUSBHostDevice` 子类（不再限制 `speed==1 && hasDisplayHub()`），在首条 `GET_DESCRIPTOR (0x80, 0x06, 0x0100, wLength==8 || 18)` 前检查父节点是否为 Hub Port（从 `usb-port-number`/`port` 取端口号）：
+     - `AppleUSB20HubPort`：发 `GET_PORT_STATUS (0xa3, 0, 0, port, 4)`，若 `PORT_SUSPEND (bit 2)` 置位则发 `CLEAR_PORT_FEATURE (0x23, 1, 2, port, 0)` 并等 25 ms 确认清零；
+     - `AppleUSB30HubPort`：发 `GET_PORT_STATUS (0xa3, 0, 0, port, 4)`，若 `PLS ((status >> 5) & 0xf) == 3 (U3)` 则发 `SET_PORT_FEATURE (0x23, 3, 5 /* PORT_LINK_STATE */, (0 << 8) | port, 0)` 切回 `U0` 并等待确认 `PLS == 0`。
+  2. **治本排查**：顺手排查 `AppleUSBHostPort` / `AppleUSBHubPort` 在 `Address Device` 后卡在 `CurrentPowerState = 1` 的电源状态机根因（若能治本，Root Port 与 Hub Port 均可自然保持 `kPowerStateOn`）。
+  3. **日志可观测性**：自定义 KC kext 在 `log show` 中出现 UUID 格式串错位（`<decode: mismatch>` / `<compose failure [UUID]>`），建议给 `X1EUsbXhci` 增加 `debug.x1e_usb_log` sysctl ring buffer（参考 `X1EApple80211.cpp`）以便非 root 直接读取干净日志。
 
 
 
