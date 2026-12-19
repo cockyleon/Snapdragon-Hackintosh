@@ -2455,3 +2455,40 @@ sudo bash ~/Snapdragon-Hackintosh/build/deploy-macos-after-reboot.sh
   - `/System/Library/CoreServices/MenuBarAgent.app/Contents/_CodeSignature/CodeResources`：`7bc6b26cdbcbade44f571a7e78e2b9398d39c57b8a0829e7d5432a99cfc2785c`
 - `codesign --verify --strict --all-architectures --verbose=2 /System/Library/CoreServices/MenuBarAgent.app`：`valid on disk`、`satisfies its Designated Requirement`（PASS）。
 - **待人工目视确认**：空闲时顶部菜单栏中央无常驻黑色胶囊；发起屏幕共享 / 隔空投送时活动卡片正常弹出，断开约 15 秒后自动隐藏。
+
+### 6. 回 Linux 侧修复清单（NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷）
+
+> 本轮其余三项（AppleSMC `type-0/1` KC、`test_x1e_s2idle.sh` macOS 兼容、灵动岛 `MenuBarAgent` 部署与 trustcache）均已验收通过，**本次回 Linux 仅需修复并重编 `NativeAdrenoMetalV2.bundle`**，无需重编 KC、无需修改 ESP，也无需挂载 `vol=0` System 卷。
+
+1. **同步 `dev` 分支**：
+   ```bash
+   cd ~/Snapdragon-Hackintosh
+   git fetch origin && git merge --ff-only origin/dev
+   ```
+2. **定位并修复分层渲染 GMEM 路由**：
+   - 检查 `build/stage4-native-metal-next/src/cpp/pm4-a740/src/emitter.cpp` 中 `emit_command_batch_opts` 的 GMEM-vs-SYSMEM 判定路径（以及 `gmem_a740.cpp` / `NativeAdrenoMetalV2.mm` 中 `rp.reserved`、`renderTargetArrayLength`、`NM_RP_FLAG_*` 传递位置）：
+     - 核查为何 `renderTargetArrayLength > 1`（`rp.reserved > 1u`，含 `MTLTextureType3D` 与 `MTLTextureType2DArray`、小至 `32x32x32` 大至 `512x512x8`）在默认路由下进入 GMEM 而非 SYSMEM；
+     - 在 GMEM 资格判定入口增加分层 pass（`rp.reserved > 1u`）强制走 SYSMEM 的守卫（确保不依赖 `NATIVE_METAL_FORCE_SYSMEM=1` 或 `NATIVE_METAL_PREFER_SYSMEM_1X=1`，同时不影响普通单层 GMEM 性能）；
+     - 顺便确认 `sysmem_3d.cpp` 中 `pl.reserved > 1u` 与 `fc_bunch` 的 `GRAS_CL_ARRAY_SIZE` 在默认 SYSMEM 降级路径上能正确触发。
+3. **回写补丁并交叉编译**：
+   ```bash
+   # 将 src 改动回写至补丁文件（先确认无多余未跟踪改动）
+   (cd build/stage4-native-metal-next/src && git diff) > tools/stage4-native-metal/patches/NativeMetal-91d38c1-x1e.patch
+   SKIP_RUST=1 bash tools/stage4-native-metal/build-bundle-91d38c1-linux.sh
+   sha256sum build/stage4-native-metal-next/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2
+   ```
+4. **单卷 APFS 部署至 macOS Data 卷（`vol=1`）并推送**：
+   - **严格遵守第 2 节硬规则**：仅单独读写挂载 `/dev/nvme0n1p4` 的 `vol=1`（Data 卷），切勿同时挂载 `vol=0`；
+   - 替换 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（保留 `.NativeAdrenoMetalV2.bundle.v59.bak` 不动），校验 SHA-256；
+   - 同步更新 `VERIFY-DEV.md`、提交并推送至 `origin/dev`（或同时导出 `linux-dev-latest.bundle` 到 macOS 目录），最后 `sync && umount` + `blockdev --flushbufs /dev/nvme0n1p4`。
+5. **回 macOS 复测验收标准（不带任何环境变量）**：
+   ```bash
+   cd ~/Documents/"yoga on mac"/Snapdragon-Hackintosh
+   git pull --ff-only origin dev
+   cd tools/stage4-native-metal/probes
+   xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation sysmem_layer_chain.mm -o /tmp/layers
+   xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation -framework IOSurface surface_callback_order.mm -o /tmp/surface_order
+   xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation submission_wait.mm -o /tmp/submission_wait
+   for i in 1 2 3; do /tmp/layers; /tmp/surface_order --require-visible; /tmp/submission_wait --require-submit; done
+   # 预期：三组探针 3/3 全部 rc=0，layers 默认即 target=0/1 均 bad_voxels=0/32768 bad_planes=0/32
+   ```
