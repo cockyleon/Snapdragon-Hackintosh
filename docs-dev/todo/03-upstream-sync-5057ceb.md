@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: upstream-npu-baseline-pending-macos-test
+status: macos-upstream-boot-ok-apps-mem-unsupported
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -119,3 +119,48 @@ sudo bash start.sh
 ```
 
 另开终端执行 `/usr/local/bin/x1e-ane-stat`，确认 online、hmx=1、vtcm=8192KB。异常即停，保留统计，勿重复启动。如黑屏或复位，下次直接进入 Linux 取 iSC 日志。通过后在同一 verify 目录内按第 5 节及上游 npu.md 执行实况文本对照。该目录含原版样张工具、measure.py、ANE 安装及回退脚本。切换 ANE 会改变系统服务，须先取得可用的对照文本并确认服务状态，关闭 npud 或重启前恢复 Apple 服务。本轮没有上机启动、实况文本或 graph 增量结论。
+
+
+## 7. 2026-12-19 第十九轮 macOS 实机验收（`1508ff7` / 5057ceb 候选）
+
+**结论：候选 26C60 内核首启、桌面、VPU、Metal 专项及 CDSP 传输均通过。NPU 尚未通过，独立探针确认上游缺少本机固件加载器要求的 `apps_mem` 反向 RPC。**
+
+### 实机结果
+
+| 项目 | 结果 |
+| --- | --- |
+| 26C60 首启 | 19:20:42 启动，Darwin 27.3.0，KC 编译时间 18:57:18；截至 20:06 启动时间未改变。VPU `st=20 err=0 sysErr=0` |
+| 文件完整性 | 12 项验收清单 SHA-256 全通过；4 个已安装 host 程序逐字节匹配且签名通过；两份 DSP 文件及已安装 Metal 可执行与候选产物匹配，Metal bundle 签名通过 |
+| Metal 分层路由 | 两个 32 层目标各 32,768 个体素，均 0 错误体素 / 0 错误层 |
+| Metal 提交 | `--require-submit` 8/8，`gate_timeouts=0 errors=0`，累计 0.632 ms |
+| IOSurface 回调顺序 | `--require-visible` 90/90 scheduled + 90/90 completed，`stale=0 order_errors=0` |
+| Metal 21 项像素 | 同一份图标输入两轮 21/21 逐字节一致，16 个图标内部逐字节匹配其输入。初轮对旧 fork 结果 19/21，差异分别为第 13 项图标输入（18 像素）及第 17 项新增明确的初始化底色。单独检查第 17 项左 8192 像素全部为 RGBA `(40,160,220,255)`、右 8192 像素全部为 `(64,128,191,255)`，与新版探针规定一致。本轮无 M1 golden 对照。 |
+| CDSP PAS / IRQ / coherent | 上游延时启动守卫成功，`readyMs=55`，`stage=11 glinkUp=1 rootPdStage=5`；IRQ 和 coherent 均成功由 0 置 1，无 `invErr/invTo` 新增 |
+| npud / HMX | **失败**。npud 打开 User PD 后加载 DSP skeleton 报 `mmap hdrs failed (0x1000 B) at 0x0`，`DSP init failed (-2)`；未生成服务套接字，未达到 HMX_READY。 |
+| Live Text | 上游样张可正常生成；原 Apple 服务识别返回 `No text`，另用 Vision CPU-only 请求返回 `e5rt ... failed (13)`。因此没有可用的 Apple 参考文本。npud 失败后未切换 ANE 服务，未执行 NPU Live Text 或 Metal NPU 协同基准。 |
+
+### 独立诊断（实测）
+
+首次服务已退出，未再次启动 PAS 或重复启动 npud。确认 `activeNpu=0 cbMask=0x1` 后，用配套库、`X1E_NPU_DAEMON=0 X1E_NPU_DEBUG=1` 只打开一次 User PD 并进行 module_open：
+
+```text
+session_open rc=0
+perf_vote rc=0
+h=0 m=0 rc=0x0 path=apps_std
+h=1 m=19 rc=0x0 path=libx1e_npu_skel.so
+h=0 m=0 rc=0x5 path=apps_mem
+module_open rc=-2147482618 (0x80000406) handle=0
+error="mmap hdrs failed (0x1000 B) at 0x0"
+next2 exit rc=0x8000040d running=0
+session_closed
+```
+
+最终 `tx=24 rx=23 invOk=23 invErr=0 invTo=0 activeNpu=0 cbMask=0x1 rootPdStage=5`，PAS `class=OK crash=""`，VPU 仍 Ready；临时 IRQ/coherent 开关已恢复为 0，未残留 npud/x1e-aned，原 `com.apple.aned` 仍运行。系统仍使用该已启动的候选编译版本。
+
+### 与历史修复的核对及下轮移植要求
+
+- **实测**　本机两份 DSP 模块摘要均为 `c7d72ca05562cdf4e67e3a8fc02bd5551c1805b13513d976c403dfa9e09fc66f`。两个 LOAD 段为 `off/vaddr=0x0`、`0x26000`，实际 `p_align=0x10000`。旧 fork 已验收模块及本机同源 `fastrpc_shell_unsigned_3` 的 LOAD 对齐均为 `0x1000`；安装的两份 shell、libc++、libc++abi 摘要逐项一致。
+- **源码核对**　`5057ceb` 中 `X1EFastRpcCore.c` 的 `remotectl_open` 只接受 `apps_std`，其 `X1E_FRPC_AEE_EUNSUPPORTED` 返回值为 `0x5`；对应 `X1EFastRpcCore.h`、`libcdsprpc.c` 及 `X1ECdspService.cpp` 缺少 `apps_mem` 回调与 MEM_MAP/MEM_UNMAP 分发。此次现场与 2026-12-18 第十一轮原始缺陷相同（见 `docs-dev/archive/VERIFY-DEV-20261215-1219.md`），fork 的 `74a2e60` 曾修通，`a1625f6` 又补充映射与清理的并发修复。
+- **推断**　优先在上游候选的独立工作树移植 `74a2e60` 中的 CDSP/FastRPC `apps_mem` 子改动，并针对 `a1625f6` 的映射生命周期修改检查兼容性。保留上游 Metal、NPU graph、IRQ/coherent 及启动守卫，保留现有 480 KiB iSC 保护。不能整文件套用旧 fork 驱动；上游 `X1ECdspMethodSurfaceRW=10`，而 fork 的 `MemMap=10` / `MemUnmap=11`，应保留 `SurfaceRW=10`，将迁入的 MemMap/Unmap 分配至未占用的 11/12，并同步 kernel 与 userland 的 ABI/调用和测试。
+- **下一轮构建**　在上游 `tools/cdsp-npu/build.sh` 的 Hexagon link 增加 `-Wl,-z,max-page-size=0x1000`，用 `llvm-readelf -lW` 明确断言两个 LOAD 的 Align 均为 `0x1000`，RX/RW 不重叠。此次取证已确认 `apps_mem` 缺失是直接阻塞，LOAD 对齐为另一项回归，待配套重建实测。KC、`libcdsprpc.dylib`（同一 selector ABI）和 DSP 模块必须成套更新；其他候选文件可在摘要相同情况下复用。运行 `test_apps_mem_reverse_rpc`（包括 32/64 位 map/unmap 及 unsupported 分支）、原版宿主和 QEMU 测试，随后回读核对。
+- **下一轮验收顺序**　干净启动并通过 60 秒 VPU 守卫；独立 User PD 先确认 `apps_mem` open 返回 0、map/unmap 成功、`module_open` 返回非零 handle 并回收；启动唯一 npud，核对 HMX、8 MiB VTCM 和 graph 正确性，复测此前 0.5 s / 15 s 空闲恢复。通过后再进行 ANE 服务切换和 Live Text。Apple 服务独立参考本轮无法取得，可先按样张生成器明文逐行核对，再以通过的 transcript 作为重复性基准，记录参考方式差异。原 fork T02 SIGKILL / W8A8 仍待验。
