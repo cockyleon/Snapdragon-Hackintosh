@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: macos-upstream-boot-ok-apps-mem-unsupported
+status: apps-mem-v2-offline-verified-not-deployed
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -185,3 +185,23 @@ session_closed
 - **推断 / 下轮**　NPU 复验候选若需保持用户原先的日常性能/温控体验，需复核或移植原 fork 的 GPU/CPU 调频默认值、gov=4、跨环同步及相关驱动实现，并与上游 ABI 兼容；只重写启动参数无法恢复缺失的内核功能。本次为只读排查，实时参数、HUD 偏好及 ESP 均未修改。
 
 - **用户决定（2026-12-19）**　暂时接受上游原生 GPU/CPU 默认性能配置，X1EHud 显示「自定」也暂不处理。NPU 后续修复继续维持这套性能参数；fork 的静音均衡 / 流畅均衡、`gov=4` 和 GPU 跨环同步保留上述差异及历史实测，待用户对功耗、噪音、流畅度或其他体验不满意并提出恢复时，再按需复核和恢复。当前不安排性能档位迁移或调整。
+
+
+## 8. 2026-12-19 第二十轮 Linux 复核与独立候选（未部署）
+
+**现场与停测范围**　从 macOS 的 dev 快进至 `ea32063`，保留第 7 节及 HUD 记录。只读复核原验收清单 12/12。上次 macOS 的 iSC 环已回卷，末尾为正常重启流程，当前保留片段中未找到 CDSP 故障现场。诊断依据为第 7 节实机反向 RPC 记录和本轮同请求对照。现场能打开 User PD 并读取 skel，随后 `apps_mem` open 报 0x5，加载 ELF 头失败，npud 返回 -2。没有进程被强杀的证据。未到 HMX、实况文本或 T02 强杀 / W8A8 验收。
+
+**改动**　在 `t03/5057ceb-isc-480k` 分支的 `2ee9c93` 上移植 `74a2e60` 和 `a1625f6` 的相关部分（源码树 `dea44f69716f`）。保留上游 IRQ、coherent、Metal、启动守卫、性能参数和 480 KiB 日志环。dev 驱动保持原状。
+
+- 内核和 libcdsprpc 共享 ABI v2。保留 SurfaceRW=10，新增 MemMap=11、MemUnmap=12。新库直连时在创建 User PD 前拒绝不匹配的内核。只为 User PD 加载器创建专属映射，串行化页表变更，按归属唤醒挂起的 RPC，解映射失败保留记录。超时退出时由尚在运行的监听线程回收会话。
+- **离线实测**　对原版与候选发送相同 remotectl_open 请求，原版 `rc=0x5 handle=0 dlret=5`，候选注册模拟回调后 `rc=0 handle=2 dlret=0`。句柄 2 指 apps_mem，DSP 模块句柄仍待真机验证。ASan/UBSan 宿主 3 项通过，含 32/64 位映射与解映射、无回调、无效参数和短回复缓冲。另用抽取的关闭逻辑模拟 200 次正常退出和 1 次超过 3 秒的延迟退出，均只回收一次。输出比较 30 项、Python 4+4 项通过，Hexagon QEMU DWConv3 结果 PASS。
+- **离线实测**　26C60 KC_ONLY 重链及原版校验通过，Darwin 27.3.0，108 成员，444 区段无重叠，94 Apple kext 匹配。对照上轮 54 个对象，5 个变化限于 CDSP 和共享 FastRPC 的 GopDisplay，NVMe 对象、trustcache、gpuaddon 及菜单不变。Hexagon 两个 LOAD 均为 0x1000，RX / RW 不重叠。此前 0x10000 对齐是否独立导致失败尚未验证。Linux 使用本机 macOS 26.1 SDK 与 ld64.lld 交叉链接 arm64 库，37 个导出符号与上机库一致，含 ad hoc 签名，未在 Mac 上做 codesign 或装载验证。
+- **产物**　独立工作树的 `build/SHA256.linux` 10 项核对通过。上轮 9 项已保留在 `build/pre-apps-mem/` 并校验。候选 SHA-256 如下。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| kc-x1e.macho | `fad527c8a6de995524351569731212125b0b8dce4fc576b5efd0874d1004bb68` |
+| libcdsprpc.dylib | `1e12422b1ee0d83908efa65fccb9b217c7bd132d785646a1e95a5ceba9cfb016` |
+| libx1e_npu_skel.so | `fe477e3f237a7c1a31df681bf707f70e4b6e983829a00a09e5792b0352b06832` |
+
+**待验证**　当前 ESP、运行库、两份 DSP、旧 verify 套件和 ANE 服务均保持第十九轮状态。后续取得部署确认、备份并核对签名后，需成套部署 KC 和配套文件、ABI v2 库及两份 DSP，更新独立验收清单。旧 start.sh 会直接启动 npud，不能代替首次独立模块检查。干净启动先过 60 秒 VPU 守卫，只启动一次 PAS，确认 apps_mem、map/unmap、非零 module_open 句柄和关闭回收，再启动单个 npud，核对 hmx=1、vtcm=8192、空闲恢复、graph 及实况文本。任一步失败即停，保留首错与统计。
