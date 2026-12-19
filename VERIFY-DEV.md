@@ -2397,3 +2397,61 @@ sudo bash ~/Snapdragon-Hackintosh/build/deploy-macos-after-reboot.sh
    # 预期：26C60、Mac17,11、MenuBarAgent 正常运行、codesign 通过；空闲时顶部无常驻黑色胶囊，发起屏幕共享/隔空投送时活动卡片正常弹出，断开 15 秒后隐藏。
    # 若需回退：在 Linux 单独挂载 vol=0 恢复 build/dynamic-island/orig-backup/{MenuBarAgent,CodeResources}，并恢复 build/efi-old-backups/kc-x1e.macho.trustcache.bak-20261219-pre-island。
    ```
+
+### 5. macOS 端全项实机验收结果（2026-12-19 13:10，已重启进新 KC 与部署后的系统）
+
+#### 5.1 仓库同步（实测 PASS）
+- 校验工作区中由 Linux 部署脚本同步过来的 4 个改动文件与 `../linux-dev-latest.bundle`（`96b8969`）逐字节一致后，执行 `git pull --ff-only ../linux-dev-latest.bundle dev`，本地 `dev` 从 `096f424` 干净快进至 `96b8969`。
+
+#### 5.2 验收 ① — AppleSMC `type-0/1` 新 KC（实测 PASS）
+- 本次启动时间：`kern.boottime = Sat Dec 19 12:58:36 2026`（`Darwin 25.5.0`）。
+- **`thermalmonitord` 刷屏已消除（实测）**：
+  - 注：在 `zsh` 中 `log` 为 shell 内建命令，需使用 `/usr/bin/log`；`X1EAppleSmc` 的 `IOLog` 启动行未进入 `/usr/bin/log show` 默认/info 流，故通过 `thermalmonitord` 行为、`ioreg` 与直接用户态 IOKit 探针三路交叉实测确认：
+  - `/usr/bin/log show --start "2026-12-19 12:58:35" --style compact --predicate 'process == "thermalmonitord"'` 共 48 行，均集中在开机初始化阶段（`12:58:55`–`12:59:04.920`），末段出现 `Write failed for key '<private>' (0x0, 0x84)`（`0x0=kIOReturnSuccess`、`0x84=kSmcKeyNotFound`，表明已成功连上 `AppleSMC` 而非被 `type=0` 拒绝）；**`12:59:05` 之后为 0 行**，无任何 `type=0` 被拒刷屏。
+  - 实测前 `ioreg -r -c AppleSMC -l -d 2` 中未出现 `X1EAppleSmcRefusedClients` 属性，仅见正常 `AppleSMCClient`（`systemstats`、`spindump`、`Siri AI`）。
+- **直接 IOKit `type=0/1/2` 实测（使用仓库 `X1EAppleSmcProto.h` `SmcParam80` 80B 结构）**：
+  - `IOServiceOpen(type=0)` -> `kr=0x0`：`selector=2`（80B）`BSCL` `GetKeyInfo` 返回 `kr=0x0 outSize=80 smc=0x00 dataSize=1 dataType=0x75693820 ('ui8 ')`，`ReadKey` 返回 `kr=0x0 smc=0x00 val=0x00`，`cmd=8 (GetKeyFromIndex)` 返回 `kr=0x0 smc=0xb8`；
+  - `IOServiceOpen(type=1)` -> `kr=0x0`：上述三项返回结果完全一致；
+  - `IOServiceOpen(type=2)` -> `kr=0xe00002c7`（`kIOReturnUnsupported`，符合预期）。
+
+#### 5.3 验收 ② — `test_x1e_s2idle.sh` macOS 直接运行（实测 PASS）
+- 直接运行 `bash tools/stage1-kernel/test_x1e_s2idle.sh`（无需手动加 `-Wno-macro-redefined` 或改 sanitizer 参数）：
+  - `test_x1e_s2idle (plain): PASS`（#1–#28 全绿）；
+  - `test_x1e_s2idle (sanitizers): PASS`（#1–#28 全绿，Darwin 自动仅启 `-fsanitize=undefined`）。
+
+#### 5.4 验收 ③ — NativeMetal `91d38c1 + PR #20` 三探针回归与 `layers` GMEM 路由缺陷定位（实测 2 PASS / 1 发现根因）
+- **产物校验（实测 PASS）**：
+  - `/Library/GPUBundles/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2` SHA-256 为 `d0edac19f46f14d7ae48932b4c7a89526efb1175859674cb6b9b3e08cfec02a2`，与第 1 节 Linux 交叉编译产物一致；`/Library/GPUBundles/.NativeAdrenoMetalV2.bundle.v59.bak` 回退备份完整在位。
+- **探针 1：`surface_callback_order`（实测 3/3 PASS）**：
+  - `/tmp/surface_order --require-visible` 连续 3 轮均为 `rc=0`：`scheduled=90 early=0 completed=90 stale=0 order_errors=0`。
+  - 对照 `NATIVE_METAL_SURFACE_CALLBACK=0 /tmp/surface_order`：`scheduled=90 early=90 completed=90 stale=0 order_errors=0`，证实 PR #20 `f22a67c` 相邻 IOSurface 写入与空通知回调串行顺序修复生效。
+- **探针 2：`submission_wait`（实测 3/3 PASS）**：
+  - `/tmp/submission_wait --require-submit` 连续 3 轮均为 `rc=0`：`rounds=8 gate_timeouts=0 errors=0`（`submit_ms=0.762 / 0.832 / 1.224`），证实 `7a26f74` 提交等待与调度回调解耦生效。
+- **探针 3：`sysmem_layer_chain`（实测：默认路由 3/3 FAIL，`SYSMEM` 路径 3/3 PASS — 定位到 `91d38c1` GMEM 分层路由缺陷）**：
+  - **默认运行（无环境变量）**：3/3 `rc=1`，均输出 `rp=32x32(mrt=1,lay=3)`，结果均为：
+    - `target=0 bad_voxels=31744/32768 bad_planes=31/32`
+    - `target=1 bad_voxels=31744/32768 bad_planes=31/32`
+    - 逐层采样实测：`z=0` 全部正确（如 `target=0 z=0: 0x0110cc07 == exp`），但 `z=1..31` 全为 `0x00000000`（对比旧 `v59` 基线为 `32768/32768`、`32/32` 全坏）。
+  - **A/B 排查实测**：
+    - `NATIVE_METAL_FORCE_SYSMEM=1 /tmp/layers`：**3/3 PASS（`rc=0`）**，`target=0/1` 均为 `bad_voxels=0/32768 bad_planes=0/32`；
+    - `NATIVE_METAL_PREFER_SYSMEM_1X=1 /tmp/layers`：**PASS（`rc=0`）**，`target=0/1` 均为 `bad_voxels=0/32768 bad_planes=0/32`；
+    - 单独关闭 `NATIVE_METAL_DISABLE_SYSMEM_FAST_CHAIN=1`、`NATIVE_METAL_DISABLE_3D_TILED=1`、`NATIVE_METAL_DISABLE_3D_UBWC=1`、`NATIVE_METAL_DISABLE_A740_3D_SYSMEM_1X=1`、`NATIVE_METAL_DISABLE_SINGLE_TILE_GMEM_OPT=1`、`NATIVE_METAL_DISABLE_HW_VSC=1`，或去掉前置 2D pass / 将 3 个 pass 拆成独立 CB，默认均仍复现 `bad_planes=31/32`（仅 `z=0` 正确）。
+    - **扩展尺寸/类型矩阵实测**（默认 vs `NATIVE_METAL_FORCE_SYSMEM=1`）：
+      - `3D 32x32x32 Unknown->Store`：默认 `31/32` 坏（`z=0` 对，`z>=1` 为 0）→ `FORCE_SYSMEM=1` `0/32` PASS；
+      - `3D 32x32x32 Store`：默认 `31/32` 坏 → `FORCE_SYSMEM=1` `0/32` PASS；
+      - `2DArray 32x32x32 Store`：默认 `31/32` 坏 → `FORCE_SYSMEM=1` `0/32` PASS；
+      - `3D 256x256x8 Store`：默认 `7/8` 坏 → `FORCE_SYSMEM=1` `0/8` PASS；
+      - `3D 512x512x8 Store`：默认 `8/8` 坏（`z=0` 亦被覆盖为 `0x640d20c4`，`z>=1` 为 0）→ `FORCE_SYSMEM=1` `0/8` PASS。
+  - **结论与待办（实测 + 推断）**：
+    - **已实测证实**：PR #20 `3ac232e` 在 `sysmem_3d.cpp` `fc_bunch` 中补写 `GRAS_CL_ARRAY_SIZE` 的修复**在 SYSMEM 路径上完全生效**（3/3 与 5/5 矩阵全绿）；
+    - **根因推断**：`NativeMetal 91d38c1` 在 `cpp/pm4-a740/src/emitter.cpp` 的 GMEM-vs-SYSMEM 路由中未将分层渲染 pass（`renderTargetArrayLength > 1` / `rp.reserved > 1u`，含 `MTLTextureType3D` 与 `MTLTextureType2DArray`）强制降级至 SYSMEM，导致默认落入 GMEM 路径并在 GMEM tile resolve 时丢失 `z >= 1` 切片（多 tile 场景如 `512x512x8` 甚至连 `z=0` 也会被覆盖）。
+    - **下一步待办（Linux 侧）**：检查 `build/stage4-native-metal-next/src/cpp/pm4-a740/src/emitter.cpp` 中 GMEM 资格判定，为 `rp.reserved > 1u`（分层渲染 pass）增加强制走 SYSMEM 守卫，回写 `tools/stage4-native-metal/patches/NativeMetal-91d38c1-x1e.patch` 后重编并在 macOS 上复测默认 `/tmp/layers`（不带任何环境变量）。
+
+#### 5.5 验收 ④ — 灵动岛按需隐藏（26C60）（系统校验实测 PASS，UI 交互待人工目视确认）
+- `sw_vers`：`macOS 27.3` / `BuildVersion 26C60`；`sysctl -n hw.model`：`Mac17,11`；
+- `pgrep -al MenuBarAgent`：`657 MenuBarAgent` 正常运行，系统日志活跃无崩溃；
+- 文件 SHA-256 逐字节匹配 `build/dynamic-island` 补丁产物：
+  - `/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent`：`7570555c861d137ed41455c29987d9145d0fd1c8cb0730d5b86c92a889cd4e0a`
+  - `/System/Library/CoreServices/MenuBarAgent.app/Contents/_CodeSignature/CodeResources`：`7bc6b26cdbcbade44f571a7e78e2b9398d39c57b8a0829e7d5432a99cfc2785c`
+- `codesign --verify --strict --all-architectures --verbose=2 /System/Library/CoreServices/MenuBarAgent.app`：`valid on disk`、`satisfies its Designated Requirement`（PASS）。
+- **待人工目视确认**：空闲时顶部菜单栏中央无常驻黑色胶囊；发起屏幕共享 / 隔空投送时活动卡片正常弹出，断开约 15 秒后自动隐藏。
