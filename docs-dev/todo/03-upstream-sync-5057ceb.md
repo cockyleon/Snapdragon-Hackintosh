@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: apps-mem-v2-offline-verified-not-deployed
+status: apps-mem-v2-deployed-awaiting-macos
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -205,3 +205,16 @@ session_closed
 | libx1e_npu_skel.so | `fe477e3f237a7c1a31df681bf707f70e4b6e983829a00a09e5792b0352b06832` |
 
 **待验证**　当前 ESP、运行库、两份 DSP、旧 verify 套件和 ANE 服务均保持第十九轮状态。后续取得部署确认、备份并核对签名后，需成套部署 KC 和配套文件、ABI v2 库及两份 DSP，更新独立验收清单。旧 start.sh 会直接启动 npud，不能代替首次独立模块检查。干净启动先过 60 秒 VPU 守卫，只启动一次 PAS，确认 apps_mem、map/unmap、非零 module_open 句柄和关闭回收，再启动单个 npud，核对 hmx=1、vtcm=8192、空闲恢复、graph 及实况文本。任一步失败即停，保留首错与统计。
+
+## 9. 2026-12-19 第二十轮部署（候选 `69c2099`，dev 文档基线 `7e10d92`）
+
+**Linux 实测**　先比对第十九轮启动文件、运行库、两份 skel、Metal 及两端记录。已在 Linux 仓库 `build/esp-backup/pre-t03-abi2-*` 留存 GPT、ESP 镜像、UniXNU、Data 原文件、三份文档和摘要。ESP 仅更换第 8 节的 KC 和同次 ADT，未改菜单、DarwinBoot、trustcache、gpuaddon、BootOrder 或 BootNext。唯一 macOS 27 条目为 979/1023 字节，保留 Linux 和 Windows 回退。Data 仅替换 libcdsprpc.dylib 和两处 libx1e_npu_skel.so，保留原件为同路径 .before-abi2。已核对两端安装文件并重新只读挂载 Data 回读。未切换 ANE 服务或新增自动启动作业。
+
+**验收准备**　新入口 `verify-v2` 与旧 `verify` 分开保存。Linux 交叉构建的 module-check 和 ABI v2 库分别通过 9 页、22 页 ad hoc CodeDirectory 摘要检查。外层脚本 15 个模拟场景通过。Mac 上的 codesign、动态装载和 CDSP 硬件调用仍待实测。首次进入 macOS 后，在 Mac 项目根目录运行：
+
+```bash
+cd build/upstream-npu-5057ceb/verify-v2
+sudo bash start.sh
+```
+
+脚本检查签名与内容，等待 60 秒并二次确认 VPU，就绪后只尝试一次 PAS。先用独立 User PD 打开并关闭模块，确认 apps_mem、映射、解映射和回收，要求 activeNpu=0、cbMask=0x1 且无调用错误、超时，随后才在前台启动唯一 npud。另开终端执行 `/usr/local/bin/x1e-ane-stat`，核对 online、hmx=1、vtcm=8192。失败保留首次报错、Module log 路径及 stats，本次启动不要重复写 PAS 或再跑旧脚本。如黑屏或复位，下一次直接进 Linux 取 iSC 日志。回退需配套恢复上轮 KC、ADT、库和两份 DSP，不得单换内核。此轮未重启，未验证 HMX、空闲恢复或实况文本。
