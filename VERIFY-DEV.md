@@ -2244,35 +2244,39 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
 
 ### 1. 本轮已合入并离线验证
 - **AppleSMC `type-0/1` 协议拆分与宿主单测**（来自 `1fd0881`）：更新 `tools/stage1-kc/native-display/X1EAppleSmc.h`，新增 `X1EAppleSmcProto.h` 与 `test_apple_smc.cpp`，并同步 `X1EGopDisplay.cpp` 一行注册日志（`type-1 only` → `type-0/1`），消除 `thermalmonitord` `type=0` 被拒刷屏（下次重编 KC 时生效）。
-  - 验证：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined` 编译运行通过（`PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified`）。
-- ~~**26C60 灵动岛可选工具与单测**（来自 `ff6354d`）~~：**已取消并移除**（提交 `cbbc2d7` 删除 `tools/macos/dynamic_island.py` 与 `tools/macos/test_dynamic_island.py`）。
-- **NativeMetal 独立探针与 UBWC 补丁脚本**（来自 `PR #20`、`1fd0881`）：新增 `tools/stage4-native-metal/patch-scanout-ubwc.py` 及 `probes/{metal-output.md,submission_wait.mm,surface_callback_order.mm,sysmem_layer_chain.mm}`；`patch-scanout-ubwc.py` 通过 `py_compile`。
+  - Linux 侧验证：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined` 编译运行通过（`PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified`）。
+  - macOS 本机验证（`26C60`，保留 `10:54` 实测）：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined` 编译运行通过（同上 PASS 输出）。注：本机 X1E 内核下 ASan 报 `ReserveShadowMemoryRange failed (errno: 12)`，macOS 端宿主单测需仅开 UBSan。
+- ~~**26C60 灵动岛可选工具与单测**（来自 `ff6354d`）~~：**已取消并移除**（Linux 提交 `cbbc2d7` 删除 `tools/macos/dynamic_island.py` 与 `tools/macos/test_dynamic_island.py`）。
+  - 保留取消前 macOS `26C60` `10:54` 实测记录：`unittest` 6/6 通过（0.300s），`--system / --check` 通过；`--system /` 因原系统 `MenuBarAgent.app` 带 `SF_RESTRICTED` 标志导致非 root `ditto` 报 `Operation not permitted`，且 `/` 为只读 APFS、SIP `enabled`，无法在线替换；现已按要求取消，不再推进。
+- **NativeMetal 独立探针与 UBWC 补丁脚本**（来自 `PR #20` / `82c86c3`、`1fd0881`）：新增 `tools/stage4-native-metal/patch-scanout-ubwc.py` 及 `probes/{metal-output.md,submission_wait.mm,surface_callback_order.mm,sysmem_layer_chain.mm}`；`patch-scanout-ubwc.py` 通过 `py_compile`。
 
-### 2. macOS 端验证清单（`git pull` 到合并后提交即可执行）
-- **① 确认灵动岛工具已移除**：
-  ```sh
-  test ! -e tools/macos/dynamic_island.py && test ! -e tools/macos/test_dynamic_island.py && echo "OK: removed"
-  ```
-- **② 编译并运行 AppleSMC `type-0/1` 宿主单测**（无需重编 KC）：
-  ```sh
-  clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
-    tools/stage1-kc/native-display/test_apple_smc.cpp -o /tmp/test_apple_smc && /tmp/test_apple_smc
-  ```
-  - 预期输出：`PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified`。
-  - 注：`X1EAppleSmc.h` / `X1EGopDisplay.cpp` 的实机日志变化（`type-1 only` → `type-0/1` 及 `thermalmonitord` `type=0` 不再被拒）需在**下次重编并部署 KC 后**复核。
-- **③ 编译并运行 NativeMetal 三个独立探针**（见 `tools/stage4-native-metal/probes/metal-output.md`；当前驱动未打补丁时先跑默认基线，仅在候选补丁版上加 `--require-submit` / `--require-visible`）：
-  ```sh
-  cd tools/stage4-native-metal/probes
-  xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation sysmem_layer_chain.mm -o /tmp/layers
-  xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation -framework IOSurface surface_callback_order.mm -o /tmp/surface_order
-  xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation submission_wait.mm -o /tmp/submission_wait
-  for i in 1 2 3; do /tmp/layers; /tmp/surface_order; /tmp/submission_wait; done
-  ```
-  - 记录每个探针 3 轮输出：`layers` 两个目标的 `bad_voxels`/`bad_planes` 应为 0；`surface_order` 记录是否出现 `early` 及完成回调旧像素/乱序；`submission_wait` 记录超时次数与回调顺序。
-- **④ `patch-scanout-ubwc.py` 仅做语法检查**（**切勿直接运行**！该脚本无 `--help`，会原地修改 `sys.argv[1]` 或默认 `~/x1e-native-metal/src`）：
-  ```sh
-  python3 -m py_compile tools/stage4-native-metal/patch-scanout-ubwc.py && echo "OK: syntax"
-  ```
+### 2. 同步与验证中发现的问题及 macOS 端待复测清单
+- **同步根因（已通过 `git bundle` 补救）**：Linux 侧未配置 GitHub 凭据无法 `git push origin dev`（按默认规则亦不自动推送），因此进入 macOS 时 `origin/dev` 仍停在 `5657d89`，导致 macOS 端初看仅同步了文档与 `dynamic_island`。现已合并 `origin/dev` 文档、移除灵动岛，并向 macOS 项目父目录投递完整 `git bundle`（覆盖 `47988bb` / `5657d89` 至最新 `dev` 全部提交）。
+- **`upstream` HTTPS 超时**：macOS 端访问 `https://github.com/sqlsec/Snapdragon-Hackintosh.git` 挂起超时；改走 SSH `git@github.com:sqlsec/Snapdragon-Hackintosh.git` 可正常拉取 `upstream/main`（`ff6354d`）。
+- **macOS 端待执行验证（导入 `git bundle` 后）**：
+  1. **确认灵动岛工具已移除**：
+     ```sh
+     test ! -e tools/macos/dynamic_island.py && test ! -e tools/macos/test_dynamic_island.py && echo "OK: removed"
+     ```
+  2. **复核 AppleSMC `type-0/1` 宿主单测**（X1E macOS 下仅开 UBSan，勿开 ASan）：
+     ```sh
+     clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined \
+       tools/stage1-kc/native-display/test_apple_smc.cpp -o /tmp/test_apple_smc && /tmp/test_apple_smc
+     ```
+     - 注：`X1EAppleSmc.h` / `X1EGopDisplay.cpp` 的实机日志变化（`type-1 only` → `type-0/1` 及 `thermalmonitord` `type=0` 不再被拒）需在**下次重编并部署 KC 后**复核。
+  3. **编译并运行 NativeMetal 三个独立探针**（见 `tools/stage4-native-metal/probes/metal-output.md`；当前驱动未打补丁时先跑默认基线，仅在候选补丁版上加 `--require-submit` / `--require-visible`）：
+     ```sh
+     cd tools/stage4-native-metal/probes
+     xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation sysmem_layer_chain.mm -o /tmp/layers
+     xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation -framework IOSurface surface_callback_order.mm -o /tmp/surface_order
+     xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation submission_wait.mm -o /tmp/submission_wait
+     for i in 1 2 3; do /tmp/layers; /tmp/surface_order; /tmp/submission_wait; done
+     ```
+     - 记录每个探针 3 轮输出：`layers` 两个目标的 `bad_voxels`/`bad_planes` 应为 0；`surface_order` 记录是否出现 `early` 及完成回调旧像素/乱序；`submission_wait` 记录超时次数与回调顺序。
+  4. **`patch-scanout-ubwc.py` 仅做语法检查**（**切勿直接运行**！该脚本无 `--help`，会原地修改 `sys.argv[1]` 或默认 `~/x1e-native-metal/src`）：
+     ```sh
+     python3 -m py_compile tools/stage4-native-metal/patch-scanout-ubwc.py && echo "OK: syntax"
+     ```
 
 ### 3. 已确认 `HEAD` 已有或无需改动
 - `PR #17`（`1c3b228` `SnapI2CHID` ABBA 死锁修复）：`HEAD` 已完整包含，且保留本地 `X1ETlmmHidIrq.h` 改动；
