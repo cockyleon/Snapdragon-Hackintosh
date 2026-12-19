@@ -246,7 +246,7 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
     if (!vtcm_base || scratch_cap < 512u * 1024u || !M || !N || !K ||
         M > 65535u || N > 65535u || K > 32768u) return -1;
     const uint32_t transB = (flags & X1E_NPU_GEMM_FLAG_TRANSB) ? 1u : 0u;
-    const uint32_t a_is_u8 = (flags & (1u << 6)) ? 1u : 0u;
+    const uint32_t a_is_u8 = (flags & X1E_NPU_W8A8_FLAG_A_U8) ? 1u : 0u;
     const uint32_t act = (flags & X1E_NPU_FLAG_ACT_MASK) >> X1E_NPU_FLAG_ACT_SHIFT;
 
     const uint32_t n_nt  = (N + 31u) >> 5;
@@ -343,7 +343,8 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
                 hmx_store_cvt_cm(out_tile + 2048u, 63u << 5);
             }
         }
-        x1e_w8a8_unpack_hilo_to_f16(vtcm_out, C_f16, m0, m_cur, a_scales, w_scales, bias, shift_p, N, act);
+        x1e_w8a8_unpack_hilo_to_f16(vtcm_out, C_f16, m0, m_cur, a_scales, w_scales,
+                                       bias, shift_p, N, act, flags & X1E_NPU_W8A8_FLAG_SCALAR_UNPACK);
     }
 
     x1e_hmx_hw_unlock_scoped(w8_hmx_lrc);

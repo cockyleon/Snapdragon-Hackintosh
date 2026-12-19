@@ -90,6 +90,8 @@ int  x1e_npu_get_timeout_stats(x1e_npu_session_t *sess, uint64_t *listener_to, u
 /* CONV2D: weights are [Co, Ci_g, KH, KW+1] with a zero tap appended (KW odd, stride_w 1/2), the layout
  * x1e_convt_rowpack_worker packs directly. A skel without the row-buffered pack must not run such plans. */
 #define X1E_NPU_CONV_FLAG_KW_PADDED         (1u << 6)
+#define X1E_NPU_W8A8_FLAG_A_U8              (1u << 6)
+#define X1E_NPU_W8A8_FLAG_SCALAR_UNPACK     (1u << 7) /* Diagnostic, keep HMX computation. */
 #define X1E_NPU_FLAG_ACT_SHIFT              8u
 #define X1E_NPU_FLAG_ACT_MASK               (0xFu << X1E_NPU_FLAG_ACT_SHIFT)
 #define X1E_NPU_FLAG_WITH_ACT(act)          (((uint32_t)(act) & 0xFu) << X1E_NPU_FLAG_ACT_SHIFT)

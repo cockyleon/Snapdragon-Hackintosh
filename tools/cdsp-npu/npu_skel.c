@@ -15,8 +15,8 @@
 #define VLEN_BYTES 128u
 #define MAX_THREADS 4u
 #define STACK_BYTES 16384u
-#define X1E_NPU_SKEL_ABI_VER  0x00010009u /* bump on every skel op/precision change */
-#define X1E_NPU_SKEL_TAG_HASH 0x76313069u /* "v10i" */
+#define X1E_NPU_SKEL_ABI_VER  0x0001000au /* bump on every skel op/precision change */
+#define X1E_NPU_SKEL_TAG_HASH 0x7631306au /* "v10j" */
 #define ENABLE_WORKER_THREADS 1
 #define ENABLE_HAP_POWER 1
 #define ENABLE_HVX_RESERVE 1
@@ -1582,6 +1582,13 @@ int x1e_npu_skel_handle_invoke(uint64_t handle, uint32_t sc, dsp_remote_arg_t *p
         if (!g_pool.hmx_locked || !g_pool.vtcm_base) return -4;
         const uint32_t *prm = (const uint32_t *)pra[0].buf.pv;
         const uint32_t M = prm[0], N = prm[1], K = prm[2], flags = prm[3];
+        const uint32_t a_bytes = (flags & X1E_NPU_W8A8_FLAG_A_U8) ? 1u : 2u;
+        if (!M || !N || !K || M > 65535u || N > 65535u || K > 32768u ||
+            pra[1].buf.nLen < (uint64_t)M * K * a_bytes ||
+            pra[2].buf.nLen < (uint64_t)N * K ||
+            (n_in >= 4u && pra[3].buf.nLen < N * sizeof(float)) ||
+            (n_in >= 5u && pra[4].buf.nLen < N * sizeof(__fp16)) ||
+            pra[n_in].buf.nLen < (uint64_t)M * N * sizeof(__fp16)) return -3;
         const float *w_scales = (n_in >= 4u) ? (const float *)pra[3].buf.pv : NULL;
         const __fp16 *bias = (n_in >= 5u) ? (const __fp16 *)pra[4].buf.pv : NULL;
         __fp16 *C = (__fp16 *)pra[n_in].buf.pv;

@@ -47,15 +47,145 @@ static int run_child_alloc_and_die(int ready_fd) {
     if (x1e_npu_open(&s, 1) != 0 || !s) return 1;
     x1e_npu_buf_t b;
     if (x1e_npu_alloc(s, 4u * 1024u * 1024u, 0, &b) != 0) return 2;
-    (void)x1e_npu_perf_vote(s, 1, 0);
+    if (x1e_npu_perf_vote(s, 1, 0) != 0) return 4;
     if (ready_fd >= 0 && write(ready_fd, "R", 1) != 1) return 3;
     sleep(10);
     return 0;
 }
 
+static int check_echo(x1e_npu_session_t *sess, uint32_t hmod, uint32_t token) {
+    uint32_t out[4] = {0};
+    x1e_npu_arg_t args[] = {{&token, sizeof(token), 0, 0}, {out, sizeof(out), 0, 0}};
+    int rc = x1e_npu_invoke(sess, hmod, X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_ECHO, 1, 1), args, 5000);
+    printf("ECHO token=0x%x rc=%d got=0x%x\n", token, rc, out[0]);
+    return rc || out[0] != (token ^ 0x5A5A1234u) ? 3 : 0;
+}
+
+/* Run the page-sized output first. Never consume partial output or time failed RPCs. */
+static int run_w8a8(x1e_npu_session_t *sess, uint32_t hmod, int large, int scalar) {
+    const uint32_t M = large ? 1024 : 64, N = large ? 1024 : 32, K = N;
+    const uint32_t flags = X1E_NPU_GEMM_FLAG_TRANSB |
+        (large ? X1E_NPU_W8A8_FLAG_A_U8 : 0) | (scalar ? X1E_NPU_W8A8_FLAG_SCALAR_UNPACK : 0);
+    uint32_t prm[] = {M, N, K, flags};
+    const size_t sizes[] = {M*K*(large ? 1u : 2u), N*K, N*sizeof(float), M*N*sizeof(__fp16)};
+    x1e_npu_buf_t buffers[4] = {0};
+    x1e_npu_arg_t args[5] = {{prm, sizeof(prm), 0, 0}};
+    int result = 4;
+    unsigned allocated = 0;
+    for (; allocated < 4; ++allocated) {
+        if (x1e_npu_alloc(sess, sizes[allocated], 0, &buffers[allocated])) {
+            fprintf(stderr, "W8A8 allocation %u failed\n", allocated);
+            goto done;
+        }
+        args[allocated+1] = (x1e_npu_arg_t){NULL, sizes[allocated], buffers[allocated].buf_id, 0};
+    }
+    uint8_t *u = buffers[0].cpu_ptr;
+    __fp16 *a = buffers[0].cpu_ptr, *c = buffers[3].cpu_ptr;
+    int8_t *b = buffers[1].cpu_ptr;
+    float *s = buffers[2].cpu_ptr;
+    for (unsigned i = 0; i < M*K; ++i) {
+        if (large) u[i] = (i * 5u) % 13u;
+        else a[i] = (__fp16)(((int)(i % 9u) - 4) * 0.25f);
+    }
+    for (unsigned i = 0; i < N*K; ++i) b[i] = (int)((i * 3u) % 7u) - 3;
+    for (unsigned i = 0; i < N; ++i) s[i] = large ? 0.002f : 0.02f;
+    memset(c, 0xff, sizes[3]); /* NaNs expose unwritten rows. */
+    const int reps = large ? 10 : 0;
+    double start = 0;
+    printf("W8A8 %ux%ux%u unpack=%s\n", M, N, K, scalar ? "scalar" : "HVX");
+    for (int i = 0; i <= reps; ++i) {
+        if (i == 1) start = now_ms();
+        int rc = x1e_npu_invoke(sess, hmod,
+            X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_GEMM_INT8_W8A8, 4, 1), args, 15000);
+        if (rc) {
+            fprintf(stderr, "W8A8 %ux%ux%u call=%d rc=%d (0x%08x), stopping\n", M, N, K, i, rc, (unsigned)rc);
+            result = 7;
+            goto done;
+        }
+    }
+    const double ms = large ? (now_ms() - start) / reps : 0;
+    result = check_echo(sess, hmod, 0x12340000u | M | (scalar ? 1u : 0u));
+    if (result) goto done;
+    double worst = 0;
+    unsigned bad = 0;
+    for (unsigned i = 0; i < (large ? 16u : M*N); ++i) {
+        const unsigned m = large ? (i * 97u) % M : i / N, n = large ? (i * 131u) % N : i % N;
+        double ref = 0;
+        for (unsigned k = 0; k < K; ++k)
+            ref += (large ? (double)u[m*K+k] : (double)a[m*K+k]) * b[n*K+k] * s[n];
+        double value = c[m*N+n];
+        double err = isfinite(value) ? fabs(value - ref) : INFINITY;
+        if (err > worst) worst = err;
+        if (err > 0.05 && ++bad <= 4)
+            printf("  W8A8_BAD m=%u n=%u C=%.4f ref=%.4f err=%.4f\n", m, n, value, ref, err);
+    }
+    if (bad) {
+        fprintf(stderr, "W8A8 failed: bad=%u max_err=%.6f\n", bad, worst);
+        result = 8;
+    } else if (large) {
+        printf("HMX_GEMM_W8A8_1024 %ux%ux%u rc=0 avg=%.2fms (%.1f GOPS) sample_err=%.6f\n",
+               M, N, K, ms, 2.0*M*N*K/(ms*1e6), worst);
+    } else {
+        printf("HMX_GEMM_W8A8_VERIFY %ux%ux%u rc=0 max_err=%.6f C[0..2]=[%.3f %.3f %.3f]\n",
+               M, N, K, worst, (double)c[0], (double)c[1], (double)c[2]);
+    }
+done:
+    while (allocated) x1e_npu_free(sess, &buffers[--allocated]);
+    return result;
+}
+
+static int run_kill_test(void) {
+    int ready[2];
+    if (pipe(ready) != 0) { perror("pipe"); return 3; }
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); close(ready[0]); close(ready[1]); return 3; }
+    if (pid == 0) {
+        close(ready[0]);
+        _exit(run_child_alloc_and_die(ready[1]));
+    }
+    close(ready[1]);
+    struct pollfd fd = { ready[0], POLLIN, 0 };
+    char marker = 0;
+    int initialized = poll(&fd, 1, 5000) > 0 && read(ready[0], &marker, 1) == 1 && marker == 'R';
+    close(ready[0]);
+    if (initialized) usleep(500000);
+    const double killed = now_ms();
+    if (kill(pid, SIGKILL) != 0 && errno != ESRCH) { perror("kill"); return 4; }
+    int status = 0;
+    for (;;) {
+        pid_t reaped = waitpid(pid, &status, WNOHANG);
+        if (reaped == pid) break;
+        if (reaped < 0 && errno != EINTR) { perror("waitpid"); return 4; }
+        if (now_ms() - killed >= 5000.0) {
+            fprintf(stderr, "SIGKILL timeout after 5s, child pid=%d\n", (int)pid);
+            return 5;
+        }
+        usleep(1000);
+    }
+    if (!initialized || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "Invalid leak test: ready=%d status=%d\n", initialized, status);
+        return 6;
+    }
+    printf("SIGKILL reaped in %.2f ms\n", now_ms() - killed);
+    usleep(200000);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "--child-leak-test") == 0) {
-        return run_child_alloc_and_die(-1);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    const char *mode = argc == 2 ? argv[1] : NULL;
+    if (mode && !strcmp(mode, "--child-leak-test")) return run_child_alloc_and_die(-1);
+    /* A daemon owns its own PD. Killing its client would not test clientDied. */
+    if (mode && (!strcmp(mode, "--kill-only") || !strcmp(mode, "--idle-only")) &&
+        setenv("X1E_NPU_DAEMON", "0", 1) != 0) return 1;
+    if (mode && !strcmp(mode, "--kill-only")) return run_kill_test();
+    int idle = mode && !strcmp(mode, "--idle-only");
+    int scalar = mode && !strcmp(mode, "--w8a8-scalar");
+    int small = mode && !strcmp(mode, "--w8a8-small");
+    int w8 = mode && !strcmp(mode, "--w8a8-only");
+    if (argc > 2 || (mode && !idle && !scalar && !small && !w8 && strcmp(mode, "--no-leak-test"))) {
+        fprintf(stderr, "Usage: %s [--idle-only|--kill-only|--w8a8-scalar|--w8a8-small|--w8a8-only|--no-leak-test]\n", argv[0]);
+        return 64;
     }
 
     char ts0[256], ts1[256], st0[512], st1[512];
@@ -85,12 +215,40 @@ int main(int argc, char **argv) {
     printf("module_open(%s) rc=%d h=%u err=\"%s\"\n", uri, rc, hmod, dlerr);
     if (rc != 0 || !hmod) { x1e_npu_close(sess); return 2; }
 
+    if (idle) {
+        rc = check_echo(sess, hmod, 0x12345678u);
+        if (!rc) {
+            printf("Idle for 15 seconds\n");
+            unsigned remaining = 15;
+            while (remaining) remaining = sleep(remaining);
+            rc = check_echo(sess, hmod, 0x12345679u);
+        }
+        if (!rc && x1e_npu_module_close(sess, hmod)) rc = 2;
+        x1e_npu_close(sess);
+        return rc;
+    }
+
     /* 1. SYS_INFO */
-    uint32_t sinfo[8] = {0};
+    uint32_t sinfo[10] = {0};
     x1e_npu_arg_t si_args[1] = { { sinfo, sizeof(sinfo), 0u, 0u } };
     rc = x1e_npu_invoke(sess, hmod, X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_SYS_INFO, 0u, 1u), si_args, 5000u);
     printf("SYS_INFO rc=%d arch=0x%x hvx_units=%u pcycles_10k=%u diag=0x%08x vtcm_kb=%u hmx_flags=0x%x hmx_lock_rc=%d dsp_mhz=%u\n",
            rc, sinfo[0], sinfo[1], sinfo[2], sinfo[3], sinfo[4], sinfo[5], (int32_t)sinfo[6], sinfo[7]);
+
+    printf("DSP ABI=0x%08x tag=0x%08x\n", sinfo[8], sinfo[9]);
+    if (rc || sinfo[8] < 0x0001000au) {
+        fprintf(stderr, "W8A8 requires DSP v10j or newer, stopping before compute\n");
+        x1e_npu_close(sess);
+        return 2;
+    }
+    if (scalar || small || w8) {
+        rc = check_echo(sess, hmod, 0x12345678u);
+        if (!rc) rc = run_w8a8(sess, hmod, 0, scalar);
+        if (!rc && w8) rc = run_w8a8(sess, hmod, 1, 0);
+        if (!rc && x1e_npu_module_close(sess, hmod)) rc = 2;
+        x1e_npu_close(sess);
+        return rc;
+    }
 
     /* 2. ECHO latency & 1000-call stability */
     uint32_t in_val = 0x12345678u, out_val[4] = {0};
@@ -541,97 +699,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* (C) W8A8 INT8 accuracy (64x32x32) + 1024^3 TOPS */
-        {
-            const uint32_t wM = 64u, wN = 32u, wK = 32u;
-            x1e_npu_buf_t bA, bB, bS, bC;
-            if (x1e_npu_alloc(sess, (size_t)wM * wK * 2u, 0, &bA) == 0 &&
-                x1e_npu_alloc(sess, (size_t)wN * wK, 0, &bB) == 0 &&
-                x1e_npu_alloc(sess, (size_t)wN * 4u, 0, &bS) == 0 &&
-                x1e_npu_alloc(sess, (size_t)wM * wN * 2u, 0, &bC) == 0) {
-                __fp16 *A = (__fp16 *)bA.cpu_ptr, *C = (__fp16 *)bC.cpu_ptr;
-                int8_t *B = (int8_t *)bB.cpu_ptr;
-                float *S = (float *)bS.cpu_ptr;
-                for (uint32_t i = 0; i < wM * wK; ++i) A[i] = (__fp16)(((int)(i % 9u) - 4) * 0.25f);
-                for (uint32_t i = 0; i < wN * wK; ++i) B[i] = (int8_t)(((int)(i * 3u % 7u)) - 3);
-                for (uint32_t i = 0; i < wN; ++i) S[i] = 0.02f;
-                uint32_t prm[4] = { wM, wN, wK, X1E_NPU_GEMM_FLAG_TRANSB };
-                x1e_npu_arg_t args[5] = {
-                    { prm, sizeof(prm), 0u, 0u },
-                    { NULL, (size_t)wM * wK * 2u, bA.buf_id, 0u },
-                    { NULL, (size_t)wN * wK, bB.buf_id, 0u },
-                    { NULL, (size_t)wN * 4u, bS.buf_id, 0u },
-                    { NULL, (size_t)wM * wN * 2u, bC.buf_id, 0u },
-                };
-                rc = x1e_npu_invoke(sess, hmod, X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_GEMM_INT8_W8A8, 4u, 1u), args, 15000u);
-                double max_err = 0.0;
-                int n_bad = 0;
-                for (uint32_t m = 0; m < wM; ++m) {
-                    for (uint32_t n = 0; n < wN; ++n) {
-                        double ref = 0.0;
-                        for (uint32_t k = 0; k < wK; ++k) ref += (double)(float)A[m * wK + k] * (double)B[n * wK + k] * (double)S[n];
-                        double e = fabs((double)(float)C[m * wN + n] - ref);
-                        if (e > max_err) max_err = e;
-                        if (e > 0.05 && n_bad < 4) {
-                            printf("  W8A8_BAD m=%u n=%u C=%.4f ref=%.4f err=%.4f\n",
-                                   m, n, (float)C[m * wN + n], ref, e);
-                            n_bad++;
-                        }
-                    }
-                }
-                printf("HMX_GEMM_W8A8_VERIFY %ux%ux%u rc=%d max_err=%.6f C[0..2]=[%.3f %.3f %.3f]\n",
-                       wM, wN, wK, rc, max_err, (float)C[0], (float)C[1], (float)C[2]);
-                x1e_npu_free(sess, &bA); x1e_npu_free(sess, &bB); x1e_npu_free(sess, &bS); x1e_npu_free(sess, &bC);
-            }
-        }
-
-        /* (C2) W8A8 INT8 1024^3 TOPS (A pre-quantized U8, B S8) */
-        {
-            const uint32_t wL = 1024u;
-            x1e_npu_buf_t bA, bB, bS, bC;
-            if (x1e_npu_alloc(sess, (size_t)wL * wL, 0, &bA) == 0 &&
-                x1e_npu_alloc(sess, (size_t)wL * wL, 0, &bB) == 0 &&
-                x1e_npu_alloc(sess, (size_t)wL * 4u, 0, &bS) == 0 &&
-                x1e_npu_alloc(sess, (size_t)wL * wL * 2u, 0, &bC) == 0) {
-                uint8_t *Au = (uint8_t *)bA.cpu_ptr;
-                int8_t  *Bs = (int8_t *)bB.cpu_ptr;
-                float   *Sw = (float *)bS.cpu_ptr;
-                __fp16  *Cf = (__fp16 *)bC.cpu_ptr;
-                for (size_t i = 0; i < (size_t)wL * wL; ++i) {
-                    Au[i] = (uint8_t)((i * 5u) % 13u);
-                    Bs[i] = (int8_t)((int)((i * 3u) % 7u) - 3);
-                }
-                for (uint32_t i = 0; i < wL; ++i) Sw[i] = 0.002f;
-                uint32_t prm[4] = { wL, wL, wL, X1E_NPU_GEMM_FLAG_TRANSB | (1u << 6) };
-                x1e_npu_arg_t args[5] = {
-                    { prm, sizeof(prm), 0u, 0u },
-                    { NULL, (size_t)wL * wL, bA.buf_id, 0u },
-                    { NULL, (size_t)wL * wL, bB.buf_id, 0u },
-                    { NULL, (size_t)wL * 4u, bS.buf_id, 0u },
-                    { NULL, (size_t)wL * wL * 2u, bC.buf_id, 0u },
-                };
-                (void)x1e_npu_invoke(sess, hmod, X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_GEMM_INT8_W8A8, 4u, 1u), args, 15000u);
-                const int reps = 10;
-                double wt0 = now_ms();
-                for (int r = 0; r < reps; ++r) {
-                    rc = x1e_npu_invoke(sess, hmod, X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_GEMM_INT8_W8A8, 4u, 1u), args, 15000u);
-                }
-                double wt1 = now_ms();
-                double avg_ms = (wt1 - wt0) / reps;
-                double gops = (2.0 * wL * wL * wL) / (avg_ms * 1e6);
-                double max_err = 0.0;
-                for (int s = 0; s < 16; ++s) {
-                    uint32_t r = (uint32_t)(s * 97u) % wL, c = (uint32_t)(s * 131u) % wL;
-                    double ref = 0.0;
-                    for (uint32_t k = 0; k < wL; ++k) ref += (double)Au[r * wL + k] * (double)Bs[c * wL + k] * (double)Sw[c];
-                    double e = fabs((double)(float)Cf[r * wL + c] - ref);
-                    if (e > max_err) max_err = e;
-                }
-                printf("HMX_GEMM_W8A8_1024 %ux%ux%u rc=%d avg=%.2fms (%.1f GOPS) sample_err=%.6f\n",
-                       wL, wL, wL, rc, avg_ms, gops, max_err);
-                x1e_npu_free(sess, &bA); x1e_npu_free(sess, &bB); x1e_npu_free(sess, &bS); x1e_npu_free(sess, &bC);
-            }
-        }
+        /* (C) W8A8: a broken User PD invalidates every subsequent test. */
+        rc = run_w8a8(sess, hmod, 0, 0);
+        if (!rc) rc = run_w8a8(sess, hmod, 1, 0);
+        if (rc) { x1e_npu_close(sess); return rc; }
 
         /* (D) Conv2D NHWC 1x1 & 3x3 (56x56x64 -> 64) + DWConv3x3 NHWC/NCHW (112x112x64) */
         {
@@ -960,49 +1031,14 @@ int main(int argc, char **argv) {
     }
 
     (void)x1e_npu_perf_vote(sess, 0, 0);
-    x1e_npu_module_close(sess, hmod);
+    rc = x1e_npu_module_close(sess, hmod);
     x1e_npu_close(sess);
+    if (rc) return 2;
 
-    /* 6. kill -9 leak regression test */
-    int skip_leak = (argc > 1 && strcmp(argv[1], "--no-leak-test") == 0);
-    if (!skip_leak) {
-        int ready[2];
-        if (pipe(ready) != 0) { perror("pipe"); return 3; }
-        pid_t pid = fork();
-        if (pid < 0) { perror("fork"); return 3; }
-        if (pid == 0) {
-            close(ready[0]);
-            _exit(run_child_alloc_and_die(ready[1]));
-        }
-        close(ready[1]);
-        struct pollfd fd = { ready[0], POLLIN, 0 };
-        char marker = 0;
-        int initialized = poll(&fd, 1, 5000) > 0 && read(ready[0], &marker, 1) == 1 && marker == 'R';
-        close(ready[0]);
-        if (initialized) usleep(500000);
-        const double killed = now_ms();
-        if (kill(pid, SIGKILL) != 0 && errno != ESRCH) { perror("kill"); return 4; }
-        int status = 0;
-        for (;;) {
-            pid_t reaped = waitpid(pid, &status, WNOHANG);
-            if (reaped == pid) break;
-            if (reaped < 0 && errno != EINTR) { perror("waitpid"); return 4; }
-            if (now_ms() - killed >= 5000.0) {
-                fprintf(stderr, "SIGKILL timeout after 5s, child pid=%d\n", (int)pid);
-                return 5;
-            }
-            usleep(1000);
-        }
-        if (!initialized || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
-            fprintf(stderr, "Invalid leak test: ready=%d status=%d\n", initialized, status);
-            return 6;
-        }
-        printf("SIGKILL reaped in %.2f ms\n", now_ms() - killed);
-        usleep(200000);
-    }
+    if (!mode) rc = run_kill_test();
 
     read_tsens(ts1, sizeof(ts1));
     read_stats(st1, sizeof(st1));
     printf("Post tsens:  %s\nPost stats:  %s\n", ts1, st1);
-    return 0;
+    return rc;
 }

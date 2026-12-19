@@ -2,7 +2,7 @@
 
 本文件原有 2,500+ 行单文件记录已于 **2026-12-19** 重构为按任务拆分的多文档结构，方便多 Agent 按需加载与并行协作，且历史内容零丢失：
 
-- **2026-12-19 T01 / T02**　macOS 实测：T01 分层渲染专项通过；T02 W8A8 RPC 失败，SIGKILL 待隔离实测。详见对应任务文档。
+- **2026-12-19 T01 / T02**　T01 分层渲染专项通过。T02 第十七轮首次 W8A8 RPC 失败。Linux v10j 收紧 HVX 页尾写入，已部署并回读，待 macOS 分阶段验证空闲、SIGKILL 与 W8A8。
 - **总控看板与协作入口**：[docs-dev/INDEX.md](docs-dev/INDEX.md)
 - **双端环境与红线规则**：[docs-dev/ENV-AND-RULES.md](docs-dev/ENV-AND-RULES.md)
 - **活跃待办（一任务一文件）**：`docs-dev/todo/`

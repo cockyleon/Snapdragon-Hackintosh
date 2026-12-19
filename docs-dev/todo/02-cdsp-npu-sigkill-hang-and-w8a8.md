@@ -1,13 +1,17 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: w8a8-regression-lifecycle-pending
+status: pending-macos-v10j
 priority: P1
 env: linux -> macos
-needs_kc_rebuild: true
-needs_esp_update: true
+needs_kc_rebuild: false
+needs_esp_update: false
 apfs_volumes: [vol=1]
 files_touched:
+  - tools/cdsp-npu/npu_skel.c
+  - tools/cdsp-npu/x1e_npu.h
+  - tools/cdsp-npu/test_w8a8_store.c
+  - tools/cdsp-npu/verify-w8a8.sh
   - tools/stage1-kc/native-cdsp/X1ECdspService.h
   - tools/stage1-kc/native-cdsp/X1ECdspService.cpp
   - tools/stage1-kc/native-cdsp/test_cdsp_host.cpp
@@ -79,6 +83,8 @@ updated: 2026-12-19
 ---
 
 ## 5. macOS 侧验收命令
+
+> v10j 请先按本文末尾的隔离顺序验证。所有阶段通过后再跑完整基准。
 ```bash
 sysctl -w debug.x1e_cdsp_pas=2
 sleep 1
@@ -132,3 +138,28 @@ ioreg -r -c X1ECdspUserClient -l      # 期望空
 - **实测**　macOS UBSan 复跑宿主 `test_cdsp_host` 四项全过，软件模型 `test_w8a8_tiles` 四组全过（64×32×32 `0.000748`，65×33×1024 原始 U8 `0.014000`），故普通宿主模型不能覆盖本次 DSP 故障。
 - **推断，待 Linux 核实**　首个 W8A8 测试前 3 个输出已与参考接近，最先打印的错误出现在末尾第 62 行，优先审查 `npu_hmx_ops.h` 的新增 HVX `x1e_w8a8_unpack_hilo_to_f16()`，尤其 64 字节 `__builtin_memcpy` 在 4 KiB 输出缓冲末端的实际 Hexagon 汇编访存宽度、对齐和映射边界；这一现象也可能来自别处 DSP 异常，不能据此确定根因。建议用标量解包与 HVX 解包 A/B，并在 fresh boot 单独运行小矩阵后确认 RPC 仍存活，再测大尺寸。Mac 自带 LLVM 缺 Hexagon 反汇编后端，未核对实际指令。
 - **下一轮隔离顺序**　干净启动后先拉起 CDSP，单独验证普通会话 ECHO → 15 秒空闲 → ECHO → close，再让独立子进程完成 open / alloc / perf_vote 并向父进程发 ready，父进程延迟 500 ms 后发 SIGKILL 并最多等待 5 秒。逐阶段检查 `activeNpu=0 cbMask=0x1`、`ioreg` 无残留，只有成功初始化后才计入 SIGKILL 验收。隔离成功后再测试 W8A8，发生 RPC 失效即停止后继算子，避免污染性能与清退结果。
+
+
+### 2026-12-19 Linux 第十八轮候选 v10j（基于 Mac 实测提交 `7ace027`）
+
+- **反汇编实测**　核对第十七轮部署的 DSP 文件与 Linux 原件一致。64×32×32 输出共 4096 字节，每行 64 字节。Clang 23 将旧版 64 字节 `memcpy` 编译为两条掩码向量存储，`0x8a30/0x8a94` 先使用 `vmem(r7+#1)`。第 62、63 行分别从偏移 3968、4032 开始，下一 128 字节向量地址都在偏移 4096。该向量掩码应为空。
+- **推断**　真机可能仍对空掩码的下一页地址做检查。首个错误行吻合，iSC 日志未提供可确认故障地址的记录。QEMU v73 下旧写法同样能通过保护页测试，故根因和修复效果均待实机确认。
+- **改动**　复用 `x1e_vstoreu_bytes`，反汇编确认仅当 64 字节横跨两向量才发出第二次存储。Method 8 检查输入、可选参数和输出长度。保留原 HMX 分块、数据布局和移位，新增仅将解包切到标量的标志。基准核对 DSP ABI，W8A8 成功后用 ECHO 检查会话。RPC 失败立即停止，输出含 NaN 或误差超过 0.05 也停止，不报告失败跑分。
+- **Linux 实测**　Clang ASan/UBSan 下驱动和分块各 4 项通过。Hexagon QEMU `test_w8a8_store.c` 验证 64 种偶数偏移、相邻字节以及紧邻保护页的 64 行整页输出。另以模拟 RPC 在 Linux 测试基准程序 13 个场景，覆盖旧 ABI、分配和调用失败、ECHO 失效、NaN、两种解包选择、空闲及强杀流程。以上均未运行真机 HMX。Hexagon ELF 两段 LOAD 按 4096 字节对齐，Mac arm64 程序 17 个签名页通过校验。
+- **部署**　仅更新 Data 卷，旧文件备份后缀为 `.before-v10j`。同步、卸载、刷盘后只读回读核对。沿用第十七轮 KC 与 GPU，不调整引导配置。
+
+| 产物 | SHA-256 |
+| --- | --- |
+| `libx1e_npu_skel.so`（ABI `0x0001000a`） | `8ef1c44a7ab1b68eb5b9ad4ab76794bbdc1b9a5ac306727ee147ab1c174e6319` |
+| `x1e_npu_bench` | `a38d9b338cb5bfb2debb29408a958489e48cd1eaf3acf4c18e70f2980bbb7160` |
+
+**待实机验证**　干净启动后在仓库根目录执行以下命令。先核对上述两个文件的哈希。
+
+```bash
+shasum -a 256 /usr/local/lib/dsp/libx1e_npu_skel.so /usr/local/bin/x1e_npu_bench
+sysctl -w debug.x1e_cdsp_pas=2
+sleep 1
+bash tools/cdsp-npu/verify-w8a8.sh
+```
+
+脚本禁用守护进程代理，依次运行 `--idle-only`（ECHO、空闲 15 秒、ECHO、关闭）、`--kill-only`（子进程 open、alloc、perf_vote 成功后等 500 ms 再强杀，最多等 5 秒）、`--w8a8-scalar`、`--w8a8-small`（同一个小矩阵用 HVX 解包）、`--w8a8-only`（小矩阵通过后测 1024³）。各阶段要求 `activeNpu=0 cbMask=0x1` 且无残留客户端。失败时保留首个错误、统计和 ioreg，停止后续阶段。若 RPC 已失效，重复 PAS=2 无法重置。全部通过后再运行 `X1E_NPU_DAEMON=0 /usr/local/bin/x1e_npu_bench --no-leak-test` 验证其余算子与 500 轮压力，记录错误、耗时和退出后资源状态。无参数完整验收仍包含强杀。

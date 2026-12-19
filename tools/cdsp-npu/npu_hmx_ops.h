@@ -1883,18 +1883,25 @@ static inline void x1e_w8a8_bias_banks(uint8_t *base, uint32_t shift, const int3
     bank[1] = bank[3] = *(const HVX_Vector *)bias;
 }
 
+/* Clang lowered a 64-byte memcpy to two masked vmem stores. For rows
+ * 62/63 in a 4 KiB output the second address is outside the mapping,
+ * even though its mask is empty. Only issue it when the row spans vectors. */
+static inline void x1e_w8a8_store_row(void *dst, HVX_Vector packed) {
+    x1e_vstoreu_bytes(dst, packed, 64u);
+}
+
 /* Combine four rows from separate hi/lo byte planes, then convert 32
  * columns per HVX vector. Partial columns and fused activations use scalar stores. */
 static inline void x1e_w8a8_unpack_hilo_to_f16(const uint8_t *out, __fp16 *dst,
                                                uint32_t start, uint32_t rows,
                                                const float *rs, const float *cs,
                                                const __fp16 *bias, uint32_t shift,
-                                               uint32_t N, uint32_t act) {
+                                               uint32_t N, uint32_t act, uint32_t scalar) {
     const uint32_t nn = (N + 31u) / 32u;
     const float scale = (float)(1u << shift);
     for (uint32_t n = 0; n < N; n += 32u) {
         const uint32_t cols = N - n < 32u ? N - n : 32u;
-        const int fast = cols == 32u && !bias && act == X1E_NPU_ACT_NONE;
+        const int fast = !scalar && cols == 32u && !bias && act == X1E_NPU_ACT_NONE;
         const HVX_Vector col = fast && cs ? *(const HVX_UVector *)(cs + n)
                                          : Q6_V_vsplat_R(0x3f800000);
         for (uint32_t r = 0; r < rows; r += 4u) {
@@ -1913,7 +1920,7 @@ static inline void x1e_w8a8_unpack_hilo_to_f16(const uint8_t *out, __fp16 *dst,
                         HVX_Vector ac = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, col));
                         HVX_Vector val = Q6_Vqf32_vmpy_VsfVsf(ac, f);
                         HVX_Vector packed = Q6_Vh_vdeal_Vh(qf32_even_odd_to_f16(val, val));
-                        __builtin_memcpy(dst + (size_t)(start + m) * N + n, &packed, 64u);
+                        x1e_w8a8_store_row(dst + (size_t)(start + m) * N + n, packed);
                     }
                 }
             } else {
