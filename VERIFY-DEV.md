@@ -2234,3 +2234,30 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
   2. 扩展 `holdGxForClientTest()` 覆盖 `stage <= 2`，将 **TLMM GPIO 读取验收** 与 **GPU Sleep Slumber 坍缩验收** 解耦；
   3. 排查 `PM response took 28011 ms (113, powerd)` 与阶段 2 超时时 `ping` 100% 丢包的原因；
   4. 待上述定位与解耦完成后，再单独安排阶段 2 → 3 → 4 回归验收。
+
+---
+
+<a id="upstream-ff6354d-lowrisk"></a>
+
+## 三十四、2026-12-19 上游 `upstream/main`（`ff6354d`）低风险精选合入
+
+**本轮仅合入无冲突、低风险的独立工具与协议修复（未重编/未部署 KC，当前启动载荷不变）。** 其余高风险、需重编内核或与本地改动重叠的项已明确暂缓。
+
+### 1. 本轮已合入并离线验证
+- **AppleSMC `type-0/1` 协议拆分与宿主单测**（来自 `1fd0881`）：更新 `tools/stage1-kc/native-display/X1EAppleSmc.h`，新增 `X1EAppleSmcProto.h` 与 `test_apple_smc.cpp`，并同步 `X1EGopDisplay.cpp` 一行注册日志（`type-1 only` → `type-0/1`），消除 `thermalmonitord` `type=0` 被拒刷屏（下次重编 KC 时生效）。
+  - 验证：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined` 编译运行通过（`PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified`）。
+- **26C60 灵动岛可选工具与单测**（来自 `ff6354d`）：新增 `tools/macos/dynamic_island.py` 与 `tools/macos/test_dynamic_island.py`（纯独立工具，默认不修改系统）。
+  - 验证：`python3 -m unittest discover -s tools/macos -p 'test_dynamic_island.py' -v` 6/6 通过。
+- **NativeMetal 独立探针与 UBWC 补丁脚本**（来自 `PR #20`、`1fd0881`）：新增 `tools/stage4-native-metal/patch-scanout-ubwc.py` 及 `probes/{metal-output.md,submission_wait.mm,surface_callback_order.mm,sysmem_layer_chain.mm}`；`patch-scanout-ubwc.py` 通过 `py_compile`。
+
+### 2. 已确认 `HEAD` 已有或无需改动
+- `PR #17`（`1c3b228` `SnapI2CHID` ABBA 死锁修复）：`HEAD` 已完整包含，且保留本地 `X1ETlmmHidIrq.h` 改动；
+- `1fd0881` 中 `X1EAdrenoCp.cpp` 的 `TimeoutDead` 复位与 `fault_epoch` 逻辑、`X1EGopDisplay.cpp` 的 `&BGA` 与 `set_digital_out_mode` 校验、`build-ath12k-objs.py` 的 `shutil.which("clang-23")` 自动探测：`HEAD` 均已包含或更通用。
+
+### 3. 暂缓合入项（待后续按需单独评估）
+- `NativeAdrenoABI.h` + `test_adreno_abi.cpp`：`NativeAdrenoParamsScanoutUbwc` 从 `128` 迁到 `1024`，需与 `NativeAdrenoMetalV2.bundle` 和 `kc-x1e.macho` 同步重编对齐；
+- `patches/xnu-x1e/0043-x1e-dev-no-assertions.patch`：与本地 `0043-x1e-enable-nullfs.patch` 编号冲突，且关闭 `DEVELOPMENT` 内核断言，需重编内核并实机验证；
+- `X1ECpuMetal.cpp`（`device_type="sgx"`、`IOMobileFramebufferShim`）与 `kc-keep-x1e.txt`（`FairPlayIOKit`）：待下次 KC 重建窗口统一验证；
+- `tools/stage4-native-metal/photos/` 与 `prepare-frontend.py` / `build-bundle-on-mac.sh`：面向 `v59` 前端树，本地已切换/暂存 `NativeMetal 91d38c1`（PR #69–#78），需单独核对；
+- `README.en.md` 删除与英文默认 `README.md` 重构：纯文档重组，暂不引入冲突；
+- `upstream/codex/npu-reproduction-26c60`（`5ccaedf` / `f1ea160` / `d4fdad6`）：+1.1 万行 NPU/Metal 路由改动，且上游末次提交备注了重建 26C60 内核在 Yoga 上存在未解启动复位，待专项排查时再评估。
