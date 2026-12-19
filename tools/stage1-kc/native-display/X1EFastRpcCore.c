@@ -291,7 +291,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             if (strcmp(name, "apps_std") == 0) {
                 out_handle = FRPC_LOCAL_HANDLE_APPS_STD;
                 dl_ret = 0u;
-            } else if (strcmp(name, "apps_mem") == 0 && ops && ops->mem_map) {
+            } else if (strcmp(name, "apps_mem") == 0 && ops && ops->mem_map && ops->mem_unmap) {
                 out_handle = FRPC_LOCAL_HANDLE_APPS_MEM;
                 dl_ret = 0u;
             } else {
@@ -340,9 +340,16 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
 
     /* ---- Handle 2: apps_mem (Qualcomm QAIC apps_mem_skel_invoke layout) ---- */
     if (handle == FRPC_LOCAL_HANDLE_APPS_MEM) {
-        if (!ops || !ops->mem_map) {
+        if (!ops || !ops->mem_map || !ops->mem_unmap) {
             if (ops && ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "apps_mem_unavail", X1E_FRPC_AEE_EUNSUPPORTED);
             return X1E_FRPC_AEE_EUNSUPPORTED;
+        }
+        // Reject malformed requests before the callback allocates or frees pages.
+        if (method <= 3u) {
+            const int map = (method & 1u) == 0u;
+            if (n_in != 1u || n_out != (map ? 1u : 0u)) return X1E_FRPC_AEE_EBADPARM;
+            if (map && (!out_wire || out_wire_cap < (method == 0u ? 16u : 24u)))
+                return X1E_FRPC_AEE_ENOMEMORY;
         }
         switch (method) {
         case 0u: { /* apps_mem_request_map(i32 heapid, u32 lflags, u32 rflags, u32 vin, i32 len -> u32 vapps, u32 vadsp) */
@@ -352,6 +359,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             const uint32_t rflags = fr_rd32(ib[0].ptr + 8u);
             const uint64_t vin    = (uint64_t)fr_rd32(ib[0].ptr + 12u);
             const int64_t  len    = (int64_t)(int32_t)fr_rd32(ib[0].ptr + 16u);
+            if (len <= 0) return X1E_FRPC_AEE_EBADPARM;
             uint64_t vapps = 0ULL, vadsp = 0ULL;
             const int r = ops->mem_map(ops->ctx, heapid, lflags, rflags, vin, len, &vapps, &vadsp);
             const uint32_t rc = (r == 0) ? X1E_FRPC_AEE_SUCCESS
@@ -368,7 +376,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             if (n_in < 1u || ib[0].len < 8u) return X1E_FRPC_AEE_EBADPARM;
             const uint64_t vadsp = (uint64_t)fr_rd32(ib[0].ptr + 0u);
             const int64_t  len   = (int64_t)(int32_t)fr_rd32(ib[0].ptr + 4u);
-            const int r = ops->mem_unmap ? ops->mem_unmap(ops->ctx, vadsp, len) : 0;
+            const int r = ops->mem_unmap(ops->ctx, vadsp, len);
             const uint32_t rc = (r == 0) ? X1E_FRPC_AEE_SUCCESS
                                          : ((r == -1) ? X1E_FRPC_AEE_EFAILED : (uint32_t)r);
             if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "request_unmap", rc);
@@ -381,6 +389,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             const uint32_t rflags = fr_rd32(ib[0].ptr + 8u);
             const uint64_t vin    = fr_rd64(ib[0].ptr + 16u);
             const int64_t  len    = (int64_t)fr_rd64(ib[0].ptr + 24u);
+            if (len <= 0) return X1E_FRPC_AEE_EBADPARM;
             uint64_t vapps = 0ULL, vadsp = 0ULL;
             const int r = ops->mem_map(ops->ctx, heapid, lflags, rflags, vin, len, &vapps, &vadsp);
             const uint32_t rc = (r == 0) ? X1E_FRPC_AEE_SUCCESS
@@ -397,7 +406,7 @@ uint32_t x1e_frpc_dispatch_reverse(const X1EAppsStdOps *ops,
             if (n_in < 1u || ib[0].len < 16u) return X1E_FRPC_AEE_EBADPARM;
             const uint64_t vadsp = fr_rd64(ib[0].ptr + 0u);
             const int64_t  len   = (int64_t)fr_rd64(ib[0].ptr + 8u);
-            const int r = ops->mem_unmap ? ops->mem_unmap(ops->ctx, vadsp, len) : 0;
+            const int r = ops->mem_unmap(ops->ctx, vadsp, len);
             const uint32_t rc = (r == 0) ? X1E_FRPC_AEE_SUCCESS
                                          : ((r == -1) ? X1E_FRPC_AEE_EFAILED : (uint32_t)r);
             if (ops->log_call) ops->log_call(ops->ctx, handle, method, sc, "request_unmap64", rc);

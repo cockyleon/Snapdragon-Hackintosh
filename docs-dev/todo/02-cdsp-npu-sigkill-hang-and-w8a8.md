@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: sigkill-and-idle-pass-on-abi2-w8a8-needs-v10j-bounds-and-fix
+status: sigkill-and-idle-pass-w8a8-and-m8-bounds-built-pending-deploy
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -203,3 +203,9 @@ bash tools/cdsp-npu/verify-w8a8.sh
 - **子任务 B（W8A8）与 `5057ceb` 边界校验实测**：
   - 当 `x1e-npud` 已持有 HMX 锁时，独立直连 User PD 调 Method 8 按预期返回 `-4`（`!g_pool.hmx_locked`，`invErr=0`，不影响主服务）；
   - 通过 `x1e-npud` 代理调用 Method 8 时，因测试探针漏设 `A_U8 (1<<6)` 标志传入 1 MiB 缓冲而 `5057ceb` `npu_skel.c` `case 8u` 缺少 `pra[1..n_in].buf.nLen` 长度校验（`dev` v10j 已补该校验），导致 DSP 侧 2 MiB 越界读触发 `0x8000040d` 并使本开机周期的 CDSP User PD 创建失效（`[x1e-npud] FATAL: DSP init failed (-1)`）。因此子任务 B（`HMX_GEMM_W8A8` 精度/吞吐）仍留在 Linux 合并 `v10j` W8A8 修复及 Method 8 长度校验后一并验收。
+
+### 2026-12-20 Linux 统一合并与离线验证（Method 8 边界校验 + W8A8 修复，ABI `0x00010018`，待提权部署）
+
+- **改动（Linux 实测）**：在统一合并 `69c2099` 的 `dev` 分支上，向 `tools/cdsp-npu/npu_skel.c` `case 8u` 补齐 `pra[1..n_in].buf.nLen` 长度校验（ABI 版本由 `0x00010017` 升至 `0x00010018`），同步合入 `v10j` 的 `npu_hmx.h` / `npu_hmx_ops.h` / `npu_graph.h` / `x1e_npu.h`（W8A8 `:cm` 64×32 分块、`x1e_vstoreu_bytes` 越界防护与 `X1E_NPU_W8A8_FLAG_SCALAR_UNPACK` 诊断开关）。
+- **离线验证（实测）**：`libx1e_npu_skel.so`（SHA-256 `e83df2d5ed0cd3b3623de93b25cd6dbaab1a75adceb11b3e4b40d0d6ff73be74`）两段 LOAD 均 `0x1000` 对齐且 RX/RW 不重叠；`run-host.sh`、`run-dwconv3-qemu.sh`（103 项）、`test_w8a8_tiles.c`（ASan/UBSan 4 组）与 Hexagon QEMU `test_w8a8_store.c` 保护页测试全通过。
+- **待部署与复验**：本轮因提权密码框等待超时尚未写入 Data 卷；待在 Linux 执行 `sudo bash ~/Snapdragon-Hackintosh/build/deploy-unified-26c60.sh` 备份并替换 `/usr/local/lib/dsp/libx1e_npu_skel.so` 与 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/dsp/libx1e_npu_skel.so`（含回读校验）后，进 macOS 复验 W8A8 精度/吞吐及短缓冲触发 `-3` 拒绝保护（不致 `0x8000040d`）。

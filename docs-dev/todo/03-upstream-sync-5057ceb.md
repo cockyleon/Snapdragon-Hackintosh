@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: cold-boot-autostart-metal-aned-all-verified-pending-linux-merge
+status: unified-dev-26c60-kc-built-verified-pending-deploy
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -348,3 +348,35 @@ sudo bash start.sh
 - **附记：当前临时 KC 下 Antigravity（Electron）再次闪烁（实测确认）**：
   - **实测与根因**：当前临时 KC 与上游启动项保持 `debug.x1e_gpu_preempt=3`（且缺少 `dev` 的 `debug.x1e_gpu_xring_sync` 跨环同步），与历史实测一致——`preempt=3` 的 Ring 1 Level-1 抢占切换/缓存失效会触发 Electron 应用（Antigravity 等）画面闪烁（详见 `docs-dev/done/display-gpu-metal.md` 第 1 节）。
   - **解决**：用户已确认必须修回；已列入第 14 节 Linux 侧统一 `dev` KC 合并清单（恢复 `preempt=1`、`x1e_gpu_xring_sync`、静音均衡/流畅均衡默认档位、`gov=4` 及 `X1EHud` 完整匹配）。临时缓解可在当前会话执行 `sysctl -w debug.x1e_gpu_preempt=1`（或在 `X1EHud` 点选档位）。
+
+## 16. 2026-12-20 Linux 统一 `dev` 合并与 `26C60` KC 离线验证（待提权部署）
+
+**结论（Linux 实测）**：已将 macOS 侧 `dev` (`f72f615`)、`69c2099`（`5057ceb` + ABI v2 `apps_mem` + 4 KiB LOAD 对齐）、Metal 重入补丁与 `v10j` Method 8 边界校验 / W8A8 修复正式合回 `dev`，重编统一 `26C60`（Darwin `27.3.0`）XNU 内核、KC 与 DSP 载荷并通过全部离线验证；因提权密码框等待超时（用户已休息），本轮尚未修改 ESP（`/boot`）或 macOS Data 卷（`vol=1`），已备好一键部署脚本 `build/deploy-unified-26c60.sh`。
+
+- **合并要点**：
+  1. **保留全部 `dev` 已毕业内核修复**：Wi-Fi/AWDL/802.1X（开机 `ENETDOWN` 修复、定向快连、醒后保活、`awdl_dp_mode=0`、802.1X）、GPU 零闪烁与调频（`preempt=1`、`debug.x1e_gpu_xring_sync`、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`、GMU Slumber/DCVS）、CPU `schedutil+TSENS (gov=4)`、`X1ECpuMetal`（保持 `useNativeMetal=1` 并补齐 `device_type="sgx"` + `IOMobileFramebufferShim`）、`X1ENVMeBlock`（480 KiB klog + 双 Bank NVRAM）、`X1EEAN`、`X1EBluetooth`、`X1EUsbXhci`、`X1ECamera`、`SnapI2CHID`、`ArmDTPlatform` NVRAM/UTC 补丁与 XNU `0038` / `0043 nullfs`。
+  2. **合入 `69c2099` / `5057ceb` 实测基线**：`native-cdsp/` 全套（IPCC IRQ、`coherent=1`、`SurfaceRW=10`、ABI v2 `MemMap=11`/`MemUnmap=12`）、`X1EFastRpcCore.{h,c}` 严格 `apps_mem` 校验（保留 `dev` 传感器扩展）、`NativeAdrenoABI.h`（`NativeAdrenoParamsScanoutUbwc=1024`，对齐 macOS 已安装 Metal 插件 `55652b94`）+ `test_adreno_abi.cpp`、XNU `0044-x1e-dev-no-assertions.patch`、`tools/cdsp-npu/` 完整 runtime/tests 与 `tools/perf-suite/gpu_microbench.mm`。
+  3. **合入补丁与修复**：`03-metal-npu-reentry.patch` 合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；`tools/cdsp-npu/npu_skel.c` `case 8u` 补齐 `pra[1..n_in].buf.nLen` 校验（ABI `0x00010018`）并叠加 `v10j` W8A8 修复。
+- **离线验证（全部实测通过）**：
+  - 宿主机 ASan/UBSan 与 Python 单测：`run-host.sh`（CDSP 3 项 + 比较器 30 项 + `test_measure.py` 4 项 + `test_boot.py` 4 项）、`test_adreno_abi`、`test_gpu_dcvs`、`test_gpu_slumber`、`test_scanout_fences`、`test_fastrpc_sensors`、`test_apple_smc`、`test_cpufreq_policy`、`test_clamshell_policy`、`test_display_pacing`、`test_yoga_ec`、`test_nvram_chrp`、`test_ean_store`、`test_hid_lock_order`、`test_tlmm_hid_irq`、`test_bt_h4_coex`（409 项）、`test_x1e_s2idle.sh`（plain + sanitizers 28 项）、`test_dynamic_island.py`（6 项）、`test_w8a8_tiles.c`（4 组）、`t03/test_start.py`。
+  - Hexagon QEMU：`run-dwconv3-qemu.sh`（103 项 PASS）与 `test_w8a8_store.c` 保护页测试 PASS。
+  - `26C60` KC 校验：`verify_26c60.py`（85.19 MiB，108 成员，Darwin `27.3.0`，444 段无重叠，94 Apple kext UUID 匹配，8 组 kext vtable `0 problem slots`，trustcache 4 个 v2 模块 / 18,807 项）与 `verify_stage1.py` 全通过；`kc-x1e.macho` 包含 `x1e_gpu_xring_sync`、`x1e_cdsp_irq`、`x1e_cdsp_coherent`、`x1e_wifi_awdl_dp_mode`、`X1ENVRAMController`、`X1EEAN`、`X1ECamera`、`IOMobileFramebufferShim`、`nullfs_vfsops`。
+  - `libcdsprpc.c` 与 `X1ECdspAbi.h` 与 `69c2099` 零差异，沿用 macOS 已安装且签名的 `libcdsprpc.dylib`（`1e12422b...`）、`x1e-npud`、`x1e-aned` 与 `NativeAdrenoMetalV2.bundle`（`55652b94...`）。
+
+| 产物 | SHA-256 |
+| --- | --- |
+| `kc-x1e.macho`（统一 `dev` `26C60`） | `d2172117b869a2895b05e526cd55acced7b24375252b425d7e8b12939bea9201` |
+| `kc-x1e.macho.adt`（`lp_sip0=0x803`） | `f71e1cc632576b598f48a964fb624b6dd21b34db7e91ec2b5cd796b7df6be807` |
+| `kc-x1e.macho.gpuaddon` | `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873` |
+| `kc-x1e.macho.trustcache` | `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f` |
+| `DarwinBoot.efi`（`dev` NVRAM+UTC） | `31f7a822666e1f3363bf1da8516a02eb5b1c8ef542172b22158658a5167381fa` |
+| `UniXNU.efi`（`dev` 三系统菜单） | `572a22c0a52088036ac7c4a84afe76554ecdfcb8fef78c82ea2ce2eede12cd09` |
+| `libx1e_npu_skel.so`（ABI `0x00010018`，4 KiB LOAD） | `e83df2d5ed0cd3b3623de93b25cd6dbaab1a75adceb11b3e4b40d0d6ff73be74` |
+
+- **待执行一键部署与 macOS 实机复验**：
+  - 在 Linux 下执行 `sudo bash ~/Snapdragon-Hackintosh/build/deploy-unified-26c60.sh`（自动完成：GPT 与 `/boot/EFI/UniXNU` 备份至 `build/esp-backup/pre-dev-26c60-unified-*` → `deploy-esp.sh --esp /boot --kc-profile 26C60` 写入全部产物与 `dev` `config/unixnu.toml` `340 / 1023` B 且仅设一次性 `BootNext` → 单卷 `vol=1` 备份并更新两处 `libx1e_npu_skel.so` → 同步 4 份文档至 macOS 仓库 → 卸载刷盘并只读回读校验）。
+  - **部署并冷启进入 macOS 后核对项**：
+    1. 重启后 Wi-Fi 无需开关自动秒连，且 `sysctl debug.x1e_wifi_awdl_dp_mode` 为 `0`；
+    2. `sysctl debug.x1e_gpu_preempt debug.x1e_gpu_xring_sync debug.x1e_cpu_freq_gov` 恢复 `1 / 1 / 4`，`X1EHud` 正常匹配档位而非「自定」，Antigravity 无闪烁；
+    3. 「系统设置 → 软件更新」不再卡死于 `DeterminingPSUSAssets`（注意：仅核对刷新，勿执行 OTA）；
+    4. 开机约 65 s 后 `/usr/local/bin/x1e-ane-stat` 显示 `npud online hmx=1 vtcm=8192KB`，Live Text 与 Metal 24 层 NPU 分流继续正常，可按 T02 复验 W8A8 与 Method 8 短缓冲拒绝保护。

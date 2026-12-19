@@ -8,7 +8,19 @@ mkdir -p "$out"
 case "$(uname -s)" in
   Linux)
     clang --target=hexagon -mv73 -mhvx -mhvx-length=128b -O2 -fPIC -shared -nostdlib -fuse-ld=lld \
-      -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 -T hexagon_skel.lds -o "$out/libx1e_npu_skel.so" npu_skel.c
+      -Wl,-z,max-page-size=0x1000 -Wl,--hash-style=sysv -T hexagon_skel.lds -o "$out/libx1e_npu_skel.so" npu_skel.c
+    llvm-readelf -lW "$out/libx1e_npu_skel.so" | python3 -c '
+import sys
+loads = [line.split() for line in sys.stdin if line.strip().startswith("LOAD ")]
+if len(loads) != 2 or any(int(row[-1], 16) != 4096 for row in loads):
+    sys.exit("Expected two 4 KiB-aligned DSP LOAD segments")
+rx, rw = loads
+if ("".join(rx[6:-1]), "".join(rw[6:-1])) != ("RE", "RW"):
+    sys.exit("Expected RX and RW segments")
+for start, size in ((1, 4), (2, 5)):
+    if int(rx[start], 16) + int(rx[size], 16) > int(rw[start], 16):
+        sys.exit("Overlapping DSP LOAD segments")
+'
     ;;
   Darwin)
     clang -arch arm64 -O2 -dynamiclib libcdsprpc.c ../stage1-kc/native-display/X1EFastRpcCore.c \
@@ -19,6 +31,14 @@ case "$(uname -s)" in
     clang++ -arch arm64 -std=c++17 -O2 -DACCELERATE_NEW_LAPACK -fobjc-arc ane_system/x1e_aned.mm \
       -framework Foundation -framework IOSurface -framework IOKit -framework CoreFoundation \
       -framework Accelerate -o "$out/x1e-aned"
+    clang -arch arm64 -O2 ane_bridge/x1e_ane_stat.c -o "$out/x1e-ane-stat"
+    xcrun swiftc -swift-version 5 -O -target arm64-apple-macos13.0 tests/live-text.swift -o "$out/live-text"
+    for file in libcdsprpc.dylib x1e-npud x1e_npu_bench x1e-ane-stat live-text; do
+      codesign --force --sign - "$out/$file"
+      codesign --verify --strict "$out/$file"
+    done
+    codesign --force --sign - --entitlements ane_system/x1e-aned.entitlements "$out/x1e-aned"
+    codesign --verify --strict "$out/x1e-aned"
     ;;
   *) echo 'Use Linux for Hexagon or macOS for arm64.' >&2; exit 1 ;;
 esac

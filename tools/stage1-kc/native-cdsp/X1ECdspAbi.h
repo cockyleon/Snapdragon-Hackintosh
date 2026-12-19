@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define X1E_CDSP_SERVICE_NAME    "X1ECdspNpu"
-#define X1E_CDSP_ABI_VERSION     1u
+#define X1E_CDSP_ABI_VERSION     2u  /* SurfaceRW plus loader map/unmap */
 #define X1E_CDSP_MAX_INVOKE_ARGS 16u
 
 enum {
@@ -23,8 +23,9 @@ enum {
     X1ECdspMethodPerfVote    = 7u,
     X1ECdspMethodAneDequeue  = 8u,
     X1ECdspMethodAneComplete = 9u,
-    X1ECdspMethodMemMap      = 10u,
-    X1ECdspMethodMemUnmap    = 11u,
+    X1ECdspMethodSurfaceRW   = 10u,
+    X1ECdspMethodMemMap      = 11u,
+    X1ECdspMethodMemUnmap    = 12u,
 };
 
 #define X1E_ANE_MAX_STRUCT 3584u
@@ -37,6 +38,8 @@ enum {
 
 #define X1E_CDSP_ATTR_UNSIGNED_MODULE (1u << 3)
 #define X1E_CDSP_MEM_FLAG_CONTIG      (1u << 0)
+#define X1E_CDSP_MEM_FLAG_STATIC_RO   (1u << 1)
+#define X1E_CDSP_MEM_FLAG_DSP_ONLY    (1u << 2)
 #define X1E_CDSP_IMPORT_IOSURFACE     (1u << 0)
 
 struct X1ECdspInfo {
@@ -127,10 +130,23 @@ struct X1ECdspPerfVoteIn {
     uint32_t nspLevel;    // 0 = max
 };
 
+struct X1ECdspSurfaceRWIn {
+    uint32_t surfaceId;
+    uint32_t op;          // 0 = read (IOSurface -> userVa), 1 = write (userVa -> IOSurface)
+    uint64_t offset;
+    uint64_t len;
+    uint64_t userVa;
+};
+
+struct X1ECdspSurfaceRWOut {
+    uint64_t bytesDone;
+    uint64_t surfaceCap;
+};
+
 struct X1ECdspMemMapIn {
     uint64_t length;      // requested size in bytes (kernel aligns up to 4 KiB)
     uint64_t vaddrIn;     // requested DSP VA (usually 0)
-    uint32_t bufId;       // 0 = kernel allocates & maps new DMA buffer; != 0 = reuse existing ClientBuf
+    uint32_t bufId;       // reserved, must be zero (loader-owned allocation)
     uint32_t flags;       // rflags (ADSP_MMAP_ADD_PAGES=0x1000, ADSP_MMAP_HEAP_ADDR=4, 0=static/fd, ...)
 };
 
@@ -145,8 +161,8 @@ struct X1ECdspMemMapOut {
 struct X1ECdspMemUnmapIn {
     uint64_t vaddrOut;    // DSP virtual address (vadsp) to unmap
     uint64_t length;      // length from apps_mem_request_unmap
-    uint32_t bufId;       // optional (0 = lookup by vaddrOut)
-    uint32_t flags;       // optional
+    uint32_t bufId;       // reserved, must be zero (lookup by vaddrOut)
+    uint32_t flags;       // reserved, must be zero
 };
 
 struct X1ECdspMemUnmapOut {

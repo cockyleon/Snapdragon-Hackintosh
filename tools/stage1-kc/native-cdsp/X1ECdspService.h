@@ -14,7 +14,6 @@
 #include <stdint.h>
 
 #include "X1ECdspAbi.h"
-#include "X1ECdspCtrlSlots.h"
 #include "X1ECdspSmmu.h"
 
 class X1ECdspNpu : public IOService {
@@ -32,25 +31,25 @@ class X1ECdspUserClient : public IOUserClient {
     OSDeclareDefaultStructors(X1ECdspUserClient)
 public:
     static constexpr uint32_t kMaxClientBufs = 256u;
-    static constexpr uint32_t kCtrlSlotCount = X1ECdspCtrlSlots::count;
+    static constexpr uint32_t kCtrlSlotCount = 8u;
     static constexpr uint32_t kCtrlSlotBytes = 128u * 1024u;
-    // One private slot for INIT_RELEASE even when every RPC slot is in use.
-    static constexpr uint32_t kCtrlDmaBytes  = (kCtrlSlotCount + 1u) * kCtrlSlotBytes;
+    static constexpr uint32_t kCtrlDmaBytes  = kCtrlSlotCount * kCtrlSlotBytes;
 
     struct ClientBuf {
         bool                 inUse;
         bool                 imported;
         bool                 readOnly;
+        bool                 cleanSynced;
         bool                 dspMapped;
         bool                 usedInitMmap;
         bool                 kernelOwnedMap;
+        uint64_t             dspMapVaddr;
+        uint32_t             memFlags;
         uint32_t             bufId;
         uint32_t             cpuToken;
-        uint32_t             dspMapFlags;
         uint64_t             reqBytes;
         uint64_t             alignedBytes;
         uint64_t             dspIova;
-        uint64_t             dspMapVaddr;
         IOMemoryDescriptor  *md;
         OSObject            *retainedSurf;
     };
@@ -78,10 +77,11 @@ private:
     IOReturn handleAneComplete(IOExternalMethodArguments *args);
     IOReturn handleMemMap(IOExternalMethodArguments *args);
     IOReturn handleMemUnmap(IOExternalMethodArguments *args);
+    IOReturn handleSurfaceRW(IOExternalMethodArguments *args);
 
     void cleanupClient();
     int acquireCtrlSlot(uint8_t **outVa, uint64_t *outIova);
-    void releaseCtrlSlot(int slotIdx, bool interrupted = false);
+    void releaseCtrlSlot(int slotIdx);
     ClientBuf *allocBufSlotLocked();
     ClientBuf *findBufLocked(uint32_t bufId);
     ClientBuf *findBufByTokenLocked(uint32_t token);
@@ -93,7 +93,7 @@ private:
     uint32_t               fNextBufId    = 1u;
     uint32_t               fNextCpuToken = 0x4E500001u;
     uint64_t               fMappedBytes  = 0ULL;
-    X1ECdspCtrlSlots       fCtrlSlots{};
+    uint32_t               fCtrlSlotMask = 0u;
 
     x1e_cdsp_smmu::CdspSmmuContext fSmmu{};
     IOBufferMemoryDescriptor *fCtrlMd    = nullptr;
@@ -115,6 +115,7 @@ private:
     int32_t                   fClientId  = 0;
     bool                      fPerfVoted = false;
     bool                      fIsAneWorker = false;
+    bool                      fWorkerClosed = false;
 };
 
 /*

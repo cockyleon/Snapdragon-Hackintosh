@@ -4,12 +4,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
-#include "X1ECdspCtrlSlots.h"
 
 extern "C" {
+#include "X1ECdspAbi.h"
 #include "X1ECdspCore.h"
 #include "X1EFastRpcCore.h"
 }
+
+static_assert(X1ECdspMethodSurfaceRW == 10 && X1ECdspMethodMemMap == 11 && X1ECdspMethodMemUnmap == 12);
+static_assert(sizeof(X1ECdspMemMapIn) == 24 && sizeof(X1ECdspMemMapOut) == 32);
+static_assert(sizeof(X1ECdspMemUnmapIn) == 24 && sizeof(X1ECdspMemUnmapOut) == 8);
 
 struct MockPtAlloc {
     std::vector<uint64_t *> pages;
@@ -321,32 +325,25 @@ static void test_apps_mem_reverse_rpc() {
                                        inWire, inLen, outWire, sizeof(outWire), &outLen);
         assert(rc == X1E_FRPC_AEE_SUCCESS && mem.unmapCalls == 2 && mem.lastUnmapLen == 0x2000);
     }
+    // Bad framing and a short reply buffer must not create a live mapping.
+    {
+        uint32_t req[5] = { 25u, 0u, 0u, 0u, 0x1000u };
+        X1EFrpcOutBuf ib[] = {{ reinterpret_cast<uint8_t *>(req), sizeof(req) }};
+        const auto len = x1e_frpc_encode_outbufs(1u, ib, inWire, sizeof(inWire));
+        const auto sc = x1e_frpc_scalars(0u, 1u, 1u);
+        assert(x1e_frpc_dispatch_reverse(&ops, 2u, sc, inWire, len, outWire, 15, &outLen)
+               == X1E_FRPC_AEE_ENOMEMORY);
+        assert(x1e_frpc_dispatch_reverse(&ops, 2u, x1e_frpc_scalars(0u, 1u, 0u),
+               inWire, len, outWire, sizeof(outWire), &outLen) == X1E_FRPC_AEE_EBADPARM);
+        ops.mem_unmap = nullptr;
+        assert(x1e_frpc_dispatch_reverse(&ops, 2u, sc, inWire, len, outWire, sizeof(outWire), &outLen)
+               == X1E_FRPC_AEE_EUNSUPPORTED);
+        assert(mem.mapCalls == 2 && mem.unmapCalls == 2 && outLen == 0);
+    }
     printf("[OK] test_apps_mem_reverse_rpc\n");
 }
 
-static void test_listener_abort() {
-    X1ECdspCtrlSlots slots{};
-    const int listener = slots.acquire();
-    const int foreground = slots.acquire();
-    assert(listener == 0 && foreground == 1);
-    slots.finish(listener, true);
-    assert(slots.busy == 2u && slots.abandoned == 1u);
-    slots.finish(foreground, false);
-    assert(slots.busy == 0u);
-    for (unsigned i = 0; i < 1000; ++i) {
-        assert(slots.acquire() == foreground);
-        slots.finish(foreground, false);
-    }
-    for (uint32_t i = 1; i < slots.count; ++i) {
-        assert(slots.acquire() == (int)i);
-        slots.finish(i, true);
-    }
-    assert(slots.busy == 0u && slots.acquire() == -1);
-    printf("[OK] test_listener_abort\n");
-}
-
 int main() {
-    test_listener_abort();
     test_iova_and_pt();
     test_pack_invoke();
     test_apps_mem_reverse_rpc();

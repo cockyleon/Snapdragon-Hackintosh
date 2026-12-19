@@ -139,7 +139,7 @@ typedef struct {
     int (*trunc_file)(void *ctx, int fd, int32_t pos);
     void (*log_call)(void *ctx, uint32_t handle, uint32_t method, uint32_t sc, const char *info, uint32_t aee_rc);
     /* Optional apps_mem reverse-RPC callbacks (used by CDSP User PD rtld/dlopen).
-     * When mem_map == NULL, remotectl_open("apps_mem") stays unsupported. */
+     * When either callback is absent, remotectl_open("apps_mem") stays unsupported. */
     int (*mem_map)(void *ctx, int32_t heapid, uint32_t lflags, uint32_t rflags,
                    uint64_t vin, int64_t len, uint64_t *out_vapps, uint64_t *out_vadsp);
     int (*mem_unmap)(void *ctx, uint64_t vadsp, int64_t len);
