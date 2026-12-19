@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: macos-metal-reentry-bundle-pass-ready-for-decision
+status: metal-bundle-and-boot-guard-installed-pending-reboot-and-linux-merge
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -299,3 +299,25 @@ sudo bash start.sh
 ### 当前待决策项（供下一阶段选择）
 1. **是否安装/部署候选 Metal 插件并开启 NPU 日常服务**：候选 ABI v2 内核、DSP、Live Text（38/38）、`npud` 正常退出与 Metal NPU 完整插件回归均已通过；目前系统仍保留原版 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`、原生 Apple ANE 服务且未启用 NPU 自启，待用户确认是否替换插件、启用 `boot.sh` / `manage-boot.sh` 自启或切换 ANE 服务。
 2. **源码合并与 T02 专项**：待决定是否将 `t03/5057ceb-isc-480k` + `apps_mem` ABI v2 + `03-metal-npu-reentry.patch` 正式回迁 `dev`，以及是否继续在 ABI v2 基线上复测 T02 的 `SIGKILL` 与 `HMX_GEMM_W8A8` 精度/吞吐。
+
+## 14. 2026-12-20 正式部署候选 Metal 插件、安装 NPU 开机守卫与 `dev` 渐进回迁
+
+按用户确认（同时推进部署、T02 复测与源码回迁），本轮在 macOS 侧完成：
+
+- **Metal 插件正式部署与原生装载验证（实测）**：
+  - 将原 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（`130716d5...`）备份至 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle.before-metal-reentry`（原有 `.before-t03` 保留不变）；
+  - 原子替换为候选 `55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb`（`root:wheel`，`codesign --verify --strict` 通过，`NativeAdrenoMetal.publish` 已刷新）；
+  - 不使用 `sandbox-exec` 或 `CANDIDATE` 直接运行原生回归：`dyld` 确认加载 `<78A6E86B-3097-3455-9DAE-D2D729490371> /Library/GPUBundles/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2`；`NM_V2_NPU_OFFLOAD=0` 同步 6 层 8/8 `errors=0`（热态 `0.342 ms`）；`NM_V2_NPU_OFFLOAD=1` 在 `x1e-npud` 离线时同步 24 层 8/8 `errors=0` 正常回退 GPU（热态 `5.699 ms`、无死锁）；默认与 4× MSAA 像素回归均 **21/21（合计 42/42）逐字节一致**。
+- **NPU 开机延后守卫安装（实测，下次重启生效）**：
+  - 从 `5057ceb` 安装 `/usr/local/libexec/x1e-cdsp-npu-boot.sh` 与 `/usr/local/libexec/x1e-npud-launch.sh`（`0:0:755`、`cmp` 逐字节校验）；
+  - 创建 `/Library/LaunchDaemons/org.x1e.cdsp-npu.plist`（`RunAtLoad=true`，无 KeepAlive，等待 60 s + WindowServer + VPU 就绪并二次复查后仅触发一次 PAS 并开启 `irq=1/coherent=1`）与 `/Library/LaunchDaemons/com.x1e.npud.plist`（`RunAtLoad=true`，`KeepAlive` 受 `!/private/var/db/x1e-npu-disabled` 保护），两者均通过 `plutil -lint` 与上游 `manage-boot.sh` schema 核验；
+  - 本次开机周期因 T02 压测阶段在 `coherent=0` 下耗尽了 GLINK RX intent，故未在当前周期加载上述两项任务，也暂未停用系统 `com.apple.aned`。**下次冷启动进入 macOS 约 65 秒后**：
+    1. 核对 `/usr/local/bin/x1e-ane-stat`（期望 `npud online hmx=1 vtcm=8192KB`）与 `sysctl debug.x1e_cdsp_irq debug.x1e_cdsp_coherent debug.x1e_cdsp_stats`；
+    2. 在 `x1e-npud` 在线后按需运行 `install-aned.sh` 正式切换系统级 `com.x1e.aned`（随时可用 `rollback-aned.sh` 或 `/private/var/db/x1e-ane-disabled` 停用），并用原生 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` 复核 `NM_V2_NPU_OFFLOAD=1` 同步 24 层路由 NPU。
+- **`dev` 源码回迁进度**：
+  - **已在 macOS 合入 `dev`（零冲突）**：`tools/cdsp-npu/boot.sh`、`tools/cdsp-npu/manage-boot.sh`、`tools/cdsp-npu/tests/test_boot.py`（已在 `dev` 跑通 `test_boot.py` 4/4 通过）。
+  - **待 Linux 侧完成原子合并（因已实测的 `t03/5057ceb-isc-480k` 提交 `69c2099` 位于 Linux 盘）**：
+    1. 在 Linux 侧以 `t03/5057ceb-isc-480k`（`69c2099`，含 `5057ceb` + 480 KiB iSC 保护 + `apps_mem` ABI v2 + Hexagon 4 KiB LOAD 对齐）与 `dev` 合并，保留 `dev` 的 `docs-dev/`、`X1EHud`、`dynamic_island.py`、`X1EEAN`/NVRAM/iCloud/Wi-Fi/EC/Audio/Camera 与 `91d38c1` 等非冲突改动；
+    2. 将 [03-metal-npu-reentry.patch](03-metal-npu-reentry.patch) 正式合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；
+    3. 如 `irq=1/coherent=1` 下复测 T02 确认需要，再叠加 `v10j` W8A8 修复及 `THREAD_ABORTSAFE` 毫秒级 SIGKILL 回收；
+    4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py` 后推回 `origin/dev`。
