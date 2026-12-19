@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: pending-macos-v10j
+status: macos-v10j-idle-rpc-timeout
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -163,3 +163,25 @@ bash tools/cdsp-npu/verify-w8a8.sh
 ```
 
 脚本禁用守护进程代理，依次运行 `--idle-only`（ECHO、空闲 15 秒、ECHO、关闭）、`--kill-only`（子进程 open、alloc、perf_vote 成功后等 500 ms 再强杀，最多等 5 秒）、`--w8a8-scalar`、`--w8a8-small`（同一个小矩阵用 HVX 解包）、`--w8a8-only`（小矩阵通过后测 1024³）。各阶段要求 `activeNpu=0 cbMask=0x1` 且无残留客户端。失败时保留首个错误、统计和 ioreg，停止后续阶段。若 RPC 已失效，重复 PAS=2 无法重置。全部通过后再运行 `X1E_NPU_DAEMON=0 /usr/local/bin/x1e_npu_bench --no-leak-test` 验证其余算子与 500 轮压力，记录错误、耗时和退出后资源状态。无参数完整验收仍包含强杀。
+
+
+### 2026-12-19 macOS 第十八轮 v10j 实机验收（`bb13a2d`）
+
+**结论：第 1 阶段未通过。已独立复现约 500 ms 的空闲后前台 RPC 超时。正常会话关闭和资源回收通过，SIGKILL 与 W8A8 修复仍待验证。**
+
+- **实测环境**　Yoga Slim 7x 83ED，macOS 27.3 `26C60`，交流电、100% 电量。16:53 干净启动，初始 `stage=0 glinkUp=0 activeNpu=0 invTo=0`。两份 v10j 用户态产物的 SHA-256 均与上一节交接值一致；GPU 产物与第十七轮一致。本轮沿用 KC，未从 macOS 回读 ESP。
+- **实测**　执行交接脚本前，PAS 56 ms 拉起，`stage=11 glinkUp=1 rootPdStage=5`。禁用 daemon 的 `--idle-only` 打开 User PD 耗时 46.62 ms，模块加载成功。第一次 ECHO `0x12345678 → 0x486e444c` 正确；空闲 15 秒后第二次 ECHO `0x12345679` 返回 `-60`（macOS `ETIMEDOUT`），输出为零，脚本退出码 `3`。结束统计 `tx=30 rx=29 invOk=28 invErr=0 invTo=1 activeNpu=0 cbMask=0x1`，无 UserClient 或 benchmark 残留。
+- **实测复现**　未再写 PAS=2。新 User PD 30.38 ms 打开，模块 reverse RPC 正常，`X1E_NPU_DEBUG=1` 下 `adsp_listener1_init2` 返回 `0x8000043e` 后回退 `adsp_listener_init2(h=3,m=3)` 成功。首次 ECHO 再次正确，空闲 15 秒再次 `-60`，关闭时 listener 退出（`running=0 rc=0x8000040d`）。退出 `activeNpu=0 cbMask=0x1 invTo=2`，说明这次空闲故障没有导致后续新 User PD 初始化失败。
+- **实测隔离**　以当前安装的 `libcdsprpc.dylib` 链接临时 ECHO 探针，每个间隔都新开 User PD、`perf_vote(1,0)`、加载同一个 DSP 模块，再执行两次 ECHO；区别仅为间隔和输出长度。调用超时仍为 5000 ms，间隔用 `usleep`。失败时直接关闭会话，成功时先 `module_close`。
+
+| ECHO 输出 | 空闲间隔 | 第二次调用结果 |
+| --- | --- | --- |
+| 16 B | 0 / 5 / 20 / 100 / 150 / 190 / 210 / 250 / 300 / 350 / 400 / 450 ms | 全通过，`0x486e444d`，约 0.11–0.25 ms |
+| 16 B | 500 ms / 1 s / 15 s（两次） | 全部超时 `-60` |
+| 4 B | 450 / 475 / 490 ms | 全通过，`0x486e444d` |
+| 4 B | 500 / 510 / 1000 ms | 全部超时 `-60`，实测等待约 5001 ms |
+
+- **实测**　所有追加探针的正常关闭或超时后的 session close 均约 73–78 ms，逐次恢复 `activeNpu=0 cbMask=0x1`，无残留 UserClient。超时前用户态计数 `listener_to=0 invoke_to=1`，随后新 PD 的首次 ECHO 正常。最终 `stage=11 glinkUp=1 poller=1 rootPdStage=5 tx=579 rx=578 invOk=571 invErr=0 invTo=7 activeNpu=0 cbMask=0x1`，PAS 无 crash，系统启动时间未变。Unified Log 未捕获匹配的 CDSP 内核日志，`dmesg` 需管理员权限；未获得 DSP 侧异常地址。
+- **推断**　4 B ECHO 不执行 `qurt_hvx_get_units()` 或 cycles 读取，仍可复现，因此应优先检查约 500 ms 的会话空闲/恢复边界（GLINK 前台唤醒、DSP 电源/时钟空闲恢复与监听通路），而非首先假定 W8A8 解包仍有错误。驱动的无限监听每 200 ms 重新登记等待，本轮实测 450/490 ms 可通过，并不证明 200 ms 等待本身为根因。尚未确认由哪一层中止响应。建议在下轮 KC/固件日志中记录最后一次 foreground invoke、GLINK RX/TX、DSP 唤醒及监听返回时刻。
+- **后续验收**　按 v10j 交接的阶段失败停止条件，本轮没有进入 `--kill-only`、W8A8 标量/HVX/1024³ 或完整计算基准，未对这些修复作出实机结论。下一轮可在官方 `--idle-only` 中把 15 秒等待临时缩短至 490/500 ms 并对照 4 B ECHO，以加速定位，再恢复 15 秒验收标准。
+- **上游代码核对（17:03）**　远端 `sqlsec/main` 仍为 `5057ceb`。上游 `5ccaedf` 的 NPU/GLINK 路径在 `dev` 尚未合入（见 T03）：新增 IPCC IRQ 唤醒、硬件一致性和 RPC/daemon 改造；上游 `f1ea160` 已实测 Live Text 与 Metal NPU 协同，`5057ceb` 记录延迟启动后 3/3 次成功。建议优先以这套已实测的上游链路为基线，比较/移植必要驱动改动，再保留本 fork 的 apps_mem、W8A8 与资源回收修复。上游仍使用 `next2=2500 ms`，基准仍是阻塞式 `waitpid`，也未提供相同 500 ms 空闲、SIGKILL 或 W8A8 精度复测结果，故不能直接宣告本任务三个专项均已经通过。
