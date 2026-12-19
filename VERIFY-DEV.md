@@ -2238,45 +2238,51 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
 
 <a id="upstream-ff6354d-lowrisk"></a>
 
-## 三十四、2026-12-19 上游 `upstream/main`（`ff6354d`）低风险精选合入（已移除灵动岛，待 macOS 端验证）
+## 三十四、2026-12-19 上游 `upstream/main`（`ff6354d`）低风险精选合入（已移除灵动岛，macOS 端离线/基线验收完成）
 
-**本轮仅合入无冲突、低风险的独立工具与协议修复（未重编/未部署 KC，当前启动载荷不变）；应要求已取消并移除 26C60 灵动岛工具。** 其余高风险、需重编内核或与本地改动重叠的项已明确暂缓。
+**本轮仅合入无冲突、低风险的独立工具与协议修复（未重编/未部署 KC，当前启动载荷不变）；应要求已取消并移除 26C60 灵动岛工具。** macOS `27.3 (26C60)` 端已导入 `linux-dev-f261072.bundle` 并完成全部离线单测、语法检查及 NativeMetal 3 探针基线复测。
 
 ### 1. 本轮已合入并离线验证
 - **AppleSMC `type-0/1` 协议拆分与宿主单测**（来自 `1fd0881`）：更新 `tools/stage1-kc/native-display/X1EAppleSmc.h`，新增 `X1EAppleSmcProto.h` 与 `test_apple_smc.cpp`，并同步 `X1EGopDisplay.cpp` 一行注册日志（`type-1 only` → `type-0/1`），消除 `thermalmonitord` `type=0` 被拒刷屏（下次重编 KC 时生效）。
   - Linux 侧验证：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined` 编译运行通过（`PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified`）。
-  - macOS 本机验证（`26C60`，保留 `10:54` 实测）：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined` 编译运行通过（同上 PASS 输出）。注：本机 X1E 内核下 ASan 报 `ReserveShadowMemoryRange failed (errno: 12)`，macOS 端宿主单测需仅开 UBSan。
+  - macOS 本机复验（`26C60`，导入 `f261072` 后再次实测通过）：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined` 编译运行通过（同上 PASS 输出）。注：本机 X1E 内核下 ASan 报 `ReserveShadowMemoryRange failed (errno: 12)`，macOS 端宿主单测需仅开 UBSan。
 - ~~**26C60 灵动岛可选工具与单测**（来自 `ff6354d`）~~：**已取消并移除**（Linux 提交 `cbbc2d7` 删除 `tools/macos/dynamic_island.py` 与 `tools/macos/test_dynamic_island.py`）。
+  - macOS 端确认：`tools/macos/dynamic_island.py` 与 `tools/macos/test_dynamic_island.py` 均不存在（`OK: dynamic_island removed`）。
   - 保留取消前 macOS `26C60` `10:54` 实测记录：`unittest` 6/6 通过（0.300s），`--system / --check` 通过；`--system /` 因原系统 `MenuBarAgent.app` 带 `SF_RESTRICTED` 标志导致非 root `ditto` 报 `Operation not permitted`，且 `/` 为只读 APFS、SIP `enabled`，无法在线替换；现已按要求取消，不再推进。
 - **NativeMetal 独立探针与 UBWC 补丁脚本**（来自 `PR #20` / `82c86c3`、`1fd0881`）：新增 `tools/stage4-native-metal/patch-scanout-ubwc.py` 及 `probes/{metal-output.md,submission_wait.mm,surface_callback_order.mm,sysmem_layer_chain.mm}`；`patch-scanout-ubwc.py` 通过 `py_compile`。
 
-### 2. 同步与验证中发现的问题及 macOS 端待复测清单
-- **同步根因（已通过 `git bundle` 补救）**：Linux 侧未配置 GitHub 凭据无法 `git push origin dev`（按默认规则亦不自动推送），因此进入 macOS 时 `origin/dev` 仍停在 `5657d89`，导致 macOS 端初看仅同步了文档与 `dynamic_island`。现已合并 `origin/dev` 文档、移除灵动岛，并向 macOS 项目父目录投递完整 `git bundle`（覆盖 `47988bb` / `5657d89` 至最新 `dev` 全部提交）。
+### 2. 同步与验证中发现的问题及 macOS 端实测结果
+- **同步根因（已通过 `git bundle` 完成对齐）**：Linux 侧未配置 GitHub 凭据无法 `git push origin dev`，因此进入 macOS 时 `origin/dev` 仍停在 `5657d89`。macOS 端通过 `git bundle verify ../linux-dev-f261072.bundle` 并 `fetch` 到 `refs/remotes/linux-bundle/dev`（`f261072`），确认原本地临时提交 `7ee11ce` 除已取消的 `dynamic_island*` 与旧版 `VERIFY-DEV.md` 段落外与 `f261072` 完全一致后，将 `dev` 对齐至 `f261072`（领先 `origin/dev` 18 个提交，覆盖 `217223b` 至 `f261072`）。
 - **`upstream` HTTPS 超时**：macOS 端访问 `https://github.com/sqlsec/Snapdragon-Hackintosh.git` 挂起超时；改走 SSH `git@github.com:sqlsec/Snapdragon-Hackintosh.git` 可正常拉取 `upstream/main`（`ff6354d`）。
-- **macOS 端待执行验证（导入 `git bundle` 后）**：
-  1. **确认灵动岛工具已移除**：
-     ```sh
-     test ! -e tools/macos/dynamic_island.py && test ! -e tools/macos/test_dynamic_island.py && echo "OK: removed"
-     ```
-  2. **复核 AppleSMC `type-0/1` 宿主单测**（X1E macOS 下仅开 UBSan，勿开 ASan）：
-     ```sh
-     clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined \
-       tools/stage1-kc/native-display/test_apple_smc.cpp -o /tmp/test_apple_smc && /tmp/test_apple_smc
-     ```
-     - 注：`X1EAppleSmc.h` / `X1EGopDisplay.cpp` 的实机日志变化（`type-1 only` → `type-0/1` 及 `thermalmonitord` `type=0` 不再被拒）需在**下次重编并部署 KC 后**复核。
-  3. **编译并运行 NativeMetal 三个独立探针**（见 `tools/stage4-native-metal/probes/metal-output.md`；当前驱动未打补丁时先跑默认基线，仅在候选补丁版上加 `--require-submit` / `--require-visible`）：
-     ```sh
-     cd tools/stage4-native-metal/probes
-     xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation sysmem_layer_chain.mm -o /tmp/layers
-     xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation -framework IOSurface surface_callback_order.mm -o /tmp/surface_order
-     xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation submission_wait.mm -o /tmp/submission_wait
-     for i in 1 2 3; do /tmp/layers; /tmp/surface_order; /tmp/submission_wait; done
-     ```
-     - 记录每个探针 3 轮输出：`layers` 两个目标的 `bad_voxels`/`bad_planes` 应为 0；`surface_order` 记录是否出现 `early` 及完成回调旧像素/乱序；`submission_wait` 记录超时次数与回调顺序。
-  4. **`patch-scanout-ubwc.py` 仅做语法检查**（**切勿直接运行**！该脚本无 `--help`，会原地修改 `sys.argv[1]` 或默认 `~/x1e-native-metal/src`）：
-     ```sh
-     python3 -m py_compile tools/stage4-native-metal/patch-scanout-ubwc.py && echo "OK: syntax"
-     ```
+- **macOS `27.3 (26C60)` 实测结果（全部于 `2026-12-19` 在 `f261072` 上执行，未修改 ESP/固件/只读 `/`）**：
+  1. **灵动岛移除确认（通过）**：`test ! -e tools/macos/dynamic_island.py && test ! -e tools/macos/test_dynamic_island.py` → `OK: dynamic_island removed`。
+  2. **AppleSMC `type-0/1` 宿主单测（通过）**：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined tools/stage1-kc/native-display/test_apple_smc.cpp -o /tmp/test_apple_smc && /tmp/test_apple_smc` → `PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified`（注：`X1EAppleSmc.h` / `X1EGopDisplay.cpp` 的实机日志变化仍待**下次重编并部署 KC 后**复核）。
+  3. **Bundle 内新增/改动脚本语法检查（通过）**：
+     - `python3 -m py_compile`：`tools/stage4-native-metal/patch-scanout-ubwc.py`、`tools/stage1-kernel/build_x1e_adt.py`、`tools/stage5-wifi/build-ath12k-objs.py` 全部通过（未直接运行 `patch-scanout-ubwc.py`）。
+     - `bash -n`：`tools/macos/test-s2idle-stage1.sh`、`tools/stage4-native-metal/build-bundle-91d38c1-linux.sh`、`tools/stage5-wifi/build-supplicant-macos.sh`、`tools/cdsp-npu/build.sh`、`tools/fetch-xnu-log.sh` 全部通过。
+  4. **Bundle 内其余宿主单测（UBSan，实测通过）**：
+     - `tools/stage1-kc/native-cdsp/test_cdsp_host.cpp`（链接 `X1ECdspCore.c` 与 `X1EFastRpcCore.c`，`-I native-cdsp -I native-display`）：`ALL CDSP HOST TESTS PASSED!`（`test_iova_and_pt` / `test_pack_invoke` / `test_apps_mem_reverse_rpc`）。
+     - `tools/stage1-kc/native-gpu/test_gpu_slumber.cpp`：`test_gpu_slumber: ALL PASSED`。
+     - `tools/stage1-kc/native-nvme/test_nvram_chrp.cpp`：`PASS: test_nvram_chrp (all CHRP validation, A/B selection, atomic sync, error recovery checks)`。
+     - `tools/stage1-kernel/test_x1e_s2idle.c`（从 `0038-x1e-s2idle-system-sleep.patch` 提取 `x1e_s2idle.{c,h}`，UBSan）：**发现 macOS 移植性小问题** — `test_x1e_s2idle.c:32` 裸定义 `#define __unused __attribute__((unused))`，与 macOS SDK `<sys/cdefs.h>:172` 冲突，触发 `-Werror,-Wmacro-redefined`；且 `test_x1e_s2idle.sh` 硬编码 Linux 专用 `-fsanitize=address,undefined` 与 `timeout 30`。加 `-Wno-macro-redefined` 并仅开 UBSan 后，`#1`–`#28` 全部通过（`test_x1e_s2idle (UBSan, -Wno-macro-redefined): PASS`）。
+  5. **NativeMetal 三个独立探针基线实测（当前未打补丁驱动，3 轮独立进程，未加 `--require-submit` / `--require-visible`）**：
+     - `sysmem_layer_chain`（`layers`）：**3/3 基线复现已知 bug（`rc=1`）**，驱动日志均打印 `rp=32x32(mrt=1,lay=0)`：
+       - 第 1 轮（`pid=1208`）：`target=0 bad_voxels=32768/32768 bad_planes=32/32`，`target=1 bad_voxels=32768/32768 bad_planes=32/32`
+       - 第 2 轮（`pid=1211`）：`target=0 bad_voxels=32768/32768 bad_planes=32/32`，`target=1 bad_voxels=32768/32768 bad_planes=32/32`
+       - 第 3 轮（`pid=1215`）：`target=0 bad_voxels=32768/32768 bad_planes=32/32`，`target=1 bad_voxels=32768/32768 bad_planes=32/32`
+     - `surface_callback_order`（`surface_order`）：**3/3 `rc=0`，100% 出现 `early`，无 `stale` / 乱序**：
+       - 第 1 轮（`pid=1209`）：`scheduled=90 early=90 completed=90 stale=0 order_errors=0`
+       - 第 2 轮（`pid=1212`）：`scheduled=90 early=90 completed=90 stale=0 order_errors=0`
+       - 第 3 轮（`pid=1216`）：`scheduled=90 early=90 completed=90 stale=0 order_errors=0`
+     - `submission_wait`：**3/3 `rc=0`，每轮 8/8 触发 50ms gate 超时，无顺序/写入错误**：
+       - 第 1 轮（`pid=1210`）：`rounds=8 gate_timeouts=8 errors=0 submit_ms=440.618`
+       - 第 2 轮（`pid=1213`）：`rounds=8 gate_timeouts=8 errors=0 submit_ms=439.613`
+       - 第 3 轮（`pid=1217`）：`rounds=8 gate_timeouts=8 errors=0 submit_ms=438.796`
+     - 注：以上为当前未打补丁 NativeMetal 驱动的**基线对照数据**；后续合入/部署候选补丁版 NativeMetal 后，再分别运行 `layers`、`surface_order --require-visible`、`submission_wait --require-submit` 做回归对比。
+- **环境限制与后续待办**：
+  - `dev` 本地领先 `origin/dev` 18+1 个提交，待用户确认后执行 `git push origin dev`。
+  - `tools/stage1-kernel/test_x1e_s2idle.c:32` 可后续补 `#ifndef __unused` 兼容 macOS SDK，避免 `-Werror,-Wmacro-redefined`。
+  - `X1EAppleSmc.h` / `X1EGopDisplay.cpp` 日志变化、CDSP/NVRAM/Wi-Fi/USB/NativeMetal `91d38c1` 等改动均需在重编并部署对应 KC/bundle 后做实机验收。
 
 ### 3. 已确认 `HEAD` 已有或无需改动
 - `PR #17`（`1c3b228` `SnapI2CHID` ABBA 死锁修复）：`HEAD` 已完整包含，且保留本地 `X1ETlmmHidIrq.h` 改动；
