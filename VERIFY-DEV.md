@@ -2238,24 +2238,38 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
 
 <a id="upstream-ff6354d-lowrisk"></a>
 
-## 三十四、2026-12-19 上游 `upstream/main`（`ff6354d`）低风险精选合入（已移除灵动岛，macOS 端离线/基线验收完成）
+## 三十四、2026-12-19 上游 `upstream/main`（`ff6354d`）低风险精选合入（已恢复灵动岛隐藏工具并生成 `build/dynamic-island/` 产物）
 
-**本轮仅合入无冲突、低风险的独立工具与协议修复（未重编/未部署 KC，当前启动载荷不变）；应要求已取消并移除 26C60 灵动岛工具。** macOS `27.3 (26C60)` 端已导入 `linux-dev-f261072.bundle` 并完成全部离线单测、语法检查及 NativeMetal 3 探针基线复测。
+**本轮仅合入无冲突、低风险的独立工具与协议修复（未重编/未部署 KC，当前启动载荷不变）；已纠正此前误删，恢复 26C60 灵动岛空闲隐藏工具并修复非 root `cp -RP` 复制，已在 `build/dynamic-island/` 生成并校验完整产物（待离线替换系统卷与 Linux 重建 trustcache 后生效）。** 其余高风险、需重编内核或与本地改动重叠的项已明确暂缓。
 
 ### 1. 本轮已合入并离线验证
 - **AppleSMC `type-0/1` 协议拆分与宿主单测**（来自 `1fd0881`）：更新 `tools/stage1-kc/native-display/X1EAppleSmc.h`，新增 `X1EAppleSmcProto.h` 与 `test_apple_smc.cpp`，并同步 `X1EGopDisplay.cpp` 一行注册日志（`type-1 only` → `type-0/1`），消除 `thermalmonitord` `type=0` 被拒刷屏（下次重编 KC 时生效）。
   - Linux 侧验证：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined` 编译运行通过（`PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified`）。
   - macOS 本机复验（`26C60`，导入 `f261072` 后再次实测通过）：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined` 编译运行通过（同上 PASS 输出）。注：本机 X1E 内核下 ASan 报 `ReserveShadowMemoryRange failed (errno: 12)`，macOS 端宿主单测需仅开 UBSan。
-- ~~**26C60 灵动岛可选工具与单测**（来自 `ff6354d`）~~：**已取消并移除**（Linux 提交 `cbbc2d7` 删除 `tools/macos/dynamic_island.py` 与 `tools/macos/test_dynamic_island.py`）。
-  - macOS 端确认：`tools/macos/dynamic_island.py` 与 `tools/macos/test_dynamic_island.py` 均不存在（`OK: dynamic_island removed`）。
-  - 保留取消前 macOS `26C60` `10:54` 实测记录：`unittest` 6/6 通过（0.300s），`--system / --check` 通过；`--system /` 因原系统 `MenuBarAgent.app` 带 `SF_RESTRICTED` 标志导致非 root `ditto` 报 `Operation not permitted`，且 `/` 为只读 APFS、SIP `enabled`，无法在线替换；现已按要求取消，不再推进。
+- **26C60 灵动岛空闲隐藏工具与单测**（来自 `ff6354d`，**已从 `cbbc2d7^` 恢复并修复复制命令**）：
+  - **误删纠正**：本机 `hw.model=Mac17,11`、`macOS 27.3 (26C60)`，`MenuBarAgent.app`（`16,057,024` 字节）仍为原版未打补丁状态，用户诉求为**关闭/隐藏空闲黑色灵动岛胶囊**，而非删除仓库工具；Linux 侧 `cbbc2d7` 误删后已从 `cbbc2d7^` 恢复 `tools/macos/dynamic_island.py` 与 `tools/macos/test_dynamic_island.py`。
+  - **非 root 复制修复**：实测 macOS 27.3 上 `/usr/bin/ditto` 即使加 `--nopersistRootless --norsrc --noextattr --noqtn --noacl` 仍因 `MenuBarAgent.app/Contents` 的 `SF_RESTRICTED` 标志报 `Operation not permitted`；改为 `/bin/cp -RP` 后逐文件 `diff -rq` 完全一致且不携带 `restricted` 标志。同步更新 `test_dynamic_island.py` 模拟匹配。
+  - **macOS `26C60` 复测与产物生成（通过）**：
+    - `python3 -m unittest discover -s tools/macos -p 'test_dynamic_island.py' -v`：**6/6 OK（0.342s）**。
+    - `python3 tools/macos/dynamic_island.py --system /`：成功生成 `build/dynamic-island/MenuBarAgent.app` 与 `build/dynamic-island/MenuBarAgent.module`（未改动只读 `/`、ESP 或启动项）。
+    - `codesign --verify --strict --all-architectures build/dynamic-island/MenuBarAgent.app` 通过；entitlements 与原版完全一致；`arm64e` 五处指令按预期修改（`16,057,024` → `16,006,208` 字节，ad-hoc 重签）。
+    - `MenuBarAgent.module`（72 字节，`ver=2`, `count=2`, types `[2, 2]`）包含双架构 `Info.plist entries=26` SHA-256 CDHash：
+      - `arm64e`: `37ed48e10105c2842cda0cdcce9259e41348626f`
+      - `arm64e.x1`: `6b7bd6deec55557d176243db975a086b73f2e114`
+    - 产物 SHA-256：
+      - `MenuBarAgent`: `7570555c861d137ed41455c29987d9145d0fd1c8cb0730d5b86c92a889cd4e0a`
+      - `CodeResources`: `7bc6b26cdbcbade44f571a7e78e2b9398d39c57b8a0829e7d5432a99cfc2785c`
+      - `MenuBarAgent.module`: `18e2c5fa4fa364420c68ead38edc251d3af79d02a82d97e5fd403da0abdf98ff`
+  - **生效条件**：本机当前 `/` 为只读 APFS 且 SIP `enabled`，**无法在运行中的 macOS 内在线关闭**。需在 Linux 侧（或离线挂载系统卷的另一台 Mac）完成：
+    1. 将本次生成的 `build/dynamic-island/MenuBarAgent.module` 拷到 Linux，执行 `tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw --extra build/dynamic-island/MenuBarAgent.module --out <efi>/kc-x1e.macho.trustcache` 并部署（备份原 trustcache 以便回退）；
+    2. 离线挂载 macOS **System** 卷（读写），备份原文件后替换 `System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent`（`0755 root:wheel`）与 `Contents/_CodeSignature/CodeResources`（`0644 root:wheel`），切勿只替换可执行文件。
 - **NativeMetal 独立探针与 UBWC 补丁脚本**（来自 `PR #20` / `82c86c3`、`1fd0881`）：新增 `tools/stage4-native-metal/patch-scanout-ubwc.py` 及 `probes/{metal-output.md,submission_wait.mm,surface_callback_order.mm,sysmem_layer_chain.mm}`；`patch-scanout-ubwc.py` 通过 `py_compile`。
 
 ### 2. 同步与验证中发现的问题及 macOS 端实测结果
 - **同步根因（已通过 `git bundle` 完成对齐）**：Linux 侧未配置 GitHub 凭据无法 `git push origin dev`，因此进入 macOS 时 `origin/dev` 仍停在 `5657d89`。macOS 端通过 `git bundle verify ../linux-dev-f261072.bundle` 并 `fetch` 到 `refs/remotes/linux-bundle/dev`（`f261072`），确认原本地临时提交 `7ee11ce` 除已取消的 `dynamic_island*` 与旧版 `VERIFY-DEV.md` 段落外与 `f261072` 完全一致后，将 `dev` 对齐至 `f261072`（领先 `origin/dev` 18 个提交，覆盖 `217223b` 至 `f261072`）。
 - **`upstream` HTTPS 超时**：macOS 端访问 `https://github.com/sqlsec/Snapdragon-Hackintosh.git` 挂起超时；改走 SSH `git@github.com:sqlsec/Snapdragon-Hackintosh.git` 可正常拉取 `upstream/main`（`ff6354d`）。
 - **macOS `27.3 (26C60)` 实测结果（全部于 `2026-12-19` 在 `f261072` 上执行，未修改 ESP/固件/只读 `/`）**：
-  1. **灵动岛移除确认（通过）**：`test ! -e tools/macos/dynamic_island.py && test ! -e tools/macos/test_dynamic_island.py` → `OK: dynamic_island removed`。
+  1. **灵动岛空闲隐藏工具（已恢复、修复并生成产物）**：见第 1 节，`unittest` 6/6 通过，已在 `build/dynamic-island/` 备妥 `MenuBarAgent.app` 与 `MenuBarAgent.module`（实机生效需离线替换系统卷 + Linux 重建 trustcache）。
   2. **AppleSMC `type-0/1` 宿主单测（通过）**：`clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined tools/stage1-kc/native-display/test_apple_smc.cpp -o /tmp/test_apple_smc && /tmp/test_apple_smc` → `PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified`（注：`X1EAppleSmc.h` / `X1EGopDisplay.cpp` 的实机日志变化仍待**下次重编并部署 KC 后**复核）。
   3. **Bundle 内新增/改动脚本语法检查（通过）**：
      - `python3 -m py_compile`：`tools/stage4-native-metal/patch-scanout-ubwc.py`、`tools/stage1-kernel/build_x1e_adt.py`、`tools/stage5-wifi/build-ath12k-objs.py` 全部通过（未直接运行 `patch-scanout-ubwc.py`）。
@@ -2280,7 +2294,7 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
        - 第 3 轮（`pid=1217`）：`rounds=8 gate_timeouts=8 errors=0 submit_ms=438.796`
      - 注：以上为当前未打补丁 NativeMetal 驱动的**基线对照数据**；后续合入/部署候选补丁版 NativeMetal 后，再分别运行 `layers`、`surface_order --require-visible`、`submission_wait --require-submit` 做回归对比。
 - **环境限制与后续待办**：
-  - `dev` 本地领先 `origin/dev` 18+1 个提交，待用户确认后执行 `git push origin dev`。
+  - `dev` 本地领先 `origin/dev` 20 个提交（含本次恢复灵动岛隐藏工具提交），待用户确认后执行 `git push origin dev`。
   - `tools/stage1-kernel/test_x1e_s2idle.c:32` 可后续补 `#ifndef __unused` 兼容 macOS SDK，避免 `-Werror,-Wmacro-redefined`。
   - `X1EAppleSmc.h` / `X1EGopDisplay.cpp` 日志变化、CDSP/NVRAM/Wi-Fi/USB/NativeMetal `91d38c1` 等改动均需在重编并部署对应 KC/bundle 后做实机验收。
 
