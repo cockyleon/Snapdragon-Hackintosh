@@ -183,3 +183,5 @@ session_closed
 
 - **实测与源码核对**　候选缺少 `debug.x1e_gpu_xring_sync` sysctl，而 fork 中存在；候选 CPU gov setter 只接受 0…3，fork 的 4（schedutil+TSENS）未移植。HUD 档位匹配本身不依赖 CPU gov 或 xring_sync，但所有五个档位均要求 `preempt=1`，因此当前必显示「自定」；直接选档仅能写入当前驱动确有的 sysctl，旧 HUD 忽略 apply 的失败结果。旧 fork 已有 preempt=3 下 Electron 闪烁实测记录。
 - **推断 / 下轮**　NPU 复验候选若需保持用户原先的日常性能/温控体验，需复核或移植原 fork 的 GPU/CPU 调频默认值、gov=4、跨环同步及相关驱动实现，并与上游 ABI 兼容；只重写启动参数无法恢复缺失的内核功能。本次为只读排查，实时参数、HUD 偏好及 ESP 均未修改。
+
+- **用户决定（2026-12-19）**　暂时接受上游原生 GPU/CPU 默认性能配置，X1EHud 显示「自定」也暂不处理。NPU 后续修复继续维持这套性能参数；fork 的静音均衡 / 流畅均衡、`gov=4` 和 GPU 跨环同步保留上述差异及历史实测，待用户对功耗、噪音、流畅度或其他体验不满意并提出恢复时，再按需复核和恢复。当前不安排性能档位迁移或调整。
