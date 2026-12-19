@@ -322,7 +322,7 @@ sudo bash start.sh
        - **其余已毕业模块**：`docs-dev/`、`X1EHud`、`dynamic_island.py`、`X1EEAN`/双 Bank NVRAM/iCloud、蓝牙 `X1EBtH4`、EC 风扇/电池/合盖、Audio/Camera 与 `91d38c1` 等（GPU/CPU 默认性能档位按第 7 节用户决定暂维持上游默认，待需要时再恢复）；
     2. 将 [03-metal-npu-reentry.patch](03-metal-npu-reentry.patch) 正式合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；
     3. 同步合入 `dev` v10j 的 Method 8 长度校验（修复 `5057ceb` `npu_skel.c` `case 8u` 缺少 `pra[1..n_in].buf.nLen` 校验导致的越界读 `0x8000040d`）与 W8A8 修复（并按需评估叠加 `THREAD_ABORTSAFE` 毫秒级 SIGKILL 回收）；
-    4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py`，并基于合并后的 `dev` 重链一套统一 KC（同时兼具 NPU 全栈与 `dev` Wi-Fi 开机自动秒连等已毕业修复）后推回 `origin/dev`。
+    4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py`，并基于合并后的 `dev` 重链一套统一 KC（同时兼具 NPU 全栈与 `dev` Wi-Fi 开机自动秒连等已毕业修复），**部署 ESP 时同步恢复 `dev` 的 `config/unixnu.toml` 启动项**（放行 `/usr/libexec/dasd`、恢复 `k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/PerfPowerServices`、`x1e-camera=3`、`bt_pcie_srs=1 bt-transport-override=1` 等）后推回 `origin/dev`。
 
 ## 15. 2026-12-20 冷启动全自动拉起、正式插件 NPU 分流与全局 `x1e-aned` 验收
 
@@ -340,3 +340,7 @@ sudo bash start.sh
   - **实测**：本次重启 `en0` 于 `3.935 s` 注册、`48.138 s` 获取信道表，但至 `89 s` 均未自动连接（`airportd` 持续报 `ENOENT`）；`89.144 s` 手动关闭 Wi-Fi（`power set 0`）、`92.649 s` 重新开启（`power set 1`）后，`92.660 s` 立即扫网成功并连上 5 GHz Wi-Fi；当前 `debug.x1e_wifi_awdl_dp_mode=4`（已退回上游默认值）。
   - **根因**：当前启动的 `69c2099` 是基于上游纯净 `5057ceb` 仅叠加 iSC 480 KiB 与 `apps_mem` ABI v2 的临时验证 KC，未包含 `dev` 已毕业的 Wi-Fi/AWDL/802.1X 补丁（`34df2c3` 开机 `ENETDOWN` 竞态修复、`66c2676` 定向快连、`6d4cf84` 醒后保活、`4f9a05c` `awdl_dp_mode=0`、`85e6406`/`217223b` 802.1X）。
   - **解决**：已列入第 14 节 Linux 侧统一 `dev` KC 合并与重链清单；合并重链部署后一并根治。
+- **附记：当前临时启动项下「系统设置 → 软件更新」转圈刷不出来（实测 + 日志实锤）**：
+  - **实测**：`/Library/Preferences/com.apple.SoftwareUpdate` 检出 `Command Line Tools for Xcode 27.3`（`142-28105`）及 `MSU_UPDATE_26C62_full_27.3_minor`（**严禁在 X1E 黑苹果上直接执行 macOS OTA 更新**）。打开「软件更新」时 `softwareupdated` 查到元数据后进入 `DeterminingPSUSAssets`（900 s 超时），通过 `mobileassetd` → `nsurlsessiond` 下载 `PSUSConfig` 资产并向 `com.apple.duetactivityscheduler`（`dasd`）提交后台任务，但被 PID 149 的 `x1e-absentd` 秒断（`xpc_connection_cancel()`），导致扫描永久卡死且后续请求报 `SUMacControllerError 7507`。
+  - **根因**：当前上游临时 `kern.bootargs` 含 `k27-deny-exec=...,/usr/libexec/dasd`（而 `dev` 的 `config/unixnu.toml` 早已放行 `dasd` 改为屏蔽 `PerfPowerServices`）。
+  - **解决**：已列入第 14 节 Linux 侧恢复 `dev` `config/unixnu.toml` 清单，随统一 `dev` KC 一并解决（同时避免影响 iCloud 照片后台同步）。
