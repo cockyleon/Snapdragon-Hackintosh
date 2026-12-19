@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: sigkill-pass-on-abi2-idle-and-w8a8-need-irq-coherent-retest
+status: sigkill-and-idle-pass-on-abi2-w8a8-needs-v10j-bounds-and-fix
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -196,3 +196,10 @@ bash tools/cdsp-npu/verify-w8a8.sh
 - **直连 15 s 空闲实测（`irq=0 / coherent=0`）**：运行 `X1E_NPU_DAEMON=0 /usr/local/bin/x1e_npu_bench --idle-only`，`x1e_npu_open` 耗时 `30.22 ms`，首次 `ECHO` 成功（`0x486e444c`），空闲 15 秒后二次 `ECHO` 返回 `-5`（`idle_rc=3`，`invErr: 0 -> 2`、`invTo: 241 -> 244`），关闭后恢复 `activeNpu=0 cbMask=0x1`。对比 T03 第 10 节在 `irq=1 / coherent=1` + `x1e-npud` 下 `0/500/1000/15000 ms` 空闲恢复全部通过，尚需在下次冷启开启 `irq=1 / coherent=1` 后对直连 `--idle-only` 做同条件对照。
 - **`5057ceb` 完整基准实测（`irq=0 / coherent=0`，未及 W8A8 即中断）**：从 `5057ceb` 源码编译配套 `x1e_npu_bench` 并运行 `--no-leak-test`。`x1e_npu_open` `29.12 ms`、`SYS_INFO`（`hmx_flags=0x3, vtcm=8192KB, 1402 MHz`）、`ECHO 1000x`（`108.8 us`）、`GEMM_FP16 256×256×256`（`rc=0`, `94.65 GFLOPS`, `max_err=0.00777`）、`GEMM_Q4_0 4×256×512`（`rc=0`, `max_err=0.000007`）全部通过；随后 `GEMM_FP16 1024×1024×1024(f=0/1)` 首次返回 `rc=-2147482611 (0x8000040d)`，继而 `GEMM_Q4_0`/`PACK_Q4_F16` 返回 `rc=39`、后续两次 `-60` 超时，最终耗尽远端 GLINK RX intent（`tx=1737 rx=1732`，`muxSubmitInvoke` 200×2 ms `QcomGlinkAgain` 后返回 `-EIO` `-5`）。之后 `W8A8` 仅收到级联 `rc=-5`，**不作为有效 W8A8 结果**。关闭后仍回落至 `activeNpu=0 cbMask=0x1`，系统未重启、VPU 正常。
 - **下一步（下次冷启动后）**：待开机守卫 `org.x1e.cdsp-npu` 自动拉起 CDSP 并置位 `irq=1 / coherent=1` 后，先隔离验证直连 `--idle-only` 与独立 `W8A8 64×32×32` / `GEMM_FP16 1024³`，确认 `coherent=1` 是否消除 `0x8000040d` 及 15 s 空闲 `-5`。
+
+### 2026-12-20 冷启动 `irq=1 / coherent=1` 复测：直连 15 s 空闲通过，定位 `5057ceb` Method 8 缺长度校验
+
+- **直连 15 s 空闲实测（✅ 通过，`irq=1 / coherent=1`）**：在 `org.x1e.cdsp-npu` + `com.x1e.npud` + `com.x1e.aned` 均在线（`cbMask=0x7`、`irq=1`、`coherent=1`）时，运行 `X1E_NPU_DAEMON=0 /usr/local/bin/x1e_npu_bench --idle-only`：`x1e_npu_open` 耗时 `26.57 ms`（分配独立 `cb=4`），首次 `ECHO` `0x486e444c` 成功，空闲 15 秒后二次 `ECHO` 返回 `rc=0`、`0x486e444d`（`idle_rc=0`），退出后 `invErr=0`、`cbMask` 恢复 `0x7`。与先前 `irq=0 / coherent=0` 下的 `-5` 形成完整 A/B 对照，证实 **ABI v2 基线在 `irq=1 / coherent=1` 稳态下同时通过 `SIGKILL` 回收与 15 s 空闲恢复**（子任务 A 闭环）。
+- **子任务 B（W8A8）与 `5057ceb` 边界校验实测**：
+  - 当 `x1e-npud` 已持有 HMX 锁时，独立直连 User PD 调 Method 8 按预期返回 `-4`（`!g_pool.hmx_locked`，`invErr=0`，不影响主服务）；
+  - 通过 `x1e-npud` 代理调用 Method 8 时，因测试探针漏设 `A_U8 (1<<6)` 标志传入 1 MiB 缓冲而 `5057ceb` `npu_skel.c` `case 8u` 缺少 `pra[1..n_in].buf.nLen` 长度校验（`dev` v10j 已补该校验），导致 DSP 侧 2 MiB 越界读触发 `0x8000040d` 并使本开机周期的 CDSP User PD 创建失效（`[x1e-npud] FATAL: DSP init failed (-1)`）。因此子任务 B（`HMX_GEMM_W8A8` 精度/吞吐）仍留在 Linux 合并 `v10j` W8A8 修复及 Method 8 长度校验后一并验收。

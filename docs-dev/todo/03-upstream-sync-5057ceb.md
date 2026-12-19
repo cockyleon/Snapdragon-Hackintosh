@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: metal-bundle-and-boot-guard-installed-pending-reboot-and-linux-merge
+status: cold-boot-autostart-metal-aned-all-verified-pending-linux-merge
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -321,3 +321,16 @@ sudo bash start.sh
     2. 将 [03-metal-npu-reentry.patch](03-metal-npu-reentry.patch) 正式合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；
     3. 如 `irq=1/coherent=1` 下复测 T02 确认需要，再叠加 `v10j` W8A8 修复及 `THREAD_ABORTSAFE` 毫秒级 SIGKILL 回收；
     4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py` 后推回 `origin/dev`。
+
+## 15. 2026-12-20 冷启动全自动拉起、正式插件 NPU 分流与全局 `x1e-aned` 验收
+
+**结论（实测）**　无人工干预冷启动进入 macOS 后，开机守卫自动拉起 CDSP + `x1e-npud`（52 ms、`irq=1`、`coherent=1`、`hmx=1`、`vtcm=8192KB`）；已正式安装的 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（`55652b94`）原生跑通同步/异步 24 层 NPU 分流；系统级 `com.x1e.aned` 已正式启用并通过实况文本 6/6 逐字节验证（热态约 `1.00 s`）。
+
+- **全自动冷启动（实测）**：`kern.boottime` `2026-12-20 00:37:12`，VPU `st=20 err=0 sysErr=0`；`/var/log/x1e-cdsp-npu-boot.log` 记录 `VPU ready, starting CDSP` → `transport ready`，CDSP `readyMs=52`、`stage=11 glinkUp=1 rootPdStage=5`、`irq=1`、`coherent=1`、`invErr=0`；`/var/log/x1e-npud.log` 记录 `[x1e-npud] READY pid=281 arch=0x73 hvx=1024 vtcm=8192KB hmx_flags=0x3 hmx_lock=0 mhz=1401`。
+- **正式 Metal 插件原生 NPU 分流（实测，无 `sandbox-exec`）**：`dyld` 直接加载 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（`<78A6E86B-...>`）：
+  - 同步 6 层：`VERIFY -> PASS`，`ROUTE -> GPU (0.97×)`，8/8 `errors=0`（2 次 NPU graph）；
+  - 同步 24 层：`VERIFY -> PASS (cos=1.000000, max_abs=0)`，`ROUTE -> NPU (1.76×, 5.93 ms → 3.37 ms)`，8/8 `errors=0`（7 次 NPU graph）；
+  - 异步 24 层：`VERIFY -> PASS`，`ROUTE -> NPU (1.68×, 5.86 ms → 3.49 ms)`，8/8 `errors=0`（7 次 NPU graph）；
+  - 合计 16 次 NPU `exec_graph`，`total_invoke_errs=0`、`active_bufs=0`。
+- **系统级 `com.x1e.aned` 启用与实况文本验收（实测）**：执行 `install-aned.sh` 切换 `com.x1e.aned` 并刷新 `mediaanalysisd`；使用完整 6 行样张（`e7d28782...`）对照参考文本（`d2771338...`）连测 5 次 + 复核 1 次共 **6/6 逐字节一致**（首轮 `2063.78 ms`，热态 **`996.52 / 1003.37 / 1037.41 / 990.23 ms`**，复核 `1262.81 ms`）；`x1e-aned` 累计 64 次调用零错误，`exec_graph` 16 → 40，`prepacks` 0 → 40，`ane_bridge` `eval_ok=24 eval_err=0`。
+- **备注（本周期尾声）**：后续 T02 临时探针漏设 `A_U8` 标志触发 `5057ceb` Method 8 缺长度校验越界读（`0x8000040d`，见 T02），致本开机周期内 `x1e-npud` 无法再建 User PD；Linux 合并时须连同 `dev` v10j 的 Method 8 长度校验一并带入。下一次正常重启即可全自动恢复 `org.x1e.cdsp-npu` + `com.x1e.npud` + `com.x1e.aned` 全栈在线。
