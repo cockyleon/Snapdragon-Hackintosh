@@ -184,7 +184,7 @@ session_closed
 - **实测与源码核对**　候选缺少 `debug.x1e_gpu_xring_sync` sysctl，而 fork 中存在；候选 CPU gov setter 只接受 0…3，fork 的 4（schedutil+TSENS）未移植。HUD 档位匹配本身不依赖 CPU gov 或 xring_sync，但所有五个档位均要求 `preempt=1`，因此当前必显示「自定」；直接选档仅能写入当前驱动确有的 sysctl，旧 HUD 忽略 apply 的失败结果。旧 fork 已有 preempt=3 下 Electron 闪烁实测记录。
 - **推断 / 下轮**　NPU 复验候选若需保持用户原先的日常性能/温控体验，需复核或移植原 fork 的 GPU/CPU 调频默认值、gov=4、跨环同步及相关驱动实现，并与上游 ABI 兼容；只重写启动参数无法恢复缺失的内核功能。本次为只读排查，实时参数、HUD 偏好及 ESP 均未修改。
 
-- **用户决定（2026-12-19）**　暂时接受上游原生 GPU/CPU 默认性能配置，X1EHud 显示「自定」也暂不处理。NPU 后续修复继续维持这套性能参数；fork 的静音均衡 / 流畅均衡、`gov=4` 和 GPU 跨环同步保留上述差异及历史实测，待用户对功耗、噪音、流畅度或其他体验不满意并提出恢复时，再按需复核和恢复。当前不安排性能档位迁移或调整。
+- **用户决定（2026-12-19，已于 2026-12-20 变更为恢复）**　12 月 19 日曾暂时接受上游原生 GPU/CPU 默认性能配置（`preempt=3`）；**2026-12-20 实机复现 Antigravity（Electron 应用）再次闪烁**，用户明确要求恢复 `dev` 的零闪烁 GPU/CPU 调频配置（`preempt=1`、`debug.x1e_gpu_xring_sync`、静音均衡/流畅均衡默认档位、`gov=4` 及 `X1EHud` 档位完整匹配）。已更新至第 14 节 Linux 侧统一 `dev` KC 合并清单。
 
 
 ## 8. 2026-12-19 第二十轮 Linux 复核与独立候选（未部署）
@@ -319,7 +319,8 @@ sudo bash start.sh
   - **待 Linux 侧完成原子合并并重链统一 `dev` KC（因已实测的 `t03/5057ceb-isc-480k` 提交 `69c2099` 位于 Linux 盘）**：
     1. 在 Linux 侧以 `t03/5057ceb-isc-480k`（`69c2099`，含 `5057ceb` + 480 KiB iSC 保护 + `apps_mem` ABI v2 + Hexagon 4 KiB LOAD 对齐）与 `dev` 合并，**务必保留 `dev` 已毕业的全部非冲突内核驱动修复**，包括：
        - **Wi-Fi / AWDL / 802.1X**：`34df2c3`（开机 `ENETDOWN (50)` 竞态修复：推迟首次 `nw_wifi_power(1)` 至 `st.channels > 0` 后 + `nw_mainline.c:ready()` 尊重 `radio.enabled` + `Ath12kWifi-control-toplevel.patch`）、`66c2676`（定向频点快连与 32×16 持久缓存）、`6d4cf84`（醒后幂等 `kPower` 与 W16 非阻塞通道表更新）、`4f9a05c`（默认 `awdl_dp_mode=0` 与 `wifip2pd` 开机竞态）、`85e6406`/`ba78bc0`/`217223b`（802.1X 企业网）；
-       - **其余已毕业模块**：`docs-dev/`、`X1EHud`、`dynamic_island.py`、`X1EEAN`/双 Bank NVRAM/iCloud、蓝牙 `X1EBtH4`、EC 风扇/电池/合盖、Audio/Camera 与 `91d38c1` 等（GPU/CPU 默认性能档位按第 7 节用户决定暂维持上游默认，待需要时再恢复）；
+       - **GPU / CPU 零闪烁与调频（2026-12-20 用户确认必须恢复）**：保留 `dev` 的 GPU 零闪烁默认配置与驱动实现（`preempt=1` 淘汰导致 Electron/Antigravity 闪烁的 `preempt=3`、`debug.x1e_gpu_xring_sync` 跨环同步、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`、4 档平滑 DCVS + GMU Slumber 修复 `c2f02f6`/`f8bad14`/`6b61047`/`c8a446a`/`b785c48`）、CPU `schedutil+TSENS (gov=4)`，使菜单栏 `X1EHud` 5 档重新正常匹配而非显示「自定」；
+       - **其余已毕业模块**：`docs-dev/`、`X1EHud`、`dynamic_island.py`、`X1EEAN`/双 Bank NVRAM/iCloud、蓝牙 `X1EBtH4`、EC 风扇/电池/合盖、Audio/Camera 与 `91d38c1` 等；
     2. 将 [03-metal-npu-reentry.patch](03-metal-npu-reentry.patch) 正式合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；
     3. 同步合入 `dev` v10j 的 Method 8 长度校验（修复 `5057ceb` `npu_skel.c` `case 8u` 缺少 `pra[1..n_in].buf.nLen` 校验导致的越界读 `0x8000040d`）与 W8A8 修复（并按需评估叠加 `THREAD_ABORTSAFE` 毫秒级 SIGKILL 回收）；
     4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py`，并基于合并后的 `dev` 重链一套统一 KC（同时兼具 NPU 全栈与 `dev` Wi-Fi 开机自动秒连等已毕业修复），**部署 ESP 时同步恢复 `dev` 的 `config/unixnu.toml` 启动项**（放行 `/usr/libexec/dasd`、恢复 `k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/PerfPowerServices`、`x1e-camera=3`、`bt_pcie_srs=1 bt-transport-override=1` 等）后推回 `origin/dev`。
@@ -344,3 +345,6 @@ sudo bash start.sh
   - **实测**：`/Library/Preferences/com.apple.SoftwareUpdate` 检出 `Command Line Tools for Xcode 27.3`（`142-28105`）及 `MSU_UPDATE_26C62_full_27.3_minor`（**严禁在 X1E 黑苹果上直接执行 macOS OTA 更新**）。打开「软件更新」时 `softwareupdated` 查到元数据后进入 `DeterminingPSUSAssets`（900 s 超时），通过 `mobileassetd` → `nsurlsessiond` 下载 `PSUSConfig` 资产并向 `com.apple.duetactivityscheduler`（`dasd`）提交后台任务，但被 PID 149 的 `x1e-absentd` 秒断（`xpc_connection_cancel()`），导致扫描永久卡死且后续请求报 `SUMacControllerError 7507`。
   - **根因**：当前上游临时 `kern.bootargs` 含 `k27-deny-exec=...,/usr/libexec/dasd`（而 `dev` 的 `config/unixnu.toml` 早已放行 `dasd` 改为屏蔽 `PerfPowerServices`）。
   - **解决**：已列入第 14 节 Linux 侧恢复 `dev` `config/unixnu.toml` 清单，随统一 `dev` KC 一并解决（同时避免影响 iCloud 照片后台同步）。
+- **附记：当前临时 KC 下 Antigravity（Electron）再次闪烁（实测确认）**：
+  - **实测与根因**：当前临时 KC 与上游启动项保持 `debug.x1e_gpu_preempt=3`（且缺少 `dev` 的 `debug.x1e_gpu_xring_sync` 跨环同步），与历史实测一致——`preempt=3` 的 Ring 1 Level-1 抢占切换/缓存失效会触发 Electron 应用（Antigravity 等）画面闪烁（详见 `docs-dev/done/display-gpu-metal.md` 第 1 节）。
+  - **解决**：用户已确认必须修回；已列入第 14 节 Linux 侧统一 `dev` KC 合并清单（恢复 `preempt=1`、`x1e_gpu_xring_sync`、静音均衡/流畅均衡默认档位、`gov=4` 及 `X1EHud` 完整匹配）。临时缓解可在当前会话执行 `sysctl -w debug.x1e_gpu_preempt=1`（或在 `X1EHud` 点选档位）。
