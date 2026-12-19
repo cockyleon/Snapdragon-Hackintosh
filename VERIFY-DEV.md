@@ -1,6 +1,6 @@
 # `dev` 分支（`226d5a9`）本次构建改动记录与六项特性逐项验收清单
 
-> **睡眠阶段 1 醒后 Wi-Fi 断联与 20 秒卡死修复待复测（2026-12-19）** KC `cb2d9c8d6af8` 阶段 1 往返实机通过（`count=1 aborts=0 last_reason=clients(7) missing=0`，完整 `0->f` 图形唤醒、GPU 零下电）；现已修复醒后冗余 `power set 1` 拆断连接与 `ath12k_regd_update_chan_list_work()` 单执行器 20 秒阻塞死锁，构建新 KC `58cf901e337c`（默认仍关闭睡眠）。详见[第三十节实测记录](#s2idle-cb2d9c8d6af8-result)与[第三十一节修复与复测清单](#s2idle-58cf901e337c)；请用新版脚本复测阶段 1。
+> **睡眠阶段 1 醒后 Wi-Fi 修复实机通过；阶段 2 卡死并转入长线修复（2026-12-19）** KC `58cf901e337c` 阶段 1 复测通过（`count=1 aborts=0 last_reason=clients(7) missing=0`，GPU 零下电，醒后命中幂等短路 `already on, state 6; keeping link`，`en0` IP 全程未变、无 20 秒卡顿，外设人工确认全部正常）；随后阶段 2（TLMM GPIO）在进入 `x1e_s2idle_enter(2)` 之前即卡死在 `WillSleep` 驱动协调器并触发 `Sleep/Wake hang detected @IOPMrootDomain.cpp:13536` panic。**本项停测，列为长线修复项，暂不继续跟进。** 详见[第三十二节阶段 1 复测结果](#s2idle-58cf901e337c-result)与[第三十三节阶段 2 卡死分析与长线修复](#s2idle-58cf901e337c-stage2-result)。
 
 > 构建时间：2026-12-15  
 > 内核分支：`origin/dev` @ `226d5a9`  
@@ -2173,3 +2173,64 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
   1. 阶段 1 计数与 GPU 基线同上轮通过（`count=1 aborts=0 last_stage=1 last_flags=0 last_reason=clients(7) missing=0`，GPU `entries`/`fail` 不变且 `slumber=0 gx=1`）；
   2. **醒后 Wi-Fi 全程不断联、不卡死**：`en0` 保持同一 IP 且醒后立即可 ping 通网关，无需手动开关 Wi-Fi；`debug.x1e_wifi_a80211_log` 出现 `a80211: power set 1 (already on, state 6; keeping link)`，`debug.x1e_wifi_stats` 中 `sleep: req=0 parked=0 entries=1 wakes=1 timeouts=0`，无 `x1e-wpa_supplicant` RPC 超时或 20 秒卡顿；
   3. 人工确认屏幕亮度、键鼠、Wi-Fi、蓝牙、音频、文件读写和电池读数均正常。**到此停止，确认通过后再推进阶段 2/3。**
+
+---
+
+<a id="s2idle-58cf901e337c-result"></a>
+
+## 三十二、2026-12-19 S2Idle 阶段 1 复测通过（KC `58cf901e337c`，醒后 Wi-Fi 修复生效）
+
+**阶段 1 复测全部通过，按计划停止（未测阶段 2/3）。** 醒后冗余 `power set 1` 已命中幂等短路，未再拆断连接或触发 20 秒阻塞，全部外设经人工确认正常。
+
+### 1. 实机结果（北京时间）
+
+本轮于 `09:42:24` 启动 KC `58cf901e337c`（运行内核 `kern.uuid = 03ECA561-36EC-3885-AC82-02319ED96B02`，`com.x1e.driver.Wifi` UUID `85463FBA-FCF3-576A-991B-ECB5F3ADA30E`），开盖接交流电（100%），运行桌面脚本 `~/Desktop/S2Idle-58cf901e337c.command`。
+
+| 检查项 | 实测 |
+|---|---|
+| 基线 | `09:49:09` 核对通过。`enable=0 stage=3 flags=0 max_s=0 count=0 aborts=0 missing=0`，`lid_open=1`，`AC Power 100%`。 |
+| 睡眠往返 | **通过**。`09:49:25` 睡前快照，`pmset` 记录 `09:49:32` 进入 `Software Sleep pid=1492`、`09:49:34` 唤醒（`due to x1e.clients/HID Activity`，`WakeTime: 0.006 sec`），`09:49:37` 脚本恢复 `enable=0 stage=3 flags=0 max=0` 并正常退出；`kern.boottime` 不变。 |
+| 核心计数 | `count=1 aborts=0 last_stage=1 last_flags=0 last_reason=clients(7) last_ms=0 missing=0`。 |
+| GPU 与 NVMe | 睡前 / 返回 / 测试后均为 `mode=1 slumber=0 gx=1 entries=1 wakes=1 warm=1 cold=0 fail=0`（零下电、零失败）；`[x1e-nvme] WillSleep flush rc=0`。 |
+| 检查点链 | `dmesg` 捕获 `[x1e-nvme] WillSleep flush rc=0` → `[x1e-sleep] Driver PreSleep coordinator entering` → `#1 clients-only reason=clients ms=0 polls=0 irq=1023 missing=0` → `Driver PostWake coordinator resuming`。`log show` 未返回 `PMRD:` / `x1e-wpa` 行（本轮未单独核对 iSC 环）。 |
+| Wi-Fi 幂等与恢复 | **通过**。`a80211_log` 与 `dmesg` 命中 `432.727570: [x1e-wifi] a80211: power set 1 (already on, state 6; keeping link)` 与 `event 1 (0 bytes) -> 0`；`432.822s` AWDL 同步恢复（`started=1 attached=1 power=1 sleep=0 sync=1 drv_en=1 is_master=1`）；`434.603s` 状态正常（`stage=4 sta=6 scans=4 freq=5765 fails=0 dropped=0`），全程无 20 秒卡顿。 |
+| Wi-Fi 驱动统计 | `sysctl -b debug.x1e_wifi_stats`（注：该节点为 `CTLTYPE_OPAQUE`，脚本中 `sysctl -n` 输出为空，后续脚本应改为 `sysctl -b ... \| tr -d '\0'`）：醒后 `sleep: req=0 parked=0 entries=1 wakes=1 timeouts=0`，`station: stage=4 state=6 freq=5765 sig=-64 scans=4`（未触发多余扫描），`tx: refused=4`（与睡前一致，0 新增拒绝）。 |
+| IP 与连通性 | `en0` IP 睡前/醒后保持同一私有地址（免重连直通）。`09:49:37` 醒后立即执行的 2 包 ping 默认网关第 1 包超时、第 2 包 `3.639 ms`（与 `432.8–433.8s` AWDL 重新拉起重合）；`09:50:06` 复测 3/3 正常（0% 丢包，3.27–4.41 ms）。 |
+| 外设复核 | 蓝牙 `State: On`（`BCM_4355`，`pmset` 提示 `com.apple.bluetooth.sleep is slow(1529 ms)`），音频 `Yoga Slim 7x Audio` 48 kHz，电池 `AC 100%`，磁盘读写正常；用户人工确认内屏亮度、键鼠、声音、网络与外设**一切正常**。 |
+| 现场日志 | 本机桌面保留 `S2Idle-stage1-wifi-20261219-094909-yX7h8m`。 |
+
+### 2. 后续建议
+- 阶段 1 已稳定闭环；下一步可按 [S2Idle-待验证-Codex-9158032dd903.md](S2Idle-待验证-Codex-9158032dd903.md) 计划推进阶段 2（`stage=2, max=0`，TLMM GPIO 读取）及阶段 3（`stage=3, max=3` / `max=10`，副核暂停恢复与定时唤醒），全程保持 `flags=0`（跳过 SPMI 和看门狗）。
+- 后续诊断脚本读取 `debug.x1e_wifi_stats` 时需将 `sysctl -n` 改为 `sysctl -b ... | tr -d '\0'`。
+
+---
+
+<a id="s2idle-58cf901e337c-stage2-result"></a>
+
+## 三十三、2026-12-19 S2Idle 阶段 2 实测卡死（KC `58cf901e337c`，转入长线修复并暂停跟进）
+
+**本项停测，列为长线修复项。** 同次启动在阶段 1 通过后继续单测阶段 2（TLMM GPIO 读取），未进入 `x1e_s2idle_enter(2)` 即卡死在 `WillSleep` 驱动协调器并触发 `IOPMrootDomain` 看门狗 panic。当前决定暂不继续专门投入 S2Idle 实测与排障，后续需要时再按下方长线修复项推进。
+
+### 1. 实机结果（北京时间）
+
+**停测范围**：阶段 2 未通过；未进入 TLMM GPIO 读取，未测阶段 3/4、合盖、定时唤醒与功耗。桌面记录 `S2Idle-stage2-20261219-100156-i7OrO1`，iSC 日志环已回绕（`seq=420 cap=491456 wrapped=1`，保留 2,606 行；原始日志仅存本机 `build/`）。
+
+| 检查项 | 实测 |
+|---|---|
+| 睡前基线 | `10:02:08` 核对通过：`count=1 aborts=0 missing=0 stage=2 flags=0 max_s=0`，GPU `slumber=0 gx=1 entries=1 wakes=1 fail=0 total_sleep_ms=28947 cur_mhz=925`，Wi-Fi 连通且网关 `ping OK`。 |
+| 睡眠过程 | `10:02:12.7`（`1188.7s`）`ON_STATE->SLEEP_STATE, 9->0`、`step=will-sleep`、`wifi-awdl: synchronous sleep quiesce complete`；`10:02:17.8`（`1193.8s`）5 s `darkwakelinger` 结束；`10:02:45.7`（`1221.7s`）出现 **`PM response took 28011 ms (113, powerd)`**（阶段 1 仅约 1.5 s）。 |
+| 最后检查点 | `10:02:45.76`（iSC 第 2542–2544 行）依次打印 `step=will-sleep-priority`、`[x1e-nvme] WillSleep flush rc=0`、`[x1e-sleep] Driver PreSleep coordinator entering`；此后从未出现 `[x1e-gpu] PrepareForSystemSleep`、`clients-down`、`tlmm` 或 `tlmm-only`。 |
+| 脚本超时快照 | `10:03:02` 45 s 轮询超时退出并恢复 `enable=0`：`count` 仍为 `1`、`last_stage=1`、`last_reason=clients(7)`；GPU 变为 `slumber=0 gx=1 entries=4 wakes=4 warm=4 fail=0 last_sleep_ms=1 total_sleep_ms=28966 cur_mhz=744`（期间多了 3 次 slumber/wake，`+19 ms`）；Wi-Fi `state=6 freq=5765` 且 IRQ/收发计数仍递增，但网关 `ping` 2 发 0 收（100% 丢包）。 |
+| 最终结果 | 其他 CPU 上的用户态进程（`thermalmonitord`、`xpcproxy`、`seputil`、`sysctl`、`scutil`）持续运行，随后触发看门狗 panic（iSC 第 2606 行）：`panic(cpu 11 caller 0xfffffff00a6fbe94): Sleep/Wake hang detected @IOPMrootDomain.cpp:13536`。 |
+
+### 2. 推断与长线修复清单（待后续排期，本轮不改代码）
+
+- **实测结论**：阶段 2 **未走到** `x1e_s2idle_enter(2)` / TLMM GPIO 读取，而是卡死在 `tools/stage1-kc/native-display/X1EGopDisplay.cpp` `x1eSystemSleepWakeHandler(kIOMessageSystemWillSleep)`（约第 4780–4795 行），在打印 `Driver PreSleep coordinator entering` 后未返回至 `acknowledgeSleepWakeNotification()`，最终被 `IOPMrootDomain` 看门狗判死 panic。
+- **推断嫌疑点**（当前在 `holdGx == false` 时无子检查点，尚不能单凭日志 100% 区分两者）：
+  1. **首要嫌疑：`x1eGpuPrepareForSystemSleep()`（`tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp:3033`）**：`tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h:48` 的 `holdGxForClientTest(enabled, stage)` 写死为 `enabled && stage == 1u`，因此阶段 2 是首次在 `WillSleep` 走 `x1eGpuFlushPendingTlb()` → `IOLockLock(gCp.lock)` → `enterSlumberLocked(true)`；测试窗口内 GPU `entries` 从 `1` 增至 `4` 也证实 `holdGx` 为 `false`。由于超时快照 `slumber=0`，若卡在此处，停点应在置 `gCp.slumbering = true`（第 1577 行）之前。
+  2. **次要嫌疑：`SnapI2CHIDBus::preSleepAll()`（`tools/stage1-kc/native-input/SnapI2CHID/bus.cpp:377`）**：虽在阶段 1 通过过，但无子检查点前不能完全排除 `fGate->runAction(gatedPreSleep)` 或 `gGeniBusLock` 偶发阻塞；若卡在此处，GPU `systemSleeping` 尚未置位，同样可解释 `entries: 1 -> 4`。
+- **长线修复待办**（暂不排期实测）：
+  1. 在 `x1eSystemSleepWakeHandler` 中为 `hidPreSleepFn` / `gpuPreSleepFn` / `x1eCpuFreqSetAllClustersKhz` 前后补齐 `x1e_sleep_checkpoint()`，并在 `x1eGpuPrepareForSystemSleep()` 内细化 `gCp.lock` / `enterSlumberLocked` / `x1eGmuPowerDownToSlumber` 检查点；
+  2. 扩展 `holdGxForClientTest()` 覆盖 `stage <= 2`，将 **TLMM GPIO 读取验收** 与 **GPU Sleep Slumber 坍缩验收** 解耦；
+  3. 排查 `PM response took 28011 ms (113, powerd)` 与阶段 2 超时时 `ping` 100% 丢包的原因；
+  4. 待上述定位与解耦完成后，再单独安排阶段 2 → 3 → 4 回归验收。
