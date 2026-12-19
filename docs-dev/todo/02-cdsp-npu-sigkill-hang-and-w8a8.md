@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: pending-macos
+status: w8a8-regression-lifecycle-pending
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: true
@@ -111,3 +111,24 @@ ioreg -r -c X1ECdspUserClient -l      # 期望空
 - **KC 检查**　默认桌面校验器只接受原版 trustcache，构建时选择 custom 保留已验收的灵动岛版本，另行比对原件并验证 4 个 v2 模块。8 组 vtable 无异常，KC 108 个 fileset 条目，Stage 1 离线检查通过，ADT 除随机种子外一致。单个 macOS 27 启动项，参数 340 / 1023 字节。
 - **待验**　按第 5 节执行完整基准，记录 `SIGKILL reaped`、`activeNpu=0 cbMask=0x1` 和无残留客户端。若超时先保存统计，停止重复强杀。另测正常关闭、长空闲、W8A8 的误差与 1024³ 吞吐、FP16 及 500 轮压力。未进行深睡阶段 2–4 实测。
 - **部署实测**　Data 卷单独写入，卸载刷盘再只读回读。GPU 可执行文件、DSP 载荷与基准程序的旧副本各在原路径后加 `.before-t01-t02`。ESP 与 GPT 备份在 Linux 仓库 `build/esp-backup/pre-t01-t02-*`，旧 UniXNU 目录由部署脚本另行备份。未改 BootOrder。
+
+
+### 2026-12-19 macOS 第十七轮实机验收（`685bcc6`）
+
+**结论：W8A8 未通过，且首次调用破坏后续 CDSP RPC。SIGKILL 修复尚未独立实测。**
+
+- **实测**　macOS 27.3 `26C60` 已正常启动，CDSP kext 已加载。DSP 载荷和 `x1e_npu_bench` SHA-256 与第 6 节交接值完全一致。未从 macOS 回读 ESP，运行 KC 文件整体 SHA-256 仍以 Linux 部署回读为准。
+- **实测**　初始 `stage=0 activeNpu=0`。`sysctl -w debug.x1e_cdsp_pas=2` 经 57 ms 拉起，`stage=11 glinkUp=1 rootPdStage=5`；正常打开 User PD `48.85 ms`，模块打开成功，`ECHO 1000x` 全通、平均 `179.9 us`。W8A8 前 FP16、Q4_0、PACK、CONV2D、DWCONV、HMX PREPACK 与非对齐融合激活均 `rc=0`；PREPACK 为 `0.534 TFLOPS`、误差 `0.000002`，与前一轮 `0.487 TFLOPS` 同量级。
+
+| 实测项 | 第十六轮 | 第十七轮 |
+| --- | --- | --- |
+| W8A8 64×32×32 | `rc=0 max_err=0.799629` | `rc=-2147482611 (0x8000040d) max_err=0.145000`，前 3 个结果 `[-0.055 -0.061 0.145]`，首个打印错误位于 `m=62` |
+| W8A8 1024³ | `18.9 GOPS` | `rc=-5`，后续调用失效，打印的 `1.3 GOPS` 不作为有效跑分 |
+| HMX CONV / HVX / 图执行 | `rc=0` | 均 `rc=-5` |
+| 500 次 HMX 压力 | `fail=0` | 首 3 次失败，提前停止 |
+| SIGKILL | `?E+` 死锁 | `Invalid leak test: ready=0 status=256`，子进程初始化失败且正常退出，无有效 SIGKILL 测试 |
+
+- **实测**　完整 `/usr/local/bin/x1e_npu_bench` 退出码 `6`，无残留 benchmark 进程或 `X1ECdspUserClient`。结束状态 `activeNpu=0 cbMask=0x1 tx=1099 rx=1095 invOk=1095 invErr=52 invTo=3`。系统未重启，CDSP PAS 仍报告 `stage=11 glinkUp=1`，但 RPC 出现超时；再次写 PAS=2 不会重置已处于 GlInKUp 的 DSP（源码 `bringupSync()` 第一个分支直接返回）。
+- **实测**　macOS UBSan 复跑宿主 `test_cdsp_host` 四项全过，软件模型 `test_w8a8_tiles` 四组全过（64×32×32 `0.000748`，65×33×1024 原始 U8 `0.014000`），故普通宿主模型不能覆盖本次 DSP 故障。
+- **推断，待 Linux 核实**　首个 W8A8 测试前 3 个输出已与参考接近，最先打印的错误出现在末尾第 62 行，优先审查 `npu_hmx_ops.h` 的新增 HVX `x1e_w8a8_unpack_hilo_to_f16()`，尤其 64 字节 `__builtin_memcpy` 在 4 KiB 输出缓冲末端的实际 Hexagon 汇编访存宽度、对齐和映射边界；这一现象也可能来自别处 DSP 异常，不能据此确定根因。建议用标量解包与 HVX 解包 A/B，并在 fresh boot 单独运行小矩阵后确认 RPC 仍存活，再测大尺寸。Mac 自带 LLVM 缺 Hexagon 反汇编后端，未核对实际指令。
+- **下一轮隔离顺序**　干净启动后先拉起 CDSP，单独验证普通会话 ECHO → 15 秒空闲 → ECHO → close，再让独立子进程完成 open / alloc / perf_vote 并向父进程发 ready，父进程延迟 500 ms 后发 SIGKILL 并最多等待 5 秒。逐阶段检查 `activeNpu=0 cbMask=0x1`、`ioreg` 无残留，只有成功初始化后才计入 SIGKILL 验收。隔离成功后再测试 W8A8，发生 RPC 失效即停止后继算子，避免污染性能与清退结果。

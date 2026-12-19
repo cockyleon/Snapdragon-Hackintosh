@@ -28,8 +28,8 @@
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P1** | `T01` | NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 已部署并回读，待 macOS 实机验收 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
-| **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ✅ 需 `KC_ONLY=1` | 已部署并回读，待 macOS 实机验收 | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
+| **P1** | `T01` | NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | macOS 专项 9/9 + 扩展 5/5 通过，待 golden / 同条件性能比对 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
+| **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ✅ 需 `KC_ONLY=1` | macOS W8A8 RPC 失败，待 Linux 修复；SIGKILL 待隔离实测 | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
 | **P2** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | 视模块而定 | 待按专题选择性合入 | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
 | **P2** | `T04` | 802.1X 企业网定向快切耗时补测与杂项清理 | macOS | ❌ 无 | 待企业网环境实测 | [04-wifi-8021x-fast-switch-retest.md](todo/04-wifi-8021x-fast-switch-retest.md) |
 

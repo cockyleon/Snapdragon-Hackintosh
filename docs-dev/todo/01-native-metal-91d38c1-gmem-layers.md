@@ -1,7 +1,7 @@
 ---
 id: T01
 title: NativeMetal 91d38c1 分层渲染 GMEM 路由缺陷修复
-status: pending-macos
+status: probes-passed
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -102,3 +102,13 @@ for i in 1 2 3; do /tmp/layers; /tmp/surface_order --require-visible; /tmp/submi
 - **实测**　新用例比较 2 层及 32 层的单独任务和前置同目标单层任务。在旧版上命令流一致性断言失败，修复后通过，完整 `pm4_a740_test` 在 Clang ASan/UBSan 下通过。补丁从干净源码重放后 8 个文件均逐字节相同。Linux 交叉编译并核对 3932 个签名页，SHA-256 为 `66275237fd9e9d6a7e1a9024f8f8376152cc72491016748a2113b6001b2da9b8`。
 - **待验**　回 Mac 使用第 5 节命令，不设渲染覆盖变量，跑三轮三探针，检查桌面、应用与单层性能。离线命令流对照不能验证真机像素。保留原 v59 备份。
 - **回退**　已回读新版可执行文件。原 `d0edac19` 版副本在同目录 `NativeAdrenoMetalV2.before-t01-t02`，可在 Linux 单独挂载 Data 卷时恢复。使用上文 v59 回退前应先保存当前任务。
+
+
+### 2026-12-19 macOS 专项验收（`685bcc6`）
+
+- **实测**　Yoga Slim 7x 83ED / 32 GiB，macOS 27.3 `26C60`，接交流电源 100%，开盖。启动后的 GPU 可执行文件 SHA-256 与本轮 Linux 交接值 `66275237fd9e9d6a7e1a9024f8f8376152cc72491016748a2113b6001b2da9b8` 一致。
+- **实测：三探针全部通过（9/9）**。没有 `NATIVE_METAL_*` 环境变量。`layers` 三轮两个目标均为 `bad_voxels=0/32768 bad_planes=0/32`（原版两个目标均 `31744/32768`，`31/32`）。`surface_order --require-visible` 三轮各 `scheduled=90 completed=90 early=0 stale=0 order_errors=0`。`submission_wait --require-submit` 三轮各 `rounds=8 gate_timeouts=0 errors=0`，`submit_ms=1.207/1.352/1.210`，全部 `rc=0`。
+- **实测：扩展矩阵 5/5 通过**。临时从 `sysmem_layer_chain.mm` 派生尺寸与纹理类型变体，继续按原公式检查每像素。3D 32×32×32（Unknown→Store / 直接 Store）、2DArray 32×32×32 各目标 `0/32768`；3D 256×256×8、512×512×8 各目标分别 `0/524288`、`0/2097152`，所有平面均零错误。
+- **实测：21 项像素输出重复性通过**。`pixel_regression` 两次均正常生成 21 个 `.rgba8`，逐像素比较零差异。当前本机未找到历史 Apple M1 Max golden，因此尚未完成与 golden 的 21/21 正确性比对。
+- **实测：普通单层微基准**。三次 `BENCH_BLUR3K_6PASS` p50 为 `1.22/1.24/1.19 ms`（中位数 `1.22 ms`），`BENCH_BW_VEC4` 为 `70.13/67.15/80.30 GB/s`（中位数 `70.13 GB/s`），`BENCH_SGEMM_1024` 中位数 `88.29 GFLOPS`。WindowServer 同一进程持续运行，GPU Slumber `fail=0`。此轮没有在相同条件下重新部署旧版，故无法给出严格的性能 A/B 结论。
+- **结论**　T01 默认分层路由修复的专项验收通过，原问题已消失。正式完成全部通用 GPU 验收仍需 golden 与同条件性能对照；无需为专项问题回退新版 GPU。
