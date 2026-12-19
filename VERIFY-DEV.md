@@ -2294,7 +2294,7 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
        - 第 3 轮（`pid=1217`）：`rounds=8 gate_timeouts=8 errors=0 submit_ms=438.796`
      - 注：以上为当前未打补丁 NativeMetal 驱动的**基线对照数据**；后续合入/部署候选补丁版 NativeMetal 后，再分别运行 `layers`、`surface_order --require-visible`、`submission_wait --require-submit` 做回归对比。
 - **环境限制与后续待办**：
-  - `dev` 本地领先 `origin/dev` 20 个提交（含本次恢复灵动岛隐藏工具提交），待用户确认后执行 `git push origin dev`。
+  - 本地 `dev` 已推送至 `origin/dev`（后续默认自动 `git push origin dev`）；Linux 侧可直接 `git pull origin dev` 获取全部 20+ 提交与最新文档。
   - `tools/stage1-kernel/test_x1e_s2idle.c:32` 可后续补 `#ifndef __unused` 兼容 macOS SDK，避免 `-Werror,-Wmacro-redefined`。
   - `X1EAppleSmc.h` / `X1EGopDisplay.cpp` 日志变化、CDSP/NVRAM/Wi-Fi/USB/NativeMetal `91d38c1` 等改动均需在重编并部署对应 KC/bundle 后做实机验收。
 
