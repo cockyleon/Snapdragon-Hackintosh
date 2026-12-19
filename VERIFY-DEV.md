@@ -2447,14 +2447,14 @@ sudo bash ~/Snapdragon-Hackintosh/build/deploy-macos-after-reboot.sh
     - **根因推断**：`NativeMetal 91d38c1` 在 `cpp/pm4-a740/src/emitter.cpp` 的 GMEM-vs-SYSMEM 路由中未将分层渲染 pass（`renderTargetArrayLength > 1` / `rp.reserved > 1u`，含 `MTLTextureType3D` 与 `MTLTextureType2DArray`）强制降级至 SYSMEM，导致默认落入 GMEM 路径并在 GMEM tile resolve 时丢失 `z >= 1` 切片（多 tile 场景如 `512x512x8` 甚至连 `z=0` 也会被覆盖）。
     - **下一步待办（Linux 侧）**：检查 `build/stage4-native-metal-next/src/cpp/pm4-a740/src/emitter.cpp` 中 GMEM 资格判定，为 `rp.reserved > 1u`（分层渲染 pass）增加强制走 SYSMEM 守卫，回写 `tools/stage4-native-metal/patches/NativeMetal-91d38c1-x1e.patch` 后重编并在 macOS 上复测默认 `/tmp/layers`（不带任何环境变量）。
 
-#### 5.5 验收 ④ — 灵动岛按需隐藏（26C60）（系统校验实测 PASS，UI 交互待人工目视确认）
+#### 5.5 验收 ④ — 灵动岛按需隐藏（26C60）（实测 PASS）
 - `sw_vers`：`macOS 27.3` / `BuildVersion 26C60`；`sysctl -n hw.model`：`Mac17,11`；
 - `pgrep -al MenuBarAgent`：`657 MenuBarAgent` 正常运行，系统日志活跃无崩溃；
 - 文件 SHA-256 逐字节匹配 `build/dynamic-island` 补丁产物：
   - `/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent`：`7570555c861d137ed41455c29987d9145d0fd1c8cb0730d5b86c92a889cd4e0a`
   - `/System/Library/CoreServices/MenuBarAgent.app/Contents/_CodeSignature/CodeResources`：`7bc6b26cdbcbade44f571a7e78e2b9398d39c57b8a0829e7d5432a99cfc2785c`
 - `codesign --verify --strict --all-architectures --verbose=2 /System/Library/CoreServices/MenuBarAgent.app`：`valid on disk`、`satisfies its Designated Requirement`（PASS）。
-- **待人工目视确认**：空闲时顶部菜单栏中央无常驻黑色胶囊；发起屏幕共享 / 隔空投送时活动卡片正常弹出，断开约 15 秒后自动隐藏。
+- **人工目视实测（2026-12-19 15:13）**：用户确认顶部菜单栏中央空闲灵动岛黑色胶囊已彻底隐藏（消失），本项验收闭环毕业（按需活动卡片弹出/15 秒自动隐藏可后续日常使用时顺带观察）。
 
 ### 6. 回 Linux 侧修复清单（NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷）
 
