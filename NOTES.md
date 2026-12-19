@@ -324,13 +324,14 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
 - **临时止血（已实施）**：已在 `/Library/SystemExtensions/db.plist` 将 `com.x1e.camera.extension` 标记为 `terminated_waiting_to_uninstall_on_reboot` 恢复正常登录；修复前切勿再次激活旧版 `'bltn'` CMIO 扩展。
 - **已确认解法（来自上游 `bf82e68` `tools/stage5-camera/cmio/X1ECameraExtension.m`）**：将 `CMIOExtensionPropertyDeviceTransportType` 改为 **`'usb '`（`kAudioDeviceTransportTypeUSB`）**，即可让 `WindowServer` 降级绘制普通软件隐私指示灯，彻底消除 `CASecureIndicatorLayer` 崩溃。**第八轮（2026-12-17）已按方案 A 切换为上游独立 `X1ECamera` + `'usb '` CMIO 并实机毕业**。
 
-### 8. S2Idle 深度睡眠触发直接重启（暂缓 · 等待上游 Issue #1 进展）
+### 8. S2Idle 深度睡眠（❌ 2026-12-18 第十五轮 KC `9158032dd903` 阶段 1 `x1e_s2_once 1 0` 黑屏卡死，已停止后续阶段）
 
 - **实测现状（2026-12-17 第八轮）**：执行 `debug.x1e_sleep_enable=1 debug.x1e_sleep_max=10` + `pmset sleepnow` 直接触发重启（无 panic 报告）。
 - **上游路线（`sqlsec/Snapdragon-Hackintosh#1`，2026-12-16）**：上游明确走 `0038-x1e-s2idle-system-sleep.patch` S2Idle 路线（含睡眠入口、唤醒原因记录、GPIO 92 盖子信号、CPU/GPU/输入恢复回调及 `bf82e68` 唤醒后重下发 80% 充电上限），但上游同样停留在 `sleep_enable=0` 默认关闭阶段。
-- **策略（2026-12-18）**：暂不修改 `0038`，等待上游 Issue #1 推进后再同步验证。
+- **第十五轮实测（2026-12-18，KC `9158032dd903`）**：修正 SBSA 看门狗控制/刷新页顺序并加入分阶段开关后，开机只读基线通过，但接通电源执行阶段 1（`x1e_s2_once 1 0`，仅驱动睡前/唤醒通知）仍**黑屏卡死约 2.5 分钟无唤醒、需强制重启**（不再像第八轮立刻硬重启，无 panic 报告，`S2Idle-1-0-58XLcu` 无睡后快照）。`pmset -g log` 与 Unified Logs 显示 `23:18:28` 息屏后 `X1EAdrenoProbe` 立刻连报 6 次 `wake HFI/OOB FAILED (GX_GDSCR=0xf8222800)`，`23:18:34` 用户态 `PM Client Acks` 完成后即永久卡死在内核驱动下电/通知阶段（无 `Kernel Client Acks` / `Wake`）。已停止阶段 2/3，保持 `debug.x1e_sleep_enable=0`。
+- **后续进展（2026-12-19，KC `58cf901e337c`）**：阶段 1（含醒后 Wi-Fi 保持连接修复）已复测通过；阶段 2（TLMM GPIO）在进入 `x1e_s2idle_enter(2)` 前卡死于 `WillSleep` 驱动协调器并触发看门狗 panic，已停测并转入长线修复，详见 `VERIFY-DEV.md` 第三十二、三十三节。
 
-### 9. 上游 Hexagon CDSP NPU（🧪 第十二轮已补齐 `apps_mem` 反向 RPC、内核 `MEM_MAP/MEM_UNMAP` IOCTL 与 `p_align=0x1000` skel，待实机跑 `x1e_npu_bench`）
+### 9. 上游 Hexagon CDSP NPU（🧪 2026-12-18 第十五轮 `apps_mem` 与全套 FP16/HMX/HVX 算子首通，实测最高 1.448 TFLOPS；抓到 W8A8 精度与 `--child-leak-test` 内核 `?E` 卡死 2 个 Bug）
 
 - **第九轮实测（2026-12-18）**：`X1ECdspNpu` / `H11ANEIn`（16 core）/ `ANEDriver` 全部上线；`debug.x1e_cdsp_pas=2` **56 ms 一次性拉起 CDSP**（`st=11`, `glinkUp=1`, `rootPdStage=5`, `invOk=8`, `invErr=0`）；macOS 侧已零报错编出并安装 `/usr/local/lib/libcdsprpc.dylib`、`/usr/local/bin/x1e-npud`、带 entitlements 签名版 `/usr/local/libexec/x1e-aned` 与 `x1e_npu_bench`。当时因缺少 4 个高通 DSP 文件导致 `x1e_npu_bench` 报 `rc=-2`（`miss="libc++.so.1"`）。
 - **第十轮实测（2026-12-18）**：Linux 侧补齐 4 个 Hexagon ELF 至 `/usr/local/lib/dsp/` 后，macOS 实测 Root PD 已成功加载 `libc++.so.1` 与 `libc++abi.so.1`（`opensOk=2`, `last="libc++abi.so.1"`），但因固件 `c1-00075` 与 shell `c2-00033` 分支错配，`INIT_CREATE_ATTR` 报 `dsp=0x8000054f`（`AEE_EQURTBADASID`）。
@@ -339,6 +340,9 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
   - 对照 Qualcomm `quic/fastrpc` `apps_mem_skel.c` / `apps_mem_imp.c` 与 Linux `drivers/misc/fastrpc.c`，在 `X1EFastRpcCore.h/.c` 扩展 `remotectl_open("apps_mem")`（handle `2`，未注册回调时保持 `AEE_EUNSUPPORTED` 不影响 ADSP）与 `apps_mem` 方法 `0..3`（`request_map`/`request_unmap`/`request_map64` 含 +12 4B 对齐/`request_unmap64`）；
   - 在 `X1ECdspAbi.h` / `X1ECdspService.h/.cpp` 新增 `X1ECdspMethodMemMap (10)` 与 `X1ECdspMethodMemUnmap (11)` IOCTL，内核复用 `fSmmu` 分配映射 DMA 页并通过 **`client_id=0` / `X1E_CDSP_HANDLE_INIT (1)`** 派发 `INIT_MMAP (4)` / `INIT_MEM_MAP (10)`（含自动回退）及 `INIT_MUNMAP (5)` / `INIT_MEM_UNMAP (11)`，并在 `libcdsprpc.c` 挂接 `lst_mem_map`/`lst_mem_unmap`；
   - 在 `tools/cdsp-npu/build.sh` 增加 `-Wl,-z,max-page-size=0x1000`，重编 `libx1e_npu_skel.so`（`PT_LOAD Align=0x1000`）并 SHA-256 校验同步至 macOS `/usr/local/lib/dsp/libx1e_npu_skel.so`；`test_cdsp_host` 与 `test_fastrpc_sensors`（ASan/UBSan）全绿。
+- **第十五轮 macOS 实机验收（2026-12-18）**：
+  - **✅ 主链路与 FP16/HMX/HVX 首通**：56 ms 拉起 CDSP，`x1e_npu_open` `45.73 ms`，**`module_open(libx1e_npu_skel.so) rc=0`**（`apps_mem` 反向 RPC 跑通），Hexagon v73 / 8 MB VTCM / HMX 解锁 / `1401 MHz`，`invOk=1651, invErr=0, invTo=0`；实测 `ECHO 1000x` `0.155 ms`、`GEMM_FP16 1024³` `517.09 GFLOPS`、`HMX_GEMM_FP16_PREPACK 1024³` **`0.558 TFLOPS`**（`max_err=0.000002`）、`HMX_CONV3X3_NHWC` `157.51 GFLOPS`、`EXEC_GRAPH_8LAYER_VTCM 512³` **`1.448 TFLOPS`**（`row0_err=0.000384`）、`STRESS_HMX_500x` `264.01 ms, fail=0`。
+  - **🔴 实机抓到 2 个待修 Bug**：① `HMX_GEMM_W8A8_VERIFY 64×32×32` 数值错误（`W8A8_BAD, max_err=0.799629`），`W8A8_1024` 耗时 `118.82 ms`（仅 `18.1 GOPS`, `sample_err=0.098`）；② `--child-leak-test` 子进程不关闭直接退出时卡死在内核态 `?E`（`X1ECdspUserClient` 未释放、`activeNpu=1 cbMask=0x3 tx=1653 rx=1651`），父进程阻塞 `wait4`，需回 Linux 排查 `X1ECdspUserClient::clientClose()` 清理阻塞。
 
 - **第十六轮深度审计、6 项深层修复与 Linux 交叉部署（2026-12-18，🧪 单测全绿 + macOS 二进制已同步，待实机跑 `x1e_npu_bench`）**：
   1. `X1ECdspService.cpp`：`handleBufAlloc`/`handleBufImport`/`handleMemMap` 的 `fSmmu.mapDescriptor()` 统一纳入 `fLock` 保护，消除 `userpd_listener_main` 与主线程并发操作 SMMU 页表/IOVA 槽竞态；
@@ -348,17 +352,18 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
   5. `X1ECdspService.cpp`：`INIT_MMAP` 固定传 `vaddrin=0` 匹配高通约束，`handleMemUnmap` 仅在 `rc==0 && dspRet==0` 时清除 `dspMapped` 追踪；
   6. `X1ECdspCore.c` + `test_cdsp_host.cpp`：修复 `x1e_cdsp_pt_unmap_range()` 跨未对齐空 1 GiB L1 间隙时的步进越界并补回归单测；在 Linux 交叉编出带 ad-hoc 签名的 macOS `libcdsprpc.dylib`（`4c109047...`）、`x1e-npud`（`a4f29766...`）、`x1e_npu_bench`（`59419871...`）并直接安装到 macOS 盘（无需进 macOS 重编）。
 
-### 10. AppleSMC 电池健康「最大容量」显示 `—` 与 NVRAM 跨重启持久化（✅ 内存 NVRAM 毕业；🧪 第十六轮补齐 `IONVRAMController` + DarwinBoot 跨重启持久化待实机验证）
+### 10. AppleSMC 电池健康与 NVRAM 跨重启持久化（✅ 2026-12-18 第十轮电池健康毕业；✅ 第十五轮 `X1ENVRAMController` 跨重启持久化彻底毕业）
 
 - **根因（双层定位）**：① `build_x1e_adt.py` 的 `empty_nvram_proxy()` 原先缺少 2048 B CHRP v1 `system` 分区（`6a75abb` 补齐）；② `ArmDTPlatform::excludeList()` 原返回空表 `"()"`，导致 `IODTPlatformExpert::processTopLevel()` 在 `publishNVRAM()` 后新建空壳 `IOPlatformDevice` 遮蔽 `IODeviceTree:/options` 上的 `IODTNVRAM`，使所有 NVRAM 写入落入基类 `IORegistryEntry::setProperties()` 返回 `kIOReturnUnsupported`（`0xe00002c7`）。
 - **修复与第十轮实机结果（`7736c33`）**：新增 `patches/drivers/ArmDTPlatform-z-nvram-options.patch` 将 `ArmDTPlatform::excludeList()` 改为 `"('options')"` 并重链部署。macOS 实测 `IODeviceTree:/options` 正确为 `<class IODTNVRAM>`，`SystemUsed=830`、`01:battery-health` 正常写入（`Present=Yes, Size=193`），`powerd` 零 `0xe00002c*` 报错，`system_profiler SPPowerDataType` 显示 **`Condition: Normal`**、**`Maximum Capacity: 94%`**、`Cycle Count: 64`。
-- **第十六轮跨重启持久化落地（2026-12-18，🧪 单测/EFI/KC 全绿，待实机跨重启验收）**：
+- **跨重启持久化实现与 Panic 修复（`43c727e` / `8676ccb`）**：
   - **iSC 尾部零冲突布局**：将 klog 环由 512 KiB（`1024` LBAs）微调为 **480 KiB（`960` LBAs，同步更新 `fetch-xnu-log.sh`）**，不动 `X1EEAN`（`+1024..+2047`）与 GPT/`machine.env`，在 `+960..+1023`（`32 KiB`）划出 **2 × 8 KiB A/B CHRP 银行**（iSC 相对 `LastBlock - 1087` / `- 1071`）+ 16 KiB 预留；
-  - **引导早期载入（Apple iBoot 同构）**：`IODTNVRAM` 仅在开机早期从 `/chosen/nvram-proxy-data` 反序列化变量，不从晚注册的 `IONVRAMController` 回读。新增 `patches/efi/darwinboot-zzz-nvram-load.patch`（`DarwinBoot.efi`）按 iSC GPT GUID 扫描并校验 CHRP 头 + Adler-32 + 分区链，将最高 generation 有效银行写入 `/chosen/nvram-proxy-data` 与 `/chosen/nvram-current-bank`（首次未初始化安全回退默认空镜像）；`build_x1e_adt.py` 将 `nvram-bank-count` 升至 `2`；
-  - **内核写入与原子刷盘**：新增 `tools/stage1-kc/native-nvme/X1ENvramChrp.h` 与 `test_nvram_chrp.cpp`（ASan/UBSan 全绿），在 `X1ENVMeBlock.cpp` 内挂接原生 `X1ENVRAMController : public IONVRAMController`（内存缓冲 `eraseBank`+`write`，仅在 `sync()` 单次 16-LBA 写盘 + NVMe Flush，未初始化银行对 32 B 头探测返回全零防止误判，暴露 `debug.x1e_nvram_status`）；
-  - **2026-12-18 22:16 开机 Panic 根因与修复（🧪 已重编部署至 `/boot`，待复测开机）**：`43c727e` 初版在 `X1ENVMeBlock.cpp:343` 误用 `SYSCTL_PROC` 定义 `debug.x1e_nvram_status`；因 native kext 继承 `XNU_KERNEL_PRIVATE`，`SYSCTL_PROC` 展开附加了 `CTLFLAG_PERMANENT` 并落入 `__DATA,__const`，开机 `X1ENVRAMController::start()` 调用 `sysctl_register_oid()` 时立即触发 `kern_newsysctl.c:262` 硬 Panic（屏幕定格在并发打印的 `gpio57 UART14_RTS`，iSC 日志环停在 `X1ENVMeBlock ready` + `NNNN`）。已改为 `SYSCTL_OID_MANUAL`（`CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED`，确认 `X1ENVMeBlock.o` 落入 `__DATA,__data` 且零 `__BOOTDATA`），并顺带消除 `X1ENvramChrp.h` `BankControllerCore::read()` 在 16 KiB 内核栈上的 8 KiB 临时数组 `tmp`（直接读入堆缓冲 `banks_[b]`，反汇编栈帧降至 96 B）。已随 `0b57dac` S2Idle 内核一并重编 `kc-x1e.macho`（SHA-256 `41345d09...`）并通过 `deploy-esp.sh` 部署至 `/boot`。
+  - **引导早期载入（Apple iBoot 同构）**：新增 `patches/efi/darwinboot-zzz-nvram-load.patch`（`DarwinBoot.efi`）按 iSC GPT GUID 扫描并校验 CHRP 头 + Adler-32 + 分区链，将最高 generation 有效银行写入 `/chosen/nvram-proxy-data` 与 `/chosen/nvram-current-bank`；`build_x1e_adt.py` 将 `nvram-bank-count` 升至 `2`；
+  - **内核写入与原子刷盘**：新增 `tools/stage1-kc/native-nvme/X1ENvramChrp.h` 与 `test_nvram_chrp.cpp`（ASan/UBSan 全绿），在 `X1ENVMeBlock.cpp` 内挂接原生 `X1ENVRAMController : public IONVRAMController`（暴露 `debug.x1e_nvram_status`）；
+  - **开机 Panic 修复（`8676ccb`）**：初版误用 `SYSCTL_PROC` 导致 `CTLFLAG_PERMANENT` 触发 `kern_newsysctl.c:262` 硬 Panic，已改为 `SYSCTL_OID_MANUAL` 并消除 `BankControllerCore::read()` 在 16 KiB 内核栈上的 8 KiB 临时数组 `tmp`（栈帧降至 96 B）。
+- **第十五轮跨重启持久化终验（2026-12-18，✅ 毕业）**：`X1ENVRAMController` 双 Bank NVMe NVRAM 上线（`nvram-bank-count=2, nvram-bank-size=0x2000`）；写入 `x1e-persist-test="ok-20261218"` 后自动刷盘轮换 Bank（`bank: 1 → 0, writes: 1 → 2, syncs: 1 → 2, lastGen: 2 → 3, errs=0`），正常重启及异常强断电重启后均完整读回 `ok-20261218` 且 `01:battery-health` 由初始化阶段直接加载（`Init=11`），零报错。
 
-### 11. 802.1X 企业网 Wi-Fi 与开机/断连稳定性（✅ 2026-12-18 第十四轮实机毕业；⚡ 后续可选优化：缩短首次切企业网耗时）
+### 11. 802.1X 企业网 Wi-Fi 与开机/断连稳定性（✅ 2026-12-18 第十四轮实机毕业；✅ 第十五轮 `hint_freqs` 定向快连 5 GHz 开机实测 0.354 s 通过，802.1X 切网待补测）
 
 - **第十一轮 Linux 移植与实测（2026-12-18）**：将归档分支 `archive/dev-a28483e` 中的 `78c1f54` 适配至当前含 AWDL 的 `dev` 基线并更新 `/usr/local/libexec/x1e-wpa_supplicant` 后，macOS 实测连接企业 802.1X Wi-Fi（5 GHz）已完整跑通关联、EAPOL 帧收发、证书信任与 **EAP-PEAP 认证成功**；唯一卡点为普通用户态 `eapolclient`（`uid 501`，持有 `com.apple.wlan.authentication = true`）下发 `APPLE80211_IOC_CIPHER_KEY`（`len=148`）被 `X1EWifiUserClient::request()` 拦截返回 `0xe00002c1`（`kIOReturnNotPrivileged`）。
 - **第十二轮实测与第十三轮三项根治（2026-12-18，`34df2c3`）**：
@@ -371,14 +376,15 @@ sysctl debug.x1e_cpufreq_gov debug.x1e_cpufreq_clusters debug.x1e_gpu_slumber_st
   - **🔴 `x1e-wpa_supplicant` 漏网根因与第十四轮修复（2026-12-18）**：反汇编旧版 `/usr/local/libexec/x1e-wpa_supplicant`（`ce1bb91e...`）证实两条写入 `_pmksa_cache_add` 的路径全被跳过：① `nw_supplicant_set_external_pmk()` 写死 `wpa_sm_set_pmk(..., NULL, NULL)`（`bssid == NULL`）；② 未定义 `CONFIG_IEEE8021X_EAPOL` 使 `sm->eapol == NULL`，`_wpa_supplicant_get_pmk` 直接跳过 `_nw_supplicant_get_pmk` 与 `_pmksa_cache_add`。第十四轮在 `patches/drivers/Ath12kWifi-8021x-enterprise.patch` 中修复两条路径（`driver_sheng.c` 与 `nw_supplicant_frontend.c` 传入真实 BSSID 回退链 `bssid -> driver->bssid -> supplicant->bssid -> supplicant->pending_bssid`，`prepare-supplicant.py` 放宽 `wpa.c:wpa_supplicant_get_pmk()` 的 `sm->eapol` 判空），同时将 `X1EApple80211.cpp` 中 `kAuthUpperFt8021x` 修正为 `0x0080u`。重编 `x1e-wpa_supplicant`（SHA-256 `509e391c...`）并反汇编实锤两条路径均直达 `_wpa_sm_set_pmk` / `_nw_supplicant_get_pmk` / `_pmksa_cache_add`，已同步写入 macOS `/usr/local/libexec/x1e-wpa_supplicant` 与 `.gpuaddon`。
 - **第十四轮 macOS 实机验收（2026-12-18，✅ 毕业）**：
   - 部署新版 `/usr/local/libexec/x1e-wpa_supplicant`（`851,072 B`，SHA-256 `509e391c...`），反汇编确认两条路径均已生效；实测连接 5 GHz 企业 802.1X Wi-Fi 完整跑通 `PMKSA-CACHE-ADDED` → `sheng: external PMK installed len=32` → `en0 EAP-PEAP: successfully authenticated` → `WPA: Key negotiation completed [PTK=CCMP GTK=CCMP]` → `a80211: 802.1X 4-way handshake complete` → DHCP `BOUND`（`5280 MHz`, `400.0 Mbps`, `ping 223.5.5.5` 4/4 零丢包），菜单栏 UI 显示正常。
-  - **已知小瑕疵（P2 加速，第十五轮已落地待实机验证）**：从其他网络首次点击切换企业 Wi-Fi 耗时偏慢（~42 s）：① `X1EApple80211.cpp:associate()` 切网前先调 `drain_leave()`（立刻返回 0 ms 但排入 `NW_CONTROL_DISCONNECT_REQUEST`）紧接 `nw_wifi_connect_ex()`，与 worker 竞态触发连续两次 `nw_cfg80211_begin_attempt()`，且 `driver_sheng.c` 控制口 RPC 超时硬编码 `3000 ms` 小于 `ath12k` 内部 `3–5 s` WMI 超时，导致 `18:20:16.66`（+3 s）静默 `eloop_terminate()` 重启；② `nw_mainline.c` 仅传递 1 个单频点且受 `cfg80211_bss_expire` 30 s 过期影响，`driver_sheng.c` 在 `sheng_rpc(SCAN)` 报 `-EBUSY` 前就清空 `join_frequency`，落入 100 信道全扫（含 60 个 6 GHz 信道 ≈ 7.4 s）踩爆 `airportd` 7.5 s join 超时。
-- **第十五轮切网提速与稳定性修复（2026-12-18，🧪 已构建部署待实机验证）**：
+  - **已知小瑕疵（P2 加速，第十五轮已落地并初验通过）**：从其他网络首次点击切换企业 Wi-Fi 耗时偏慢（~42 s）：① `X1EApple80211.cpp:associate()` 切网前先调 `drain_leave()`（立刻返回 0 ms 但排入 `NW_CONTROL_DISCONNECT_REQUEST`）紧接 `nw_wifi_connect_ex()`，与 worker 竞态触发连续两次 `nw_cfg80211_begin_attempt()`，且 `driver_sheng.c` 控制口 RPC 超时硬编码 `3000 ms` 小于 `ath12k` 内部 `3–5 s` WMI 超时，导致 `18:20:16.66`（+3 s）静默 `eloop_terminate()` 重启；② `nw_mainline.c` 仅传递 1 个单频点且受 `cfg80211_bss_expire` 30 s 过期影响，`driver_sheng.c` 在 `sheng_rpc(SCAN)` 报 `-EBUSY` 前就清空 `join_frequency`，落入 100 信道全扫（含 60 个 6 GHz 信道 ≈ 7.4 s）踩爆 `airportd` 7.5 s join 超时。
+- **第十五轮切网提速与稳定性修复（2026-12-18）**：
   - `tools/stage1-kc/native-wifi/X1EApple80211.cpp`：`associate()` 切网时不再额外排入 `NW_CONTROL_DISCONNECT_REQUEST`（仅清主机侧链路状态并 `post_link_down(false, 0)` 后直入 `nw_wifi_connect_ex()`），彻底消除双 `nw_cfg80211_begin_attempt()` 竞态。
   - 新增 `patches/drivers/Ath12kWifi-fast-join-scan.patch`（`nw_cfg80211_control.c` / `nw_mainline.c` / `driver_sheng.c`）：
     1. `nw_mainline.c` 增加堆分配（`kcalloc`，零 `__DATA` 增长）持久 `ssid_freq_cache`（32 SSID × 16 频点），在 `scan_snapshot()` 与 `ASSOC_RESULT` 成功时更新，在 `NW_CONTROL_JOIN_REQUEST` 通过既有 `NW_CONTROL_ATTR_SCAN_FREQUENCIES` 发送全部候选频点（精确 BSSID 优先 → 现网 BSS 按信号降序 → 历史缓存）；
     2. `nw_cfg80211_control.c` 在 `NW_CONTROL_INFO` 回复附带全部启用的非 6 GHz（2.4+5 GHz）硬件信道列表（零新增 RPC、零 ABI 变更）；
     3. `driver_sheng.c` 实现三级 join 扫网状态机（Stage 1 缓存候选频点 0.15–0.4 s → Stage 2 非 6 GHz 2.4/5 GHz 快速回退 ~2.2 s → Stage 0 全频段含 6 GHz），仅在 `sheng_rpc(SCAN) == 0` 时推进阶段避免 `-EBUSY` 丢提示；RPC 超时从 `3000 ms` 放宽至 `8000 ms` 并在 `eloop_terminate()` 前打印 `MSG_ERROR` 日志。
   - 已通过 `test-mainline-runtime.py`（`allocations=3749 frees=3749`）、`build-ath12k-objs.py`（128/128）、`build-supplicant-macos.sh`（SHA-256 `81abee6a...`）、`KC_ONLY=1 build-kc-x1e.sh`（`verify_26c60` 通过）并同步部署至 `/boot` 与 macOS `/usr/local/libexec/x1e-wpa_supplicant`。
+  - **第十五轮快连优化初验（2026-12-18）**：部署 `20:53` 新版 `/usr/local/libexec/x1e-wpa_supplicant`（SHA-256 `81abee6a...`），开机实测命中 `loaded 40 non-6GHz fast-join fallback channels` → `join request enterprise=0 hint_freqs=2 first=5180 stage=1`，仅 **`0.354 s`** 完成 5 GHz 连接且 `BusyUI: FALSE`；802.1X 企业网定向快切耗时待在企业网环境补测。
 
 ### 12. USB 有线网卡 / 扩展坞不识别（✅ 2026-12-18 第十四轮实机全线毕业）
 
