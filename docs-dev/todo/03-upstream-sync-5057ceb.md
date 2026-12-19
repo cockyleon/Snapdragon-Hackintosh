@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: macos-live-text-pass-npud-launch-mask-retest
+status: macos-npud-exit-pass-metal-reentry-bundle-retest
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -263,3 +263,19 @@ sudo bash start.sh
 - **实测**　同一信号探针在普通 shell 中 mask=0，SIGTERM 直接进入 handler。通过本次测试所用的 osascript 管理员方式启动 bash，再用后台子进程及 bash exec 两条路径，均继承 `mask=0xfbf6e027`，SIGINT、SIGTERM 被屏蔽。注册 handler 后发 SIGTERM 得 `handled=0 pending=0x4000`，只解除这两个信号的屏蔽后立即 `handled=15`。
 - **源码及推断**　实际 npud 的 caught=0x4002，两个 handler 已注册。5057ceb 的 main 注册 handler 后直接创建工作线程，没有显式解除这两个信号的屏蔽。Darwin extern_proc.p_sigmask 已废弃，ps 显示 0 无法排除此因。启动环境可以解释主线程持续 poll，当前进程的实际线程掩码未直接测量。下一次从干净启动在普通终端按第 9 节启动，或在创建线程前用 pthread_sigmask(SIG_UNBLOCK) 只解除 SIGINT/SIGTERM，核对 TERM 后进程、socket 和 cbMask 的回收情况。
 - **收尾实测**　仅复用原 npud，PAS 未重试。回退时等待临时服务真正卸载再恢复，两个 Apple 服务及 mediaanalysisd 均运行，临时 plist 已移除。npud 仍在线，activeBufs=0，IRQ/coherent 仍为 1。未强杀、未重启。
+
+## 12. 2026-12-19 冷启动复验与 Metal 同步调用死锁（69c2099）
+
+**实测**　macOS 27.3（26C60）干净启动，ABI v2 候选文件校验通过。PAS 仅启动一次，readyMs=54，stage=11，rootPdStage=5。VPU st=20、err=0、sysErr=0。apps_mem 映射和释放两次通过。HMX 1400 MHz，VTCM 8192 KiB。
+
+- **退出**　在管理员启动器中于 Popen 前对 SIGINT、SIGTERM 执行 pthread_sigmask(SIG_UNBLOCK)，启动后还原父进程掩码。原 npud 二进制运行 250 秒，收到 SIGTERM 后 122.65 ms 以 0 退出。退出前 active_bufs=0，共 227 次调用，其中 207 次 graph、20 次 prepack，调用错误为 0。退出后 socket 消失，activeNpu=0，cbMask 从 0x3 回到 0x1。已把 IRQ 和 coherent 恢复为 0。此结果验证了启动器修正，未改动 Linux 内核或 DSP。
+- **Live Text**　使用第 11 节完整六行样张与参考转录。3 次预热、30 次热态、5 次新进程合计 38/38 逐字节一致。热态中位 1126.27 ms、p95 1208.19 ms，新进程中位 1366.06 ms。增加 152 次 graph、20 次 prepack，仍有 CPU 回退。已恢复 Apple aned、aneuserd 和 mediaanalysisd，临时 plist 已移除，未设置自启。
+- **Metal 原版**　仅在测试进程启用 NM_V2_NPU_OFFLOAD。默认和 4× MSAA 两组开关对照各 21/21 像素零差异，未使用独立 M1 参考图。32×32×64 六层 1×1 卷积在 GPU 上同步运行 8/8 通过，启用卸载后同步首轮卡住，npud 的 graph 计数未增加。直接调用异步接口并等待完成可运行，32×32×256 二十四层用例可选中 NPU。GPU reset=0。
+- **定位**　原版插件 446/446 采样及隔离原版 445/445 采样均显示同步 hook 调用系统实现，系统在同一线程进入异步 hook 并阻塞于 mutex::lock。对照 5057ceb 的 X1EMpsGraphNpuCompiler.hpp，try_run_mpsgraph_npu 持有 rec->mu 时调用 origCall，重入后再次请求同一把锁。终止卡住的测试客户端后缓冲已回收。
+- **隔离验证**　[补丁](03-metal-npu-reentry.patch)仅针对 5057ceb 的 X1ENpuOffload.hpp，用线程局部作用域保存同步图。相同线程、相同图重入异步入口时直接调用原始异步实现。隔离进程内关闭已安装插件的卸载，使用独立类名和开关加载测试代码。六层同步 8/8，验证后自动选 GPU。二十四层同步和异步各 3 个新进程，每进程 8 轮，共 48/48，每轮 262144 个元素与 CPU 期望逐一相等，全部六个进程自动选中 NPU。合计 56 轮，44 次 NPU graph。用例仅覆盖通道置换卷积及等待完成的异步调用。
+
+### 下一步（macOS）
+
+对独立 5057ceb 源码执行 git apply --check 已通过。复用同版 Rust 与 Mesa 静态库，本机已重建 arm64e 插件并通过 codesign --verify --strict。候选在 build/upstream-npu-5057ceb/metal-reentry/NativeAdrenoMetalV2.bundle，主程序 SHA-256 为 55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb。系统仍使用原版。完整候选尚待实际装载验证，暂不全局启用卸载。
+
+[回归程序](03-metal-npu-regression.m)使用 clang -O2 -fobjc-arc 并链接 Foundation、Metal、MetalPerformanceShadersGraph。候选装载后，在 npud 已就绪时，仅对测试进程设置 X1E_NPU_DAEMON=1、NM_V2_NPU_OFFLOAD=1、NM_V2_NPU_VERIFY=1、X1E_NPU_OFFLOAD_STATS=1。同步设 TEST_SYNC=1，异步须取消该变量。分别传入参数 32 64 6 和 32 256 24，限制单进程运行时间，核对每轮 errors=0、路由日志、实际 graph 增量和缓冲回收。T02 强制终止及 W8A8 仍未验证。
