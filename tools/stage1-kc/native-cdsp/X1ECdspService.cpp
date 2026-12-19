@@ -305,7 +305,7 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
                            const X1ECdspPackArg *args,
                            uint32_t timeoutMs,
                            int32_t *outDspRet,
-                           int32_t ownerClientId = -1)
+                           int32_t ownerClientId = -1, bool abortable = false)
 {
     if (!gMux.lock || !x1e_cdsp_pas::gPas.glinkChanUp || !x1e_cdsp_pas::gPas.frpcChan)
         return -ENOTCONN;
@@ -412,13 +412,30 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
         } else {
             clock_interval_to_deadline(200u, NSEC_PER_MSEC, &dl);
         }
-        assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&slot.done)),
-                             THREAD_UNINT, dl);
-        if (__atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u) {
-            clear_wait(current_thread(), THREAD_AWAKENED);
-            break;
+        // A pending task abort can be reported at registration as well as
+        // by thread_block. Never block if XNU declined to enqueue the wait.
+        wait_result_t wr = assert_wait_deadline(
+            reinterpret_cast<event_t>(const_cast<uint32_t *>(&slot.done)),
+            abortable ? THREAD_ABORTSAFE : THREAD_UNINT, dl);
+        if (wr == THREAD_WAITING) {
+            if (__atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+                break;
+            }
+            wr = thread_block(THREAD_CONTINUE_NULL);
         }
-        thread_block(THREAD_CONTINUE_NULL);
+        if (abortable && wr == THREAD_INTERRUPTED) {
+            // RX and cleanup publish responses under this lock. Prefer a
+            // completed reply, otherwise retire the context before reuse.
+            IOLockLock(gMux.lock);
+            const bool replied = __atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u;
+            if (!replied) __atomic_store_n(&slot.used, 0u, __ATOMIC_RELEASE);
+            IOLockUnlock(gMux.lock);
+            if (replied) break;
+            if (isForeground)
+                __atomic_fetch_sub(&gMux.activeForeground, 1u, __ATOMIC_RELEASE);
+            return -EINTR;
+        }
     }
 
     int rc = 0;
@@ -1187,27 +1204,24 @@ int X1ECdspUserClient::acquireCtrlSlot(uint8_t **outVa, uint64_t *outIova)
     if (!fLock || !fCtrlVa || !fCtrlIova) return -1;
     for (unsigned attempt = 0; attempt < 2000u; ++attempt) {
         IOLockLock(fLock);
-        for (uint32_t i = 0; i < kCtrlSlotCount; ++i) {
-            if ((fCtrlSlotMask & (1u << i)) == 0u) {
-                fCtrlSlotMask |= (1u << i);
-                IOLockUnlock(fLock);
-                const uint64_t off = static_cast<uint64_t>(i) * kCtrlSlotBytes;
-                if (outVa) *outVa = fCtrlVa + off;
-                if (outIova) *outIova = fCtrlIova + off;
-                return static_cast<int>(i);
-            }
-        }
+        const int slot = fCtrlSlots.acquire();
         IOLockUnlock(fLock);
+        if (slot >= 0) {
+            const uint64_t off = static_cast<uint64_t>(slot) * kCtrlSlotBytes;
+            if (outVa) *outVa = fCtrlVa + off;
+            if (outIova) *outIova = fCtrlIova + off;
+            return slot;
+        }
         IOSleep(1);
     }
     return -1;
 }
 
-void X1ECdspUserClient::releaseCtrlSlot(int slotIdx)
+void X1ECdspUserClient::releaseCtrlSlot(int slotIdx, bool interrupted)
 {
     if (!fLock || slotIdx < 0 || static_cast<uint32_t>(slotIdx) >= kCtrlSlotCount) return;
     IOLockLock(fLock);
-    fCtrlSlotMask &= ~(1u << static_cast<uint32_t>(slotIdx));
+    fCtrlSlots.finish(static_cast<uint32_t>(slotIdx), interrupted);
     IOLockUnlock(fLock);
 }
 
@@ -1230,10 +1244,10 @@ void X1ECdspUserClient::cleanupClient()
 
     if (fHasPd && fClientId != 0 && x1e_cdsp_pas::gPas.glinkChanUp && fCtrlVa && fCtrlIova) {
         const int32_t relCid = fClientId;
-        uint8_t *slotVa = nullptr;
-        uint64_t slotIova = 0ULL;
-        const int cslot = acquireCtrlSlot(&slotVa, &slotIova);
-        if (cslot >= 0) {
+        {
+            constexpr uint32_t off = kCtrlSlotCount * kCtrlSlotBytes;
+            uint8_t *slotVa = fCtrlVa + off;
+            const uint64_t slotIova = fCtrlIova + off;
             int32_t relArgVal = relCid;
             int32_t dspRet = 0;
             X1ECdspPackArg relArg = { &relArgVal, sizeof(relArgVal), 0, 0, 0, 0, 0 };
@@ -1244,7 +1258,6 @@ void X1ECdspUserClient::cleanupClient()
                                            &relArg, 2000u, &dspRet);
             IOLog("[x1e-cdsp] INIT_RELEASE cid=%d pd=%u rc=%d dsp=%d (0x%x)\n",
                   relCid, fPdMode, rc, dspRet, static_cast<uint32_t>(dspRet));
-            releaseCtrlSlot(cslot);
         }
         if (gMux.lock) {
             IOLockLock(gMux.lock);
@@ -1290,7 +1303,7 @@ void X1ECdspUserClient::cleanupClient()
     if (fLock) {
         for (unsigned w = 0; w < 1200u; ++w) {
             IOLockLock(fLock);
-            const uint32_t mask = fCtrlSlotMask;
+            const uint32_t mask = fCtrlSlots.busy;
             IOLockUnlock(fLock);
             if (mask == 0u) break;
             IOSleep(5);
@@ -1907,11 +1920,14 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
     const uint32_t tout = isLst ? in->timeoutMs : (in->timeoutMs ? in->timeoutMs : 15000u);
     const int rc = muxSubmitInvoke(!isLst, false, fPdMode, currentFastRpcTid(),
                                    slotVa, slotIova, kCtrlSlotBytes,
-                                   fClientId, in->handle, in->sc, packArgs, tout, &dspRet);
-    releaseCtrlSlot(cslot);
+                                   fClientId, in->handle, in->sc, packArgs, tout, &dspRet,
+                                   -1, isLst && tout == 0u);
+    releaseCtrlSlot(cslot, rc == -EINTR);
 
     IOReturn ret = kIOReturnSuccess;
-    if (rc != 0) {
+    if (rc == -EINTR) {
+        ret = kIOReturnAborted;
+    } else if (rc != 0) {
         ret = (rc == -ETIMEDOUT) ? kIOReturnTimeout : kIOReturnError;
     } else {
         for (uint32_t i = inBufs; i < nbufs; ++i) {

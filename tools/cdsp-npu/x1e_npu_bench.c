@@ -7,6 +7,8 @@
 
 #include <arm_neon.h>
 #include <math.h>
+#include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,19 +42,20 @@ static void read_stats(char *buf, size_t cap) {
     else snprintf(buf, cap, "NA");
 }
 
-static int run_child_alloc_and_die(void) {
+static int run_child_alloc_and_die(int ready_fd) {
     x1e_npu_session_t *s = NULL;
     if (x1e_npu_open(&s, 1) != 0 || !s) return 1;
     x1e_npu_buf_t b;
     if (x1e_npu_alloc(s, 4u * 1024u * 1024u, 0, &b) != 0) return 2;
     (void)x1e_npu_perf_vote(s, 1, 0);
+    if (ready_fd >= 0 && write(ready_fd, "R", 1) != 1) return 3;
     sleep(10);
     return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--child-leak-test") == 0) {
-        return run_child_alloc_and_die();
+        return run_child_alloc_and_die(-1);
     }
 
     char ts0[256], ts1[256], st0[512], st1[512];
@@ -963,14 +966,38 @@ int main(int argc, char **argv) {
     /* 6. kill -9 leak regression test */
     int skip_leak = (argc > 1 && strcmp(argv[1], "--no-leak-test") == 0);
     if (!skip_leak) {
+        int ready[2];
+        if (pipe(ready) != 0) { perror("pipe"); return 3; }
         pid_t pid = fork();
+        if (pid < 0) { perror("fork"); return 3; }
         if (pid == 0) {
-            _exit(run_child_alloc_and_die());
+            close(ready[0]);
+            _exit(run_child_alloc_and_die(ready[1]));
         }
-        usleep(500000);
-        kill(pid, SIGKILL);
+        close(ready[1]);
+        struct pollfd fd = { ready[0], POLLIN, 0 };
+        char marker = 0;
+        int initialized = poll(&fd, 1, 5000) > 0 && read(ready[0], &marker, 1) == 1 && marker == 'R';
+        close(ready[0]);
+        if (initialized) usleep(500000);
+        const double killed = now_ms();
+        if (kill(pid, SIGKILL) != 0 && errno != ESRCH) { perror("kill"); return 4; }
         int status = 0;
-        waitpid(pid, &status, 0);
+        for (;;) {
+            pid_t reaped = waitpid(pid, &status, WNOHANG);
+            if (reaped == pid) break;
+            if (reaped < 0 && errno != EINTR) { perror("waitpid"); return 4; }
+            if (now_ms() - killed >= 5000.0) {
+                fprintf(stderr, "SIGKILL timeout after 5s, child pid=%d\n", (int)pid);
+                return 5;
+            }
+            usleep(1000);
+        }
+        if (!initialized || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "Invalid leak test: ready=%d status=%d\n", initialized, status);
+            return 6;
+        }
+        printf("SIGKILL reaped in %.2f ms\n", now_ms() - killed);
         usleep(200000);
     }
 

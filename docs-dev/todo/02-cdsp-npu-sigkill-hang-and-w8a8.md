@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: todo
+status: pending-macos
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: true
@@ -13,6 +13,11 @@ files_touched:
   - tools/stage1-kc/native-cdsp/test_cdsp_host.cpp
   - tools/cdsp-npu/npu_hmx_ops.h
   - tools/cdsp-npu/npu_graph.h
+  - tools/cdsp-npu/npu_hmx.h
+  - tools/cdsp-npu/npu_w8a8_tiles.h
+  - tools/cdsp-npu/test_w8a8_tiles.c
+  - tools/cdsp-npu/x1e_npu_bench.c
+  - tools/stage1-kc/native-cdsp/X1ECdspCtrlSlots.h
 updated: 2026-12-19
 ---
 
@@ -41,7 +46,7 @@ updated: 2026-12-19
 
 ---
 
-## 3. 根因实锤与精确改法
+## 3. Mac 交接时的分析和原方案（实际改动见第 6 节）
 
 ### 子任务 A：`SIGKILL` `?E+` 死锁（源码 100% 实锤）
 - **死锁链**：
@@ -57,7 +62,7 @@ updated: 2026-12-19
      - 当 `handleInvoke()` 满足 `isLst && rc == -EINTR` 时，**不**清零 `fCtrlSlotMask` 中的 `cslot` 位（避免随后 `cleanupClient()` 的 `INIT_RELEASE` 复用 DSP 仍在引用的 `slotIova`），而是同步置位 `fAbortedCtrlSlotMask |= (1u << cslot)`；
      - 在 `cleanupClient()` 的排空等待循环（第 1290–1298 行）将退出条件改为 `(fCtrlSlotMask & ~fAbortedCtrlSlotMask) == 0u`，避免白等 6 秒，并在 `INIT_RELEASE` 杀掉 DSP User PD 后再安全解映射 `fCtrlIova`。
 
-### 子任务 B：`HMX_GEMM_W8A8`（待 Linux 侧排查）
+### 子任务 B：`HMX_GEMM_W8A8`（原排查范围）
 - 重点核查 `tools/cdsp-npu/npu_hmx_ops.h:1876-1985`（`x1e_w8a8_emit_bias_zp0`、`x1e_w8a8_pack_u8_tiles`、`x1e_w8a8_pack_s8_tiles`、`x1e_w8a8_unpack_hilo_to_f16`）与 `tools/cdsp-npu/npu_graph.h:242`（`x1e_hmx_gemm_w8a8`）中的 bias bank 排布、zero-point 偏移符号、shift 位数与 tile 布局；修完需用 Hexagon Clang 重编 `libx1e_npu_skel.so` 并单卷更新到 `/usr/local/lib/dsp/`。
 
 ---
@@ -65,8 +70,8 @@ updated: 2026-12-19
 ## 4. 构建与部署说明（Linux 侧）
 - 子任务 A 需在下次 KC 重编窗口（可与 `T03` 中的低风险 kext 项打包）执行：
   ```bash
-  KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
-  python3 tools/stage1-kernel/verify_stage1.py
+  X1E_MACOS_BUILD=custom KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
+  python3 tools/stage1-kernel/verify_stage1.py --macho build/xnu-x1e/kernel-x1e-kc.macho --adt build/efi/kc-x1e.macho.adt
   sudo bash tools/deploy-esp.sh --esp /boot   # 需先向用户确认修改 ESP
   ```
 - 子任务 B 仅需重编 DSP 载荷 `bash tools/cdsp-npu/build.sh` 并单卷 `vol=1` 更新 `/usr/local/lib/dsp/libx1e_npu_skel.so`（不需重编 KC）。
@@ -87,3 +92,22 @@ ioreg -r -c X1ECdspUserClient -l      # 期望空
 
 ## 6. 进展日志
 - `2026-12-19`：macOS 实测第十六轮产物，确认主基准全通（`1.388 TFLOPS`），复现并 100% 源码定位 `SIGKILL` `?E+` 死锁根因（`THREAD_UNINT` + `timeoutMs=0`），已制定精确修复方案。
+
+
+### 2026-12-19 Linux 修复与回归
+
+**状态**　已部署并回读，待 macOS 实机验收。新 KC 与本轮用户态组件按以下 SHA-256 核对。
+
+| 产物 | SHA-256 |
+| --- | --- |
+| kc-x1e.macho | `59f72fd3e5e3e5f0716fc8d3a17cfa8f7bc2f12c3ac204c9d808a9b8e9db4fe0` |
+| libx1e_npu_skel.so | `06d700a786fad935970fa86306eec968802b2409a7d3a3edfde6b2a7579d03dd` |
+| x1e_npu_bench | `b8a8d7218adab7962e5b8f31b51d6ea85394a71d672fdd6d77042387bb015afe` |
+
+- **驱动**　仅用户层无限等待的监听 RPC 采用 `THREAD_ABORTSAFE`，注册等待与阻塞返回均处理 `THREAD_INTERRUPTED`。与 RX 共用锁，响应已到时优先取响应。中断后保留控制槽直至会话销毁，排空只等待仍有调用者的槽。另留一个 128 KiB 槽专供 INIT_RELEASE。普通 RPC 和内核监听保持原行为。
+- **验收工具**　检查 fork 失败，子进程分配资源后通过管道通知父进程。确认收到 SIGKILL 并报告回收毫秒数，5 秒未回收返回 5。未成功初始化或退出原因不符返回 6。还需人工看算子误差与资源统计。
+- **W8A8 候选**　改用 `:cm` 64×32 连续行分块，权重按每列四个 K 元素打包。按最大列绝对值和确定移位，区分原始 U8 和带 128 零点的激活，分开高低字节转换参数。整列且无偏置及激活时用 HVX 批量转换。参考 [ggml HMX 接口](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-hexagon/htp/hmx-utils.h) 和 [W8A8 转换参数](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-hexagon/htp/hmx-w8a8-utils.h)。
+- **Linux 实测**　`test_cdsp_host` 4 项通过，含中断隔离、1000 次前台复用与槽耗尽。ASan/UBSan 下 `test_w8a8_tiles.c` 四组通过，64×32×32 软件模型最大误差 0.000748，65×33×1024 原始 U8 模型误差 0.014000。该模型不运行 DSP 指令或 HVX 解包。Hexagon ELF 两段 LOAD 对齐 4 KiB。验收程序 17 个签名页均通过核对。
+- **KC 检查**　默认桌面校验器只接受原版 trustcache，构建时选择 custom 保留已验收的灵动岛版本，另行比对原件并验证 4 个 v2 模块。8 组 vtable 无异常，KC 108 个 fileset 条目，Stage 1 离线检查通过，ADT 除随机种子外一致。单个 macOS 27 启动项，参数 340 / 1023 字节。
+- **待验**　按第 5 节执行完整基准，记录 `SIGKILL reaped`、`activeNpu=0 cbMask=0x1` 和无残留客户端。若超时先保存统计，停止重复强杀。另测正常关闭、长空闲、W8A8 的误差与 1024³ 吞吐、FP16 及 500 轮压力。未进行深睡阶段 2–4 实测。
+- **部署实测**　Data 卷单独写入，卸载刷盘再只读回读。GPU 可执行文件、DSP 载荷与基准程序的旧副本各在原路径后加 `.before-t01-t02`。ESP 与 GPT 备份在 Linux 仓库 `build/esp-backup/pre-t01-t02-*`，旧 UniXNU 目录由部署脚本另行备份。未改 BootOrder。

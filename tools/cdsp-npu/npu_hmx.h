@@ -160,17 +160,17 @@ static inline void hmx_store_after_pos_f16(void *out_vtcm, uint32_t scale_reg) {
 
 /*
  * INT8 (U8 x S8) HMX packet:
- *   { activation.ub = mxmem(r0, r2):deep; weight.b = mxmem(r1, r3) }
- *   M8_mxmem_sm_act_ub (s=r0, t=r2, PP=01): 0x920000E0 | 0x4000 | (2<<8) = 0x920042E0
+ *   { activation.ub = mxmem(r0, r2):deep:cm; weight.b = mxmem(r1, r3) }
+ *   M8_mxmem_dm_act_ub (s=r0, t=r2, PP=01): 0x920000E1 | 0x4000 | (2<<8) = 0x920042E1
  *   M8_mxmem_wei_b     (s=r1, t=r3, PP=11): 0x920020E0 | (1<<16) | 0xC000 | (3<<8) = 0x9201E3E0
  */
-static inline void hmx_load_mpy_deep_u8_s8_sm(const void *act_vtcm, uint32_t act_rt,
+static inline void hmx_load_mpy_deep_u8_s8_cm(const void *act_vtcm, uint32_t act_rt,
                                               const void *wt_vtcm, uint32_t wt_rt) {
     register uint32_t r0 __asm__("r0") = (uint32_t)(uintptr_t)act_vtcm;
     register uint32_t r1 __asm__("r1") = (uint32_t)(uintptr_t)wt_vtcm;
     register uint32_t r2 __asm__("r2") = act_rt;
     register uint32_t r3 __asm__("r3") = wt_rt;
-    __asm__ volatile(".word 0x920042E0\n\t.word 0x9201E3E0\n"
+    __asm__ volatile(".word 0x920042E1\n\t.word 0x9201E3E0\n"
                      :: "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
 }
 
@@ -186,11 +186,11 @@ static inline void hmx_cvt_ub(uint32_t ctrl) {
     __asm__ volatile(".word 0xA6E0D710\n" :: "r"(r0) : "memory");
 }
 
-static inline void hmx_store_cvt_sm(void *out_vtcm, uint32_t range_rt) {
-    /* M8_mxmem (s=r0, t=r1, PP=11): 0xA6E00018 | 0xC000 | (1<<8) = 0xA6E0C118 */
+static inline void hmx_store_cvt_cm(void *out_vtcm, uint32_t range_rt) {
+    /* M8_mxmem_cm (s=r0, t=r1, PP=11): 0xA6E00019 | 0xC000 | (1<<8) = 0xA6E0C119 */
     register uint32_t r0 __asm__("r0") = (uint32_t)(uintptr_t)out_vtcm;
     register uint32_t r1 __asm__("r1") = range_rt;
-    __asm__ volatile(".word 0xA6E0C118\n" :: "r"(r0), "r"(r1) : "memory");
+    __asm__ volatile(".word 0xA6E0C119\n" :: "r"(r0), "r"(r1) : "memory");
 }
 
 static inline uint32_t hmx_cvt_ctrl(uint32_t bank, uint32_t frac_only, uint32_t sat_mode, uint32_t retain_acc) {

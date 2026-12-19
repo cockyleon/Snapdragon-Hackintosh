@@ -243,28 +243,30 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
                                     uint32_t M, uint32_t N, uint32_t K, uint32_t flags,
                                     const void *A_ptr, const int8_t *B_s8,
                                     const float *w_scales, const __fp16 *bias, __fp16 *C_f16) {
-    if (!vtcm_base || scratch_cap < 512u * 1024u) return -1;
+    if (!vtcm_base || scratch_cap < 512u * 1024u || !M || !N || !K ||
+        M > 65535u || N > 65535u || K > 32768u) return -1;
     const uint32_t transB = (flags & X1E_NPU_GEMM_FLAG_TRANSB) ? 1u : 0u;
     const uint32_t a_is_u8 = (flags & (1u << 6)) ? 1u : 0u;
     const uint32_t act = (flags & X1E_NPU_FLAG_ACT_MASK) >> X1E_NPU_FLAG_ACT_SHIFT;
 
     const uint32_t n_nt  = (N + 31u) >> 5;
     const uint32_t n_kt  = (K + 31u) >> 5;
-    const size_t wt_bytes  = (size_t)n_nt * n_kt * 1024u;
+    const size_t wt_bytes = ((uint64_t)n_nt * n_kt * 1024u + 2047u) & ~2047ULL;
+    if ((uint64_t)n_nt * n_kt * 1024u > scratch_cap) return -2;
     const size_t col_ib_bytes = ((size_t)n_nt * 32u * 4u + 127u) & ~(size_t)127u;
 
     uint32_t M_blk = (M + 31u) & ~31u;
     if (M_blk > 256u) M_blk = 256u;
     while (M_blk > 32u) {
-        uint32_t nr = (M_blk + 31u) >> 5;
+        uint32_t nr = (M_blk + 63u) >> 6;
         size_t need = (size_t)nr * n_kt * 2048u + wt_bytes + (size_t)nr * n_nt * 4096u
                     + col_ib_bytes + (size_t)M_blk * 4u + 128u + (a_is_u8 ? 0u : (size_t)M_blk * K) + 8192u;
         if (need <= scratch_cap) break;
-        M_blk >>= 1;
+        M_blk = ((M_blk / 2u + 31u) & ~31u);
     }
-    const uint32_t n_r32_max = (M_blk + 31u) >> 5;
-    const size_t act_cap = (size_t)n_r32_max * n_kt * 2048u;
-    const size_t out_cap = (size_t)n_r32_max * n_nt * 4096u;
+    const uint32_t n_r64_max = (M_blk + 63u) >> 6;
+    const size_t act_cap = (size_t)n_r64_max * n_kt * 2048u;
+    const size_t out_cap = (size_t)n_r64_max * n_nt * 4096u;
     const size_t aux_need = col_ib_bytes + (size_t)M_blk * 4u + 128u + (a_is_u8 ? 0u : (size_t)M_blk * K);
     if (act_cap + wt_bytes + out_cap + aux_need + 8192u > scratch_cap) {
         return -2;
@@ -279,41 +281,24 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
     uint8_t *a_u8_tmp  = (uint8_t *)(a_scales + M_blk);
     a_u8_tmp = (uint8_t *)(((uintptr_t)a_u8_tmp + 127u) & ~(uintptr_t)127u);
 
-    x1e_w8a8_pack_s8_tiles((int8_t *)vtcm_wt, B_s8, N, K, transB);
-
-    /* Choose shift_p so 255 * K * 127 <= 32768 * 2^p */
-    uint32_t max_mag = 255u * K * 127u;
-    uint32_t shift_p = 0u;
-    while ((32768u << shift_p) < max_mag && shift_p < 14u) shift_p++;
-
-    int32_t rnd = (shift_p > 0u) ? (1 << (shift_p - 1u)) : 0;
-    int32_t base_ib = (32768 << shift_p) + rnd;
-    if (!a_is_u8) {
-        for (uint32_t c = 0u; c < n_nt * 32u; ++c) {
-            int32_t sum_w = 0;
-            if (c < N) {
-                for (uint32_t k = 0u; k < K; ++k) {
-                    sum_w += (int32_t)(transB ? B_s8[(size_t)c * K + k] : B_s8[(size_t)k * N + c]);
-                }
-            }
-            col_ib[c] = base_ib - 128 * sum_w;
-        }
-    }
+    const uint32_t max_l1 = x1e_w8a8_pack_s8_tiles((int8_t *)vtcm_wt, B_s8, N, K, transB, col_ib);
+    const uint32_t shift_p = x1e_w8a8_shift(max_l1, a_is_u8);
+    if (shift_p > 14u) return -2;
+    for (uint32_t c = 0; c < n_nt * 32u; ++c)
+        col_ib[c] = x1e_w8a8_bias(shift_p, col_ib[c], a_is_u8);
 
     int w8_hvx_lrc = x1e_hvx_lock_scoped();
     int w8_hmx_lrc = x1e_hmx_hw_lock_scoped();
-    x1e_w8a8_emit_bias_zp0(vtcm_bias, shift_p, 0);
-
     const uint32_t cvt_hi = hmx_cvt_ctrl(0, 0, 0, 1);
     const uint32_t cvt_lo = hmx_cvt_ctrl(0, 0, 1, 0);
 
     for (uint32_t m0 = 0u; m0 < M; m0 += M_blk) {
         const uint32_t m_cur = (M - m0 < M_blk) ? (M - m0) : M_blk;
-        const uint32_t n_r32 = (m_cur + 31u) >> 5;
+        const uint32_t n_r64 = (m_cur + 63u) >> 6;
 
         if (a_is_u8) {
             for (uint32_t r = 0u; r < m_cur; ++r) a_scales[r] = 1.0f;
-            x1e_w8a8_pack_u8_tiles(vtcm_act, (const uint8_t *)A_ptr, m0, m_cur, K, K);
+            x1e_w8a8_pack_u8_tiles(vtcm_act, (const uint8_t *)A_ptr, m0, m_cur, K);
         } else {
             const __fp16 *A_f16 = (const __fp16 *)A_ptr;
             for (uint32_t r = 0u; r < m_cur; ++r) {
@@ -335,33 +320,27 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
                     dst_u8[k] = (uint8_t)q;
                 }
             }
-            x1e_w8a8_pack_u8_tiles(vtcm_act, a_u8_tmp, 0u, m_cur, K, K);
+            x1e_w8a8_pack_u8_tiles(vtcm_act, a_u8_tmp, 0u, m_cur, K);
         }
 
         for (uint32_t j = 0u; j < n_nt; ++j) {
             const uint8_t *wt_col = vtcm_wt + (size_t)j * n_kt * 1024u;
-            if (!a_is_u8) {
-                HVX_Vector v_ib = *(const HVX_Vector *)(col_ib + j * 32u);
-                ((HVX_Vector *)vtcm_bias)[1] = v_ib;
-                ((HVX_Vector *)vtcm_bias)[3] = v_ib;
-                ((HVX_Vector *)vtcm_bias)[5] = v_ib;
-                ((HVX_Vector *)vtcm_bias)[7] = v_ib;
-            }
-            for (uint32_t i = 0u; i < n_r32; ++i) {
+            x1e_w8a8_bias_banks(vtcm_bias, shift_p, col_ib + j * 32u);
+            for (uint32_t i = 0u; i < n_r64; ++i) {
                 const uint8_t *act_row = vtcm_act + (size_t)i * n_kt * 2048u;
                 uint8_t *out_tile = vtcm_out + ((size_t)i * n_nt + j) * 4096u;
                 hmx_clracc_int();
                 for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
                     uint32_t nk = (n_kt - kt > 32u) ? 32u : (n_kt - kt);
-                    hmx_load_mpy_deep_u8_s8_sm(act_row + (size_t)kt * 2048u, nk * 2048u - 1u,
+                    hmx_load_mpy_deep_u8_s8_cm(act_row + (size_t)kt * 2048u, nk * 2048u - 1u,
                                                wt_col + (size_t)kt * 1024u, ((nk * 1024u - 128u) & ~127u) | 0x7Fu);
                 }
                 hmx_set_bias_vtcm(vtcm_bias);
                 hmx_cvt_ub(cvt_hi);
-                hmx_store_cvt_sm(out_tile, 2047u);
-                hmx_set_bias_vtcm(vtcm_bias + 512u);
+                hmx_store_cvt_cm(out_tile, 63u << 5);
+                hmx_set_bias_vtcm(vtcm_bias + 256u);
                 hmx_cvt_ub(cvt_lo);
-                hmx_store_cvt_sm(out_tile + 2048u, 2047u);
+                hmx_store_cvt_cm(out_tile + 2048u, 63u << 5);
             }
         }
         x1e_w8a8_unpack_hilo_to_f16(vtcm_out, C_f16, m0, m_cur, a_scales, w_scales, bias, shift_p, N, act);

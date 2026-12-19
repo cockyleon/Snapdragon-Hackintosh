@@ -1,7 +1,7 @@
 ---
 id: T01
 title: NativeMetal 91d38c1 分层渲染 GMEM 路由缺陷修复
-status: todo
+status: pending-macos
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -50,7 +50,7 @@ updated: 2026-12-19
 
 ---
 
-## 4. Linux 侧执行与单卷部署步骤
+## 4. Linux 侧首次构建步骤（历史参考）
 > **红线**：严禁同时挂载 `vol=0` 与 `vol=1`（见 `docs-dev/ENV-AND-RULES.md`）。本任务仅单独读写挂载 `vol=1`（Data 卷）。
 
 ```bash
@@ -74,7 +74,7 @@ sha256sum build/stage4-native-metal-next/NativeAdrenoMetalV2.bundle/Contents/Mac
 ## 5. macOS 侧验收命令与回滚
 ```bash
 cd ~/Documents/"yoga on mac"/Snapdragon-Hackintosh
-git pull --ff-only origin dev
+git log -1 --oneline  # 先确认包含本轮修复
 shasum -a 256 /Library/GPUBundles/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2
 
 cd tools/stage4-native-metal/probes
@@ -93,3 +93,12 @@ for i in 1 2 3; do /tmp/layers; /tmp/surface_order --require-visible; /tmp/submi
 
 ## 6. 进展日志
 - `2026-12-19`：macOS 26C60 实测完成三探针与 5 组尺寸/类型矩阵，确认 `FORCE_SYSMEM=1` 全绿、默认路径进 GMEM 丢 `z>=1`，已拆分独立任务待切回 Linux 修复。
+
+
+### 2026-12-19 Linux 修复与回归
+
+- **状态**　已部署并回读，待 macOS 实机验收。基线为 `d257f33`，NativeMetal 基线为 `91d38c1`。
+- 在 GMEM 分块前对 `rp.reserved > 1` 检查 SYSMEM 资格。有效的多层任务切到 SYSMEM，不具备必要存储的任务返回不支持。后续多层任务也不能被前一个单层 GMEM 任务合并。单层任务原有选择逻辑保留。
+- **实测**　新用例比较 2 层及 32 层的单独任务和前置同目标单层任务。在旧版上命令流一致性断言失败，修复后通过，完整 `pm4_a740_test` 在 Clang ASan/UBSan 下通过。补丁从干净源码重放后 8 个文件均逐字节相同。Linux 交叉编译并核对 3932 个签名页，SHA-256 为 `66275237fd9e9d6a7e1a9024f8f8376152cc72491016748a2113b6001b2da9b8`。
+- **待验**　回 Mac 使用第 5 节命令，不设渲染覆盖变量，跑三轮三探针，检查桌面、应用与单层性能。离线命令流对照不能验证真机像素。保留原 v59 备份。
+- **回退**　已回读新版可执行文件。原 `d0edac19` 版副本在同目录 `NativeAdrenoMetalV2.before-t01-t02`，可在 Linux 单独挂载 Data 卷时恢复。使用上文 v59 回退前应先保存当前任务。

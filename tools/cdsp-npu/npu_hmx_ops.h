@@ -1874,107 +1874,57 @@ static inline int x1e_hmx_conv2d_f16(uint8_t *vtcm_base, uint32_t scratch_cap, x
 }
 
 /* ==================== W8A8 INT8 HMX Support ==================== */
-/* References MIT ggml-hexagon/htp/hmx-w8a8-utils.h
- * Note: M8_mxmem2_bias consumes 512B (4 HVX vectors): vec[0..1] for top 32 rows, vec[2..3] for bottom 32 rows.
- * Emit two separate 512B bias blocks: [0..511]=exp_hi, [512..1023]=exp_lo. */
-static inline void x1e_w8a8_emit_bias_zp0(uint8_t *vtcm_bias_1k, uint32_t shift_p, int32_t zp_bias) {
-    HVX_Vector *bp = (HVX_Vector *)vtcm_bias_1k;
-    uint32_t exp_hi = (16u - shift_p) << 10;
-    uint32_t exp_lo = (24u - shift_p) << 10;
-    int32_t rnd = (shift_p > 0u) ? (1 << (shift_p - 1u)) : 0;
-    int32_t ib = (32768 << shift_p) + rnd + zp_bias;
-    HVX_Vector v_ehi = Q6_V_vsplat_R(exp_hi);
-    HVX_Vector v_elo = Q6_V_vsplat_R(exp_lo);
-    HVX_Vector v_ib  = Q6_V_vsplat_R((uint32_t)ib);
-    bp[0] = v_ehi; bp[1] = v_ib;
-    bp[2] = v_ehi; bp[3] = v_ib;
-    bp[4] = v_elo; bp[5] = v_ib;
-    bp[6] = v_elo; bp[7] = v_ib;
+#include "npu_w8a8_tiles.h"
+
+static inline void x1e_w8a8_bias_banks(uint8_t *base, uint32_t shift, const int32_t *bias) {
+    HVX_Vector *bank = (HVX_Vector *)base;
+    bank[0] = Q6_V_vsplat_R((16u - shift) << 10);
+    bank[2] = Q6_V_vsplat_R((24u - shift) << 10);
+    bank[1] = bank[3] = *(const HVX_Vector *)bias;
 }
 
-/* Pack quantized UINT8 activations [m_cur, K] into top 32 rows (rg=0..7) of :sm [row32_blk][k32_tile][2048B] */
-static inline void x1e_w8a8_pack_u8_tiles(uint8_t *tiles_out, const uint8_t *A_u8,
-                                          uint32_t m_start, uint32_t m_cur, uint32_t K, uint32_t stride) {
-    const uint32_t n_kt  = (K + 31u) >> 5;
-    const uint32_t n_r32 = (m_cur + 31u) >> 5;
-    __builtin_memset(tiles_out, 0, (size_t)n_r32 * n_kt * 2048u);
-    for (uint32_t r = 0u; r < m_cur; r += 4u) {
-        const uint32_t r32 = r >> 5;
-        const uint32_t rg  = (r & 31u) >> 2;
-        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
-            uint8_t *dst_vec = tiles_out + ((size_t)r32 * n_kt + kt) * 2048u + rg * 128u;
-            const uint32_t k0 = kt * 32u;
-            const uint32_t rem = (k0 < K) ? ((K - k0 >= 32u) ? 32u : (K - k0)) : 0u;
-            for (uint32_t c = 0u; c < 32u; ++c) {
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    dst_vec[c * 4u + j] = (r + j < m_cur && c < rem)
-                                        ? A_u8[(size_t)(m_start + r + j) * stride + k0 + c] : 0u;
-                }
-            }
-        }
-    }
-}
-
-/* Pack INT8 weights [K, N] (if !transB) or [N, K] (if transB) -> [n_tile32][k_tile32][1024B] */
-static inline void x1e_w8a8_pack_s8_tiles(int8_t *tiles_out, const int8_t *B_s8,
-                                          uint32_t N, uint32_t K, uint32_t transB) {
-    const uint32_t n_kt = (K + 31u) >> 5;
-    const uint32_t n_nt = (N + 31u) >> 5;
-    for (uint32_t nt = 0u; nt < n_nt; ++nt) {
-        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
-            int8_t *tile = tiles_out + ((size_t)nt * n_kt + kt) * 1024u;
-            for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
-                int8_t *dst4 = tile + k4 * 128u;
-                for (uint32_t c = 0u; c < 32u; ++c) {
-                    const uint32_t col = nt * 32u + c;
-                    for (uint32_t sub = 0u; sub < 4u; ++sub) {
-                        const uint32_t k = kt * 32u + k4 * 4u + sub;
-                        int8_t v = 0;
-                        if (col < N && k < K) {
-                            v = transB ? B_s8[(size_t)col * K + k] : B_s8[(size_t)k * N + col];
-                        }
-                        dst4[c * 4u + sub] = v;
+/* Combine four rows from separate hi/lo byte planes, then convert 32
+ * columns per HVX vector. Partial columns and fused activations use scalar stores. */
+static inline void x1e_w8a8_unpack_hilo_to_f16(const uint8_t *out, __fp16 *dst,
+                                               uint32_t start, uint32_t rows,
+                                               const float *rs, const float *cs,
+                                               const __fp16 *bias, uint32_t shift,
+                                               uint32_t N, uint32_t act) {
+    const uint32_t nn = (N + 31u) / 32u;
+    const float scale = (float)(1u << shift);
+    for (uint32_t n = 0; n < N; n += 32u) {
+        const uint32_t cols = N - n < 32u ? N - n : 32u;
+        const int fast = cols == 32u && !bias && act == X1E_NPU_ACT_NONE;
+        const HVX_Vector col = fast && cs ? *(const HVX_UVector *)(cs + n)
+                                         : Q6_V_vsplat_R(0x3f800000);
+        for (uint32_t r = 0; r < rows; r += 4u) {
+            const uint8_t *hi = out + ((size_t)(r / 64u) * nn + n / 32u) * 4096u + (r % 64u) * 32u;
+            const uint8_t *lo = hi + 2048u;
+            if (fast) {
+                HVX_Vector high = Q6_V_vxor_VV(*(const HVX_Vector *)hi, Q6_Vb_vsplat_R(0x80));
+                HVX_VectorPair pairs = Q6_W_vshuff_VVR(high, *(const HVX_Vector *)lo, -1);
+                for (unsigned half = 0; half < 2u; ++half) {
+                    HVX_VectorPair words = Q6_Ww_vunpack_Vh(half ? Q6_V_hi_W(pairs) : Q6_V_lo_W(pairs));
+                    for (unsigned q = 0; q < 2u; ++q) {
+                        uint32_t m = r + half * 2u + q;
+                        if (m >= rows) break;
+                        HVX_Vector a = Q6_Vsf_equals_Vw(q ? Q6_V_hi_W(words) : Q6_V_lo_W(words));
+                        HVX_Vector f = Q6_V_vsplat_R(x1e_f32_to_u32(rs[m] * scale));
+                        HVX_Vector ac = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, col));
+                        HVX_Vector val = Q6_Vqf32_vmpy_VsfVsf(ac, f);
+                        HVX_Vector packed = Q6_Vh_vdeal_Vh(qf32_even_odd_to_f16(val, val));
+                        __builtin_memcpy(dst + (size_t)(start + m) * N + n, &packed, 64u);
                     }
                 }
-            }
-        }
-    }
-}
-
-/* Unpack W8A8 :sm output top 32 rows (rg=0..7) per 4096B block -> FP16 */
-static inline void x1e_w8a8_unpack_hilo_to_f16(const uint8_t *vtcm_out, __fp16 *dst_f16,
-                                               uint32_t m_start, uint32_t m_cur,
-                                               const float *row_scale, const float *col_scale,
-                                               const __fp16 *bias, uint32_t shift_p,
-                                               uint32_t N, uint32_t act) {
-    const uint32_t n_r32 = (m_cur + 31u) >> 5;
-    const uint32_t n_nt  = (N + 31u) >> 5;
-    const int32_t scale_i = (1 << shift_p);
-
-    for (uint32_t r32 = 0u; r32 < n_r32; ++r32) {
-        for (uint32_t nt = 0u; nt < n_nt; ++nt) {
-            const uint8_t *p_hi = vtcm_out + ((size_t)r32 * n_nt + nt) * 4096u;
-            const uint8_t *p_lo = p_hi + 2048u;
-            for (uint32_t rg = 0u; rg < 8u; ++rg) {
-                const uint8_t *vh = p_hi + rg * 128u;
-                const uint8_t *vl = p_lo + rg * 128u;
-                for (uint32_t q = 0u; q < 4u; ++q) {
-                    const uint32_t r_local = r32 * 32u + rg * 4u + q;
-                    if (r_local >= m_cur) break;
-                    const uint32_t r = m_start + r_local;
-                    const float rs = row_scale ? row_scale[r_local] : 1.0f;
-                    __fp16 *dr = dst_f16 + (size_t)r * N + nt * 32u;
-                    const uint32_t c_lim = (N - nt * 32u >= 32u) ? 32u : (N - nt * 32u);
-                    for (uint32_t c = 0u; c < c_lim; ++c) {
-                        uint8_t hb = vh[c * 4u + q] ^ 0x80u;
-                        uint8_t lb = vl[c * 4u + q];
-                        int16_t s16 = (int16_t)(((uint16_t)hb << 8) | (uint16_t)lb);
-                        int32_t acc_approx = (int32_t)s16 * scale_i;
-                        float cs = col_scale ? col_scale[nt * 32u + c] : 1.0f;
-                        float val = (float)acc_approx * rs * cs;
-                        if (bias) val += (float)bias[nt * 32u + c];
-                        if (act != X1E_NPU_ACT_NONE) val = x1e_apply_act(val, act);
-                        dr[c] = (__fp16)val;
+            } else {
+                for (uint32_t j = 0; j < 4u && r + j < rows; ++j) {
+                    for (uint32_t c = 0; c < cols; ++c) {
+                        uint32_t i = j * 32u + c;
+                        int32_t acc = ((int32_t)hi[i] * 256 + lo[i]) - 32768;
+                        float v = (float)acc * scale * rs[r+j] * (cs ? cs[n+c] : 1.0f);
+                        if (bias) v += (float)bias[n+c];
+                        if (act != X1E_NPU_ACT_NONE) v = x1e_apply_act(v, act);
+                        dst[(size_t)(start + r + j) * N + n + c] = (__fp16)v;
                     }
                 }
             }

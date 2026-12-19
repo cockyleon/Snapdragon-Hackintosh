@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "X1ECdspAbi.h"
+#include "X1ECdspCtrlSlots.h"
 #include "X1ECdspSmmu.h"
 
 class X1ECdspNpu : public IOService {
@@ -31,9 +32,10 @@ class X1ECdspUserClient : public IOUserClient {
     OSDeclareDefaultStructors(X1ECdspUserClient)
 public:
     static constexpr uint32_t kMaxClientBufs = 256u;
-    static constexpr uint32_t kCtrlSlotCount = 8u;
+    static constexpr uint32_t kCtrlSlotCount = X1ECdspCtrlSlots::count;
     static constexpr uint32_t kCtrlSlotBytes = 128u * 1024u;
-    static constexpr uint32_t kCtrlDmaBytes  = kCtrlSlotCount * kCtrlSlotBytes;
+    // One private slot for INIT_RELEASE even when every RPC slot is in use.
+    static constexpr uint32_t kCtrlDmaBytes  = (kCtrlSlotCount + 1u) * kCtrlSlotBytes;
 
     struct ClientBuf {
         bool                 inUse;
@@ -79,7 +81,7 @@ private:
 
     void cleanupClient();
     int acquireCtrlSlot(uint8_t **outVa, uint64_t *outIova);
-    void releaseCtrlSlot(int slotIdx);
+    void releaseCtrlSlot(int slotIdx, bool interrupted = false);
     ClientBuf *allocBufSlotLocked();
     ClientBuf *findBufLocked(uint32_t bufId);
     ClientBuf *findBufByTokenLocked(uint32_t token);
@@ -91,7 +93,7 @@ private:
     uint32_t               fNextBufId    = 1u;
     uint32_t               fNextCpuToken = 0x4E500001u;
     uint64_t               fMappedBytes  = 0ULL;
-    uint32_t               fCtrlSlotMask = 0u;
+    X1ECdspCtrlSlots       fCtrlSlots{};
 
     x1e_cdsp_smmu::CdspSmmuContext fSmmu{};
     IOBufferMemoryDescriptor *fCtrlMd    = nullptr;
