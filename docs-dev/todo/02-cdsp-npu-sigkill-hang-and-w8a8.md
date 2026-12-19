@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: macos-v10j-idle-rpc-timeout
+status: deferred-pending-upstream-npu-baseline
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -185,3 +185,5 @@ bash tools/cdsp-npu/verify-w8a8.sh
 - **推断**　4 B ECHO 不执行 `qurt_hvx_get_units()` 或 cycles 读取，仍可复现，因此应优先检查约 500 ms 的会话空闲/恢复边界（GLINK 前台唤醒、DSP 电源/时钟空闲恢复与监听通路），而非首先假定 W8A8 解包仍有错误。驱动的无限监听每 200 ms 重新登记等待，本轮实测 450/490 ms 可通过，并不证明 200 ms 等待本身为根因。尚未确认由哪一层中止响应。建议在下轮 KC/固件日志中记录最后一次 foreground invoke、GLINK RX/TX、DSP 唤醒及监听返回时刻。
 - **后续验收**　按 v10j 交接的阶段失败停止条件，本轮没有进入 `--kill-only`、W8A8 标量/HVX/1024³ 或完整计算基准，未对这些修复作出实机结论。下一轮可在官方 `--idle-only` 中把 15 秒等待临时缩短至 490/500 ms 并对照 4 B ECHO，以加速定位，再恢复 15 秒验收标准。
 - **上游代码核对（17:03）**　远端 `sqlsec/main` 仍为 `5057ceb`。上游 `5ccaedf` 的 NPU/GLINK 路径在 `dev` 尚未合入（见 T03）：新增 IPCC IRQ 唤醒、硬件一致性和 RPC/daemon 改造；上游 `f1ea160` 已实测 Live Text 与 Metal NPU 协同，`5057ceb` 记录延迟启动后 3/3 次成功。建议优先以这套已实测的上游链路为基线，比较/移植必要驱动改动，再保留本 fork 的 apps_mem、W8A8 与资源回收修复。上游仍使用 `next2=2500 ms`，基准仍是阻塞式 `waitpid`，也未提供相同 500 ms 空闲、SIGKILL 或 W8A8 精度复测结果，故不能直接宣告本任务三个专项均已经通过。
+
+- **后续方向**　根据用户决定，优先直接复现上游已实测的 NPU/Metal 组合（T03）；暂缓对 v10j 继续叠加专项修复，待上游实际 NPU 负载跑通后再决定 T02 的专项处理。

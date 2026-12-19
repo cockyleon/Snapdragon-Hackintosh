@@ -30,7 +30,7 @@
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
 | **P1** | `T01` | NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | macOS 专项 9/9 + 扩展 5/5 通过，待 golden / 同条件性能比对 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 | **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ❌ 本轮仅 Data 卷 | v10j 实机复现约 500 ms 空闲后 RPC 超时，正常回收通过；SIGKILL / W8A8 待验 | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
-| **P2** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | 视模块而定 | 待按专题选择性合入 | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
+| **P1** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | 视模块而定 | 直接复用上游 5057ceb 独立实机基线；Mac runtime/Metal 已构建签名，待 Linux KC/DSP 与部署 | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
 | **P2** | `T04` | 802.1X 企业网定向快切耗时补测与杂项清理 | macOS | ❌ 无 | 待企业网环境实测 | [04-wifi-8021x-fast-switch-retest.md](todo/04-wifi-8021x-fast-switch-retest.md) |
 
 ---
