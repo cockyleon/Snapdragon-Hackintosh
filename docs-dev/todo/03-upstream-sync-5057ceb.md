@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: macos-npud-exit-pass-metal-reentry-bundle-retest
+status: macos-metal-reentry-bundle-pass-ready-for-decision
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -13,7 +13,7 @@ files_touched:
   - tools/stage1-kc/native-gpu/NativeAdrenoABI.h
   - tools/cdsp-npu/*
   - tools/perf-suite/gpu_microbench.mm
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
 # T03：上游 `sqlsec/Snapdragon-Hackintosh`（`b7eb8dd..5057ceb`）同步评估与合入计划
@@ -279,3 +279,23 @@ sudo bash start.sh
 对独立 5057ceb 源码执行 git apply --check 已通过。复用同版 Rust 与 Mesa 静态库，本机已重建 arm64e 插件并通过 codesign --verify --strict。候选在 build/upstream-npu-5057ceb/metal-reentry/NativeAdrenoMetalV2.bundle，主程序 SHA-256 为 55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb。系统仍使用原版。完整候选尚待实际装载验证，暂不全局启用卸载。
 
 [回归程序](03-metal-npu-regression.m)使用 clang -O2 -fobjc-arc 并链接 Foundation、Metal、MetalPerformanceShadersGraph。候选装载后，在 npud 已就绪时，仅对测试进程设置 X1E_NPU_DAEMON=1、NM_V2_NPU_OFFLOAD=1、NM_V2_NPU_VERIFY=1、X1E_NPU_OFFLOAD_STATS=1。同步设 TEST_SYNC=1，异步须取消该变量。分别传入参数 32 64 6 和 32 256 24，限制单进程运行时间，核对每轮 errors=0、路由日志、实际 graph 增量和缓冲回收。T02 强制终止及 W8A8 仍未验证。
+
+## 13. 2026-12-20 完整候选 Metal 插件真机回归（`55652b94` / 未替换系统文件）
+
+**结论（实测）**　在未改动 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（原版 `130716d5...` 保持不变）的前提下，通过 `sandbox-exec` 屏蔽系统原版读取并由测试进程显式加载候选插件 `build/upstream-npu-5057ceb/metal-reentry/NativeAdrenoMetalV2.bundle`（主程序 SHA-256 `55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb`，`codesign --verify --strict` 通过），复用同次开机（`23:42:11`）已就绪的 CDSP PAS（`stage=11`）启动唯一临时 `x1e-npud`，完成同步、异步、回调、交替调用与像素回归，全部通过；`npud` 正常退出并干净回收资源。
+
+- **隔离加载校验（实测）**　全部 35 次测试进程（24 次主回归 + 7 次扩展边界 + 4 次像素回归）在入口与退出均校验 dyld 已加载镜像列表，确认仅加载候选插件（`imgs=2`、`queue image verified`、无 Objective-C 重名类警告）。
+- **像素回归（实测）**　默认采样与 4× MSAA（`NATIVE_METAL_SINGLE_SAMPLE=0`）各在 `NM_V2_NPU_OFFLOAD=0/1` 下复跑 21 项像素测试，4 组均与原版基线 **21/21 逐字节一致**（共 84/84，未使用独立 M1 参考图）。
+- **MPSGraph 主回归（实测，24 进程 × 8 轮 = 192 轮，0 死锁、0 误差）**：
+  - `offload=0` 基线（sync/async × 6/24 层共 4 进程）：均 `rc=0`、8/8 `errors=0`、`exec_graph` 增量 `0`。
+  - `offload=1` 6 层（32×32×64，sync 5 进程 + async 5 进程）：10 进程均 `rc=0`、8/8 `errors=0`、`VERIFY -> PASS`（`cos=1.000000 max_abs=0 nan=0`）；sync 1/5 路由 NPU、4/5 路由 GPU（`gpu_warm` 中位 `0.60 ms`、`npu_warm` `0.68 ms`）；async 0/5 路由 NPU、5/5 路由 GPU（`0.49 ms` vs `0.69 ms`）。
+  - `offload=1` 24 层（32×32×256，sync 5 进程 + async 5 进程）：10 进程均 `rc=0`、8/8 `errors=0`、`VERIFY -> PASS`；sync **4/5 路由 NPU**（1.70×–1.75×，7 次 NPU graph/进程，`gpu_warm` 中位 `6.11 ms` vs `npu_warm` `3.51 ms`）、1/5 路由 GPU（0.98×，2 次 graph）；async **4/5 路由 NPU**（1.69×–3.32×，7 次 graph/进程，`6.08 ms` vs `3.47 ms`）、1/5 路由 GPU（0.95×，2 次 graph）。
+- **MPSGraph 扩展边界（实测，7 进程 × 8 轮 = 56 轮，0 死锁、0 误差）**：
+  - 异步回调（`waitUntilCompleted=NO` + `completionHandler`，6 层 `offload=1` 及 24 层 `offload=0/1`）：3 进程均 `rc=0`、8/8 回调触发、8/8 `errors=0`、`exec_graph` 增量 `0`（符合 `X1EMpsGraphNpuCompiler.hpp` 对非等待/回调描述符回退 GPU 的设计）。
+  - 同图同步/异步交替（`ALTERNATE=1`，偶轮 sync / 奇轮 async）：6 层（`offload=1`）路由 GPU（0.77×，2 次 graph）；24 层（`offload=1`，2 进程）**2/2 路由 NPU**（1.72×–1.73×，各 7 次 graph，`gpu_warm` 中位 `5.94 ms` vs `npu_warm` `3.44 ms`），证明线程局部 `SyncGraphScope` 在连续交替调用间正确恢复。
+  - `runWithMTLCommandQueue:feeds:targetTensors:targetOperations:`（24 层 `offload=1`）：`rc=0`、8/8 `errors=0`、无死锁（直通 hook，`mpsgraph_seen=16`、`exec_graph` 增量 `0`）。
+- **守护进程计量与退出回收（实测）**　同一 `x1e-npud`（运行 `352 s`）累计处理 97 次客户端连接、**101 次 NPU `exec_graph`**（`graph` 85 次、`extra` 16 次），`total_invoke_errs=0`、`active_bufs=0`，延迟 `p50=1.878 ms / p95=3.187 ms / max=3.839 ms`。发送 `SIGTERM` 后 **`124.13 ms`** 以退出码 `0` 退出；`/var/run/x1e-npud.sock` 已清除，`debug.x1e_cdsp_stats` 回到 `activeNpu=0 cbMask=0x1 invErr=0`，`ioreg -r -c X1ECdspUserClient -l` 为空，`irq`/`coherent` 已复归 `0`，`com.apple.aned` 正常运行，VPU 保持 `st=20 err=0 sysErr=0`，全程未重启。
+
+### 当前待决策项（供下一阶段选择）
+1. **是否安装/部署候选 Metal 插件并开启 NPU 日常服务**：候选 ABI v2 内核、DSP、Live Text（38/38）、`npud` 正常退出与 Metal NPU 完整插件回归均已通过；目前系统仍保留原版 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`、原生 Apple ANE 服务且未启用 NPU 自启，待用户确认是否替换插件、启用 `boot.sh` / `manage-boot.sh` 自启或切换 ANE 服务。
+2. **源码合并与 T02 专项**：待决定是否将 `t03/5057ceb-isc-480k` + `apps_mem` ABI v2 + `03-metal-npu-reentry.patch` 正式回迁 `dev`，以及是否继续在 ABI v2 基线上复测 T02 的 `SIGKILL` 与 `HMX_GEMM_W8A8` 精度/吞吐。
