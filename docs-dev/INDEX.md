@@ -3,7 +3,7 @@
 > **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `25.5.0`）  
 > **当前分支**：`cockyleon/Snapdragon-Hackintosh` `dev`  
 > **上游参考**：`sqlsec/Snapdragon-Hackintosh` `main`（全量基线 `b7eb8dd`，截至 2026-12-19 上游最新 `5057ceb`）  
-> **最后更新**：2026-12-19
+> **最后更新**：2026-12-20
 
 本目录将所有**待办、长线暂缓、已完成模块与历史归档**按“一任务一文件”拆分，便于多 Agent 并行读取、独立认领和按任务回写，无需加载数百 KB 的单文件历史日志。
 
@@ -29,8 +29,8 @@
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
 | **P1** | `T01` | NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | macOS 专项 9/9 + 扩展 5/5 通过，待 golden / 同条件性能比对 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
-| **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ❌ 本轮仅 Data 卷 | v10j 实机复现约 500 ms 空闲后 RPC 超时，正常回收通过；SIGKILL / W8A8 待验 | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
-| **P1** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | 视模块而定 | 5057ceb 480 KiB 候选首启、VPU、Metal 和 CDSP 通过；User PD module_open 被 apps_mem 不支持阻塞，独立 ABI v2 / RPC / 4 KiB 候选已部署并回读，待 verify-v2 复验模块、HMX 和 Live Text | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
+| **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ❌ 本轮仅 Data 卷 | 子任务 A 闭环：ABI v2 基线 `irq=1/coherent=1` 下 `SIGKILL`（2.05 s）与直连 15 s 空闲（`idle_rc=0`）均通过；子任务 B（W8A8 + Method 8 长度校验）留待 Linux 回迁合并后复验 | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
+| **P1** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | 视模块而定 | macOS NPU 全栈验收通过（冷启自启 + 正式 Metal `55652b94` 24 层 1.76× + 全局 `x1e-aned` 实况文本 6/6）；临时上游 KC/启动项缺 `dev` Wi-Fi 补丁、放行 `dasd` 与 GPU `preempt=1`/`xring_sync`（致重启 Wi-Fi 需开关、软件更新卡死、Antigravity 闪烁），待 Linux 侧将 `69c2099` + 重入补丁 + Method 8 校验合回 `dev` 并重链统一 KC 一次性收口 | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
 | **P2** | `T04` | 802.1X 企业网定向快切耗时补测与杂项清理 | macOS | ❌ 无 | 待企业网环境实测 | [04-wifi-8021x-fast-switch-retest.md](todo/04-wifi-8021x-fast-switch-retest.md) |
 
 ---

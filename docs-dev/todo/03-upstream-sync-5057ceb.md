@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: apps-mem-v2-deployed-awaiting-macos
+status: cold-boot-autostart-metal-aned-all-verified-pending-linux-merge
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -13,7 +13,7 @@ files_touched:
   - tools/stage1-kc/native-gpu/NativeAdrenoABI.h
   - tools/cdsp-npu/*
   - tools/perf-suite/gpu_microbench.mm
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
 # T03：上游 `sqlsec/Snapdragon-Hackintosh`（`b7eb8dd..5057ceb`）同步评估与合入计划
@@ -184,7 +184,7 @@ session_closed
 - **实测与源码核对**　候选缺少 `debug.x1e_gpu_xring_sync` sysctl，而 fork 中存在；候选 CPU gov setter 只接受 0…3，fork 的 4（schedutil+TSENS）未移植。HUD 档位匹配本身不依赖 CPU gov 或 xring_sync，但所有五个档位均要求 `preempt=1`，因此当前必显示「自定」；直接选档仅能写入当前驱动确有的 sysctl，旧 HUD 忽略 apply 的失败结果。旧 fork 已有 preempt=3 下 Electron 闪烁实测记录。
 - **推断 / 下轮**　NPU 复验候选若需保持用户原先的日常性能/温控体验，需复核或移植原 fork 的 GPU/CPU 调频默认值、gov=4、跨环同步及相关驱动实现，并与上游 ABI 兼容；只重写启动参数无法恢复缺失的内核功能。本次为只读排查，实时参数、HUD 偏好及 ESP 均未修改。
 
-- **用户决定（2026-12-19）**　暂时接受上游原生 GPU/CPU 默认性能配置，X1EHud 显示「自定」也暂不处理。NPU 后续修复继续维持这套性能参数；fork 的静音均衡 / 流畅均衡、`gov=4` 和 GPU 跨环同步保留上述差异及历史实测，待用户对功耗、噪音、流畅度或其他体验不满意并提出恢复时，再按需复核和恢复。当前不安排性能档位迁移或调整。
+- **用户决定（2026-12-19，已于 2026-12-20 变更为恢复）**　12 月 19 日曾暂时接受上游原生 GPU/CPU 默认性能配置（`preempt=3`）；**2026-12-20 实机复现 Antigravity（Electron 应用）再次闪烁**，用户明确要求恢复 `dev` 的零闪烁 GPU/CPU 调频配置（`preempt=1`、`debug.x1e_gpu_xring_sync`、静音均衡/流畅均衡默认档位、`gov=4` 及 `X1EHud` 档位完整匹配）。已更新至第 14 节 Linux 侧统一 `dev` KC 合并清单。
 
 
 ## 8. 2026-12-19 第二十轮 Linux 复核与独立候选（未部署）
@@ -218,3 +218,133 @@ sudo bash start.sh
 ```
 
 脚本检查签名与内容，等待 60 秒并二次确认 VPU，就绪后只尝试一次 PAS。先用独立 User PD 打开并关闭模块，确认 apps_mem、映射、解映射和回收，要求 activeNpu=0、cbMask=0x1 且无调用错误、超时，随后才在前台启动唯一 npud。另开终端执行 `/usr/local/bin/x1e-ane-stat`，核对 online、hmx=1、vtcm=8192。失败保留首次报错、Module log 路径及 stats，本次启动不要重复写 PAS 或再跑旧脚本。如黑屏或复位，下一次直接进 Linux 取 iSC 日志。回退需配套恢复上轮 KC、ADT、库和两份 DSP，不得单换内核。此轮未重启，未验证 HMX、空闲恢复或实况文本。
+
+
+## 10. 2026-12-19 第二十轮 macOS 实机验收（ABI v2 / `69c2099`）
+
+**结论（实测）**　上轮 `apps_mem` 加载故障已消除，NPU HMX 和 graph 空闲恢复均通过。第 10 节记录初测。第 11 节复核发现原图缺失像素，完整样张识别通过；退出异常已在 macOS 管理员启动环境复现信号屏蔽，仍待受控退出实测。
+
+| 项目 | 实机结果 |
+| --- | --- |
+| 26C60 启动 / VPU | 23:18:11 启动，Darwin 27.3.0，至 23:31 未重启；VPU 一直 `st=20 err=0 sysErr=0`。 |
+| 完整性 / 签名 | verify-v2 8/8 SHA-256 通过，4 项安装的 host 可执行/库逐字节匹配且签名通过；两份 DSP 模块摘要匹配；module-check 与 Metal 签名通过。DSP 两个 LOAD 的 `p_align=0x1000`，RX/RW 不重叠。 |
+| CDSP / IRQ / coherent | 单次 PAS 启动 `readyMs=53`，`stage=11 glinkUp=1 rootPdStage=5 class=OK`；IRQ、coherent 均成功。 |
+| 独立 User PD | `get_info rc=0 abi=2 ready=1 glink=1`；`apps_mem` open 返回 0；2 次 map（0x1000 / 0x3f000）及 2 次 unmap 均 `kr=0 dsp=0`；`module_open rc=0 handle=32154416`，`module_close rc=0`、`session_closed`；回收后 `tx=31 rx=30 invOk=30 invErr=0 invTo=0 activeNpu=0 cbMask=0x1`。 |
+| HMX / npud | 单一进程 READY，arch=0x73、HVX=1024、HMX flags=0x3、hmx=1、1400 MHz、VTCM=8192 KB。 |
+| NPU graph | 强制 daemon 路径 64×64 FP16 GEMM，分别等待 0/500/1000/15000 ms 后执行，4 次均 rc=0、4096/4096 元素正确、max_err=0；主机端耗时 0.246/0.263/0.249/0.796 ms。daemon `exec_graph=4 err=0 activeBufs=0`。此前 500 ms 后超时在此候选此负载未复现。 |
+| Live Text | **原图残缺，本次精度判定作废。** 首次切换 ANE 服务后返回 No text，mediaanalysisd 有 XPC 4099、E5RT compile 11；依上游手册一次 kickstart 后识别返回 rc=0、11957.108 ms，但六行明文仅输出两行残缺文本（`A103`、`才电脑和充电器`）。实际 `exec_graph` 4→10、prepack 0→20、x1e-aned invokes=26 errs=0、bridge compile_ok=7 eval_ok=5 eval_err=0。 |
+| npud 正常退出 | **未通过。** 临时 ANE 服务退出后向同一 daemon 发送 SIGTERM，等待 25 秒未退出；再采样并发送 SIGINT，等待 15 秒仍在线。未强杀。 |
+
+### Live Text 诊断及下一轮复现
+
+- **实测**　首次 mediaanalysisd 沿用已失效旧 Apple ANE XPC 连接；重启 gui mediaanalysisd 后 x1e-aned 收到请求，NPU 确有 graph 增量，不能将识别缺字归为未调用 NPU。上游样张明文 6 行、Apple 原生独立基准上一轮不可用；本轮按同一个样张及明文判断准确性，未运行正式 30 次计时。
+- **实测**　gate `x1e_fd27f07bc736f581` 为 `DEMOTED_CPU`，cos=0.9924220，mismatch out=5 idx=57883 max_abs=0.010826 rel_l2=0.149319 norm_ratio=0.9076。识别 Espresso `esp_38ca3eabefa0ecea#w250` 为 `PROBING`，pass_cnt=1，cos=0.9999996、max_abs=0.01172、rel_l2=0.00098、copyB=0；两个 `main_ane_384` gate 为 PROBING（pass_cnt=2/1，cos=0.9999999）。未观察到相应 `PROMOTED_NPU`。相关 gate 状态保存在本机 `/var/db/x1e-ane/gate_status.tsv`。
+- **推断 / 待验**　先以同一图像核对检测组件、CPU 回退路径的正确性及各模型 gate，与上游对应模型的输入/输出约定做对照；再定位缺行与错字。不得仅凭 graph 增量或高余弦认定整图识别通过，勿降低精度门限掩盖问题。此前 Apple 原生服务也不能提供可信基准，因此尚未证明缺字直接由 ABI v2 或某个 gate 引发。
+
+### 退出异常和最终系统状态
+
+- **实测**　回退脚本第一次在 `bootout` 后立即 `print` 时 x1e-aned 尚在退出，二次核对已卸载后回退成功。Apple `com.apple.aned`、`com.apple.aneuserd` 均已恢复启用并运行，临时 `/Library/LaunchDaemons/com.x1e.aned.plist` 已删除；无 npud 自动启动作业。媒体分析服务已重新启动。gate/诊断记录留在本机。
+- **实测**　npud 发送 SIGTERM 后仍在线，2 秒 sample 中主线程在 `poll`（1731/1732 样本），DSP worker 在 `__psynch_cvwait`，UserPD listener 在 `userpd_listener_main → invoke_direct_raw → IOConnectCallStructMethod → mach_msg2_trap`（1732/1732）。随后的 SIGINT 亦未退出；`ps -M` 显示 listener 线程 U。此时 `activeNpu=0 cbMask=0x3 activeBufs=0`，`invErr=0`，PAS 仍 OK；`invTo` 周期增加与上游 libcdsprpc 的 2500 ms listener idle poll 注释和当前计数速率相符，4 次 graph 无调用超时。未证实 SIGTERM/SIGINT 的具体投递障碍。投递诊断见第 11 节。
+- **实测**　最终同一 npud 进程仍在线，为保护未退出的 listener，当前开机周期 IRQ / coherent 保持 1。未重复 PAS、未 SIGKILL、未强制重启。系统启动时间未变，VPU Ready，GPU preempt=3、CPU gov=3 符合此前用户决定。下一轮在干净启动验证 graceful shutdown。Metal NPU 协同及 T02 SIGKILL / W8A8 仍待测。
+
+
+## 11. 2026-12-19 同次开机复核（更正第 10 节）
+
+**实测结论**　同一 ABI v2 内核、DSP、npud 和识别程序下，补齐样张像素后六行均正确，38 次重复识别逐字节一致。旧样张漏行的直接原因是输入损坏。退出信号在本机测试启动环境会被屏蔽。优先在 macOS 修正测试启动方式并复验退出。
+
+### 样张及识别结果
+
+- **实测**　原 PNG（SHA-256 `cbf79e424593a793750a231ed4f697085d54043121e2755aa0c740441ee3fe44`）前四行每行抽样 17,000 个像素全部透明，末两行斜向缺损。用原 `live-text --sample` 的 NSImage.lockFocus 路径再生成三次，三份均有大片透明区域。具体图形管线故障点待查。
+- **实测**　用不透明 sRGB 位图 CGContext 重绘，保持 2800×1520、相同明文、坐标、字号及比例，目视确认六行完整。新图 SHA-256 `e7d2878272fa8afb627ae5b5aac92d47e7d438c8028b681a8fd887a16bd4fbb1`。原 Apple 服务对完整图返回 No text。临时启用 x1e-aned 并刷新 mediaanalysisd 后，首份转录逐行去除空白与六行明文完全一致。参考转录 SHA-256 `d277133875187c202a0e352f7e09b1efce18ff823a424d24d977f65d739bdbb2`。之后同一服务再次依次读旧图和新图，分别逐字节复现原两段残文和完整六行。
+- **实测**　上游 measure.py live 用复核后的转录作重复性参考。3 次预热、30 次热态、5 次新进程全部通过逐字节比较。热态中位 1167.28 ms、p95 1224.29 ms，新进程中位 1421.45 ms。期间同一 npud 的 exec_graph 从 14 增至 166，调用错误 0。4 条 gate 进入 PROMOTED_NPU，包括 Espresso w450；原先 DEMOTED_CPU 的模型仍有 CPU 回退。结果适用于本张图及混合执行路径，未采用 Apple 独立基准。
+
+### 退出信号
+
+- **实测**　同一信号探针在普通 shell 中 mask=0，SIGTERM 直接进入 handler。通过本次测试所用的 osascript 管理员方式启动 bash，再用后台子进程及 bash exec 两条路径，均继承 `mask=0xfbf6e027`，SIGINT、SIGTERM 被屏蔽。注册 handler 后发 SIGTERM 得 `handled=0 pending=0x4000`，只解除这两个信号的屏蔽后立即 `handled=15`。
+- **源码及推断**　实际 npud 的 caught=0x4002，两个 handler 已注册。5057ceb 的 main 注册 handler 后直接创建工作线程，没有显式解除这两个信号的屏蔽。Darwin extern_proc.p_sigmask 已废弃，ps 显示 0 无法排除此因。启动环境可以解释主线程持续 poll，当前进程的实际线程掩码未直接测量。下一次从干净启动在普通终端按第 9 节启动，或在创建线程前用 pthread_sigmask(SIG_UNBLOCK) 只解除 SIGINT/SIGTERM，核对 TERM 后进程、socket 和 cbMask 的回收情况。
+- **收尾实测**　仅复用原 npud，PAS 未重试。回退时等待临时服务真正卸载再恢复，两个 Apple 服务及 mediaanalysisd 均运行，临时 plist 已移除。npud 仍在线，activeBufs=0，IRQ/coherent 仍为 1。未强杀、未重启。
+
+## 12. 2026-12-19 冷启动复验与 Metal 同步调用死锁（69c2099）
+
+**实测**　macOS 27.3（26C60）干净启动，ABI v2 候选文件校验通过。PAS 仅启动一次，readyMs=54，stage=11，rootPdStage=5。VPU st=20、err=0、sysErr=0。apps_mem 映射和释放两次通过。HMX 1400 MHz，VTCM 8192 KiB。
+
+- **退出**　在管理员启动器中于 Popen 前对 SIGINT、SIGTERM 执行 pthread_sigmask(SIG_UNBLOCK)，启动后还原父进程掩码。原 npud 二进制运行 250 秒，收到 SIGTERM 后 122.65 ms 以 0 退出。退出前 active_bufs=0，共 227 次调用，其中 207 次 graph、20 次 prepack，调用错误为 0。退出后 socket 消失，activeNpu=0，cbMask 从 0x3 回到 0x1。已把 IRQ 和 coherent 恢复为 0。此结果验证了启动器修正，未改动 Linux 内核或 DSP。
+- **Live Text**　使用第 11 节完整六行样张与参考转录。3 次预热、30 次热态、5 次新进程合计 38/38 逐字节一致。热态中位 1126.27 ms、p95 1208.19 ms，新进程中位 1366.06 ms。增加 152 次 graph、20 次 prepack，仍有 CPU 回退。已恢复 Apple aned、aneuserd 和 mediaanalysisd，临时 plist 已移除，未设置自启。
+- **Metal 原版**　仅在测试进程启用 NM_V2_NPU_OFFLOAD。默认和 4× MSAA 两组开关对照各 21/21 像素零差异，未使用独立 M1 参考图。32×32×64 六层 1×1 卷积在 GPU 上同步运行 8/8 通过，启用卸载后同步首轮卡住，npud 的 graph 计数未增加。直接调用异步接口并等待完成可运行，32×32×256 二十四层用例可选中 NPU。GPU reset=0。
+- **定位**　原版插件 446/446 采样及隔离原版 445/445 采样均显示同步 hook 调用系统实现，系统在同一线程进入异步 hook 并阻塞于 mutex::lock。对照 5057ceb 的 X1EMpsGraphNpuCompiler.hpp，try_run_mpsgraph_npu 持有 rec->mu 时调用 origCall，重入后再次请求同一把锁。终止卡住的测试客户端后缓冲已回收。
+- **隔离验证**　[补丁](03-metal-npu-reentry.patch)仅针对 5057ceb 的 X1ENpuOffload.hpp，用线程局部作用域保存同步图。相同线程、相同图重入异步入口时直接调用原始异步实现。隔离进程内关闭已安装插件的卸载，使用独立类名和开关加载测试代码。六层同步 8/8，验证后自动选 GPU。二十四层同步和异步各 3 个新进程，每进程 8 轮，共 48/48，每轮 262144 个元素与 CPU 期望逐一相等，全部六个进程自动选中 NPU。合计 56 轮，44 次 NPU graph。用例仅覆盖通道置换卷积及等待完成的异步调用。
+
+### 下一步（macOS）
+
+对独立 5057ceb 源码执行 git apply --check 已通过。复用同版 Rust 与 Mesa 静态库，本机已重建 arm64e 插件并通过 codesign --verify --strict。候选在 build/upstream-npu-5057ceb/metal-reentry/NativeAdrenoMetalV2.bundle，主程序 SHA-256 为 55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb。系统仍使用原版。完整候选尚待实际装载验证，暂不全局启用卸载。
+
+[回归程序](03-metal-npu-regression.m)使用 clang -O2 -fobjc-arc 并链接 Foundation、Metal、MetalPerformanceShadersGraph。候选装载后，在 npud 已就绪时，仅对测试进程设置 X1E_NPU_DAEMON=1、NM_V2_NPU_OFFLOAD=1、NM_V2_NPU_VERIFY=1、X1E_NPU_OFFLOAD_STATS=1。同步设 TEST_SYNC=1，异步须取消该变量。分别传入参数 32 64 6 和 32 256 24，限制单进程运行时间，核对每轮 errors=0、路由日志、实际 graph 增量和缓冲回收。T02 强制终止及 W8A8 仍未验证。
+
+## 13. 2026-12-20 完整候选 Metal 插件真机回归（`55652b94` / 未替换系统文件）
+
+**结论（实测）**　在未改动 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（原版 `130716d5...` 保持不变）的前提下，通过 `sandbox-exec` 屏蔽系统原版读取并由测试进程显式加载候选插件 `build/upstream-npu-5057ceb/metal-reentry/NativeAdrenoMetalV2.bundle`（主程序 SHA-256 `55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb`，`codesign --verify --strict` 通过），复用同次开机（`23:42:11`）已就绪的 CDSP PAS（`stage=11`）启动唯一临时 `x1e-npud`，完成同步、异步、回调、交替调用与像素回归，全部通过；`npud` 正常退出并干净回收资源。
+
+- **隔离加载校验（实测）**　全部 35 次测试进程（24 次主回归 + 7 次扩展边界 + 4 次像素回归）在入口与退出均校验 dyld 已加载镜像列表，确认仅加载候选插件（`imgs=2`、`queue image verified`、无 Objective-C 重名类警告）。
+- **像素回归（实测）**　默认采样与 4× MSAA（`NATIVE_METAL_SINGLE_SAMPLE=0`）各在 `NM_V2_NPU_OFFLOAD=0/1` 下复跑 21 项像素测试，4 组均与原版基线 **21/21 逐字节一致**（共 84/84，未使用独立 M1 参考图）。
+- **MPSGraph 主回归（实测，24 进程 × 8 轮 = 192 轮，0 死锁、0 误差）**：
+  - `offload=0` 基线（sync/async × 6/24 层共 4 进程）：均 `rc=0`、8/8 `errors=0`、`exec_graph` 增量 `0`。
+  - `offload=1` 6 层（32×32×64，sync 5 进程 + async 5 进程）：10 进程均 `rc=0`、8/8 `errors=0`、`VERIFY -> PASS`（`cos=1.000000 max_abs=0 nan=0`）；sync 1/5 路由 NPU、4/5 路由 GPU（`gpu_warm` 中位 `0.60 ms`、`npu_warm` `0.68 ms`）；async 0/5 路由 NPU、5/5 路由 GPU（`0.49 ms` vs `0.69 ms`）。
+  - `offload=1` 24 层（32×32×256，sync 5 进程 + async 5 进程）：10 进程均 `rc=0`、8/8 `errors=0`、`VERIFY -> PASS`；sync **4/5 路由 NPU**（1.70×–1.75×，7 次 NPU graph/进程，`gpu_warm` 中位 `6.11 ms` vs `npu_warm` `3.51 ms`）、1/5 路由 GPU（0.98×，2 次 graph）；async **4/5 路由 NPU**（1.69×–3.32×，7 次 graph/进程，`6.08 ms` vs `3.47 ms`）、1/5 路由 GPU（0.95×，2 次 graph）。
+- **MPSGraph 扩展边界（实测，7 进程 × 8 轮 = 56 轮，0 死锁、0 误差）**：
+  - 异步回调（`waitUntilCompleted=NO` + `completionHandler`，6 层 `offload=1` 及 24 层 `offload=0/1`）：3 进程均 `rc=0`、8/8 回调触发、8/8 `errors=0`、`exec_graph` 增量 `0`（符合 `X1EMpsGraphNpuCompiler.hpp` 对非等待/回调描述符回退 GPU 的设计）。
+  - 同图同步/异步交替（`ALTERNATE=1`，偶轮 sync / 奇轮 async）：6 层（`offload=1`）路由 GPU（0.77×，2 次 graph）；24 层（`offload=1`，2 进程）**2/2 路由 NPU**（1.72×–1.73×，各 7 次 graph，`gpu_warm` 中位 `5.94 ms` vs `npu_warm` `3.44 ms`），证明线程局部 `SyncGraphScope` 在连续交替调用间正确恢复。
+  - `runWithMTLCommandQueue:feeds:targetTensors:targetOperations:`（24 层 `offload=1`）：`rc=0`、8/8 `errors=0`、无死锁（直通 hook，`mpsgraph_seen=16`、`exec_graph` 增量 `0`）。
+- **守护进程计量与退出回收（实测）**　同一 `x1e-npud`（运行 `352 s`）累计处理 97 次客户端连接、**101 次 NPU `exec_graph`**（`graph` 85 次、`extra` 16 次），`total_invoke_errs=0`、`active_bufs=0`，延迟 `p50=1.878 ms / p95=3.187 ms / max=3.839 ms`。发送 `SIGTERM` 后 **`124.13 ms`** 以退出码 `0` 退出；`/var/run/x1e-npud.sock` 已清除，`debug.x1e_cdsp_stats` 回到 `activeNpu=0 cbMask=0x1 invErr=0`，`ioreg -r -c X1ECdspUserClient -l` 为空，`irq`/`coherent` 已复归 `0`，`com.apple.aned` 正常运行，VPU 保持 `st=20 err=0 sysErr=0`，全程未重启。
+
+### 当前待决策项（供下一阶段选择）
+1. **是否安装/部署候选 Metal 插件并开启 NPU 日常服务**：候选 ABI v2 内核、DSP、Live Text（38/38）、`npud` 正常退出与 Metal NPU 完整插件回归均已通过；目前系统仍保留原版 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`、原生 Apple ANE 服务且未启用 NPU 自启，待用户确认是否替换插件、启用 `boot.sh` / `manage-boot.sh` 自启或切换 ANE 服务。
+2. **源码合并与 T02 专项**：待决定是否将 `t03/5057ceb-isc-480k` + `apps_mem` ABI v2 + `03-metal-npu-reentry.patch` 正式回迁 `dev`，以及是否继续在 ABI v2 基线上复测 T02 的 `SIGKILL` 与 `HMX_GEMM_W8A8` 精度/吞吐。
+
+## 14. 2026-12-20 正式部署候选 Metal 插件、安装 NPU 开机守卫与 `dev` 渐进回迁
+
+按用户确认（同时推进部署、T02 复测与源码回迁），本轮在 macOS 侧完成：
+
+- **Metal 插件正式部署与原生装载验证（实测）**：
+  - 将原 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（`130716d5...`）备份至 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle.before-metal-reentry`（原有 `.before-t03` 保留不变）；
+  - 原子替换为候选 `55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb`（`root:wheel`，`codesign --verify --strict` 通过，`NativeAdrenoMetal.publish` 已刷新）；
+  - 不使用 `sandbox-exec` 或 `CANDIDATE` 直接运行原生回归：`dyld` 确认加载 `<78A6E86B-3097-3455-9DAE-D2D729490371> /Library/GPUBundles/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2`；`NM_V2_NPU_OFFLOAD=0` 同步 6 层 8/8 `errors=0`（热态 `0.342 ms`）；`NM_V2_NPU_OFFLOAD=1` 在 `x1e-npud` 离线时同步 24 层 8/8 `errors=0` 正常回退 GPU（热态 `5.699 ms`、无死锁）；默认与 4× MSAA 像素回归均 **21/21（合计 42/42）逐字节一致**。
+- **NPU 开机延后守卫安装（实测，下次重启生效）**：
+  - 从 `5057ceb` 安装 `/usr/local/libexec/x1e-cdsp-npu-boot.sh` 与 `/usr/local/libexec/x1e-npud-launch.sh`（`0:0:755`、`cmp` 逐字节校验）；
+  - 创建 `/Library/LaunchDaemons/org.x1e.cdsp-npu.plist`（`RunAtLoad=true`，无 KeepAlive，等待 60 s + WindowServer + VPU 就绪并二次复查后仅触发一次 PAS 并开启 `irq=1/coherent=1`）与 `/Library/LaunchDaemons/com.x1e.npud.plist`（`RunAtLoad=true`，`KeepAlive` 受 `!/private/var/db/x1e-npu-disabled` 保护），两者均通过 `plutil -lint` 与上游 `manage-boot.sh` schema 核验；
+  - 本次开机周期因 T02 压测阶段在 `coherent=0` 下耗尽了 GLINK RX intent，故未在当前周期加载上述两项任务，也暂未停用系统 `com.apple.aned`。**下次冷启动进入 macOS 约 65 秒后**：
+    1. 核对 `/usr/local/bin/x1e-ane-stat`（期望 `npud online hmx=1 vtcm=8192KB`）与 `sysctl debug.x1e_cdsp_irq debug.x1e_cdsp_coherent debug.x1e_cdsp_stats`；
+    2. 在 `x1e-npud` 在线后按需运行 `install-aned.sh` 正式切换系统级 `com.x1e.aned`（随时可用 `rollback-aned.sh` 或 `/private/var/db/x1e-ane-disabled` 停用），并用原生 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` 复核 `NM_V2_NPU_OFFLOAD=1` 同步 24 层路由 NPU。
+- **`dev` 源码回迁进度**：
+  - **已在 macOS 合入 `dev`（零冲突）**：`tools/cdsp-npu/boot.sh`、`tools/cdsp-npu/manage-boot.sh`、`tools/cdsp-npu/tests/test_boot.py`（已在 `dev` 跑通 `test_boot.py` 4/4 通过）。
+  - **待 Linux 侧完成原子合并并重链统一 `dev` KC（因已实测的 `t03/5057ceb-isc-480k` 提交 `69c2099` 位于 Linux 盘）**：
+    1. 在 Linux 侧以 `t03/5057ceb-isc-480k`（`69c2099`，含 `5057ceb` + 480 KiB iSC 保护 + `apps_mem` ABI v2 + Hexagon 4 KiB LOAD 对齐）与 `dev` 合并，**务必保留 `dev` 已毕业的全部非冲突内核驱动修复**，包括：
+       - **Wi-Fi / AWDL / 802.1X**：`34df2c3`（开机 `ENETDOWN (50)` 竞态修复：推迟首次 `nw_wifi_power(1)` 至 `st.channels > 0` 后 + `nw_mainline.c:ready()` 尊重 `radio.enabled` + `Ath12kWifi-control-toplevel.patch`）、`66c2676`（定向频点快连与 32×16 持久缓存）、`6d4cf84`（醒后幂等 `kPower` 与 W16 非阻塞通道表更新）、`4f9a05c`（默认 `awdl_dp_mode=0` 与 `wifip2pd` 开机竞态）、`85e6406`/`ba78bc0`/`217223b`（802.1X 企业网）；
+       - **GPU / CPU 零闪烁与调频（2026-12-20 用户确认必须恢复）**：保留 `dev` 的 GPU 零闪烁默认配置与驱动实现（`preempt=1` 淘汰导致 Electron/Antigravity 闪烁的 `preempt=3`、`debug.x1e_gpu_xring_sync` 跨环同步、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`、4 档平滑 DCVS + GMU Slumber 修复 `c2f02f6`/`f8bad14`/`6b61047`/`c8a446a`/`b785c48`）、CPU `schedutil+TSENS (gov=4)`，使菜单栏 `X1EHud` 5 档重新正常匹配而非显示「自定」；
+       - **其余已毕业模块**：`docs-dev/`、`X1EHud`、`dynamic_island.py`、`X1EEAN`/双 Bank NVRAM/iCloud、蓝牙 `X1EBtH4`、EC 风扇/电池/合盖、Audio/Camera 与 `91d38c1` 等；
+    2. 将 [03-metal-npu-reentry.patch](03-metal-npu-reentry.patch) 正式合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；
+    3. 同步合入 `dev` v10j 的 Method 8 长度校验（修复 `5057ceb` `npu_skel.c` `case 8u` 缺少 `pra[1..n_in].buf.nLen` 校验导致的越界读 `0x8000040d`）与 W8A8 修复（并按需评估叠加 `THREAD_ABORTSAFE` 毫秒级 SIGKILL 回收）；
+    4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py`，并基于合并后的 `dev` 重链一套统一 KC（同时兼具 NPU 全栈与 `dev` Wi-Fi 开机自动秒连等已毕业修复），**部署 ESP 时同步恢复 `dev` 的 `config/unixnu.toml` 启动项**（放行 `/usr/libexec/dasd`、恢复 `k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/PerfPowerServices`、`x1e-camera=3`、`bt_pcie_srs=1 bt-transport-override=1` 等）后推回 `origin/dev`。
+
+## 15. 2026-12-20 冷启动全自动拉起、正式插件 NPU 分流与全局 `x1e-aned` 验收
+
+**结论（实测）**　无人工干预冷启动进入 macOS 后，开机守卫自动拉起 CDSP + `x1e-npud`（52 ms、`irq=1`、`coherent=1`、`hmx=1`、`vtcm=8192KB`）；已正式安装的 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（`55652b94`）原生跑通同步/异步 24 层 NPU 分流；系统级 `com.x1e.aned` 已正式启用并通过实况文本 6/6 逐字节验证（热态约 `1.00 s`）。
+
+- **全自动冷启动（实测）**：`kern.boottime` `2026-12-20 00:37:12`，VPU `st=20 err=0 sysErr=0`；`/var/log/x1e-cdsp-npu-boot.log` 记录 `VPU ready, starting CDSP` → `transport ready`，CDSP `readyMs=52`、`stage=11 glinkUp=1 rootPdStage=5`、`irq=1`、`coherent=1`、`invErr=0`；`/var/log/x1e-npud.log` 记录 `[x1e-npud] READY pid=281 arch=0x73 hvx=1024 vtcm=8192KB hmx_flags=0x3 hmx_lock=0 mhz=1401`。
+- **正式 Metal 插件原生 NPU 分流（实测，无 `sandbox-exec`）**：`dyld` 直接加载 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（`<78A6E86B-...>`）：
+  - 同步 6 层：`VERIFY -> PASS`，`ROUTE -> GPU (0.97×)`，8/8 `errors=0`（2 次 NPU graph）；
+  - 同步 24 层：`VERIFY -> PASS (cos=1.000000, max_abs=0)`，`ROUTE -> NPU (1.76×, 5.93 ms → 3.37 ms)`，8/8 `errors=0`（7 次 NPU graph）；
+  - 异步 24 层：`VERIFY -> PASS`，`ROUTE -> NPU (1.68×, 5.86 ms → 3.49 ms)`，8/8 `errors=0`（7 次 NPU graph）；
+  - 合计 16 次 NPU `exec_graph`，`total_invoke_errs=0`、`active_bufs=0`。
+- **系统级 `com.x1e.aned` 启用与实况文本验收（实测）**：执行 `install-aned.sh` 切换 `com.x1e.aned` 并刷新 `mediaanalysisd`；使用完整 6 行样张（`e7d28782...`）对照参考文本（`d2771338...`）连测 5 次 + 复核 1 次共 **6/6 逐字节一致**（首轮 `2063.78 ms`，热态 **`996.52 / 1003.37 / 1037.41 / 990.23 ms`**，复核 `1262.81 ms`）；`x1e-aned` 累计 64 次调用零错误，`exec_graph` 16 → 40，`prepacks` 0 → 40，`ane_bridge` `eval_ok=24 eval_err=0`。
+- **备注（本周期尾声）**：后续 T02 临时探针漏设 `A_U8` 标志触发 `5057ceb` Method 8 缺长度校验越界读（`0x8000040d`，见 T02），致本开机周期内 `x1e-npud` 无法再建 User PD；Linux 合并时须连同 `dev` v10j 的 Method 8 长度校验一并带入。下一次正常重启即可全自动恢复 `org.x1e.cdsp-npu` + `com.x1e.npud` + `com.x1e.aned` 全栈在线。
+- **附记：当前临时 KC 下重启后 Wi-Fi 需开关一次才连（实测 + 源码对照）**：
+  - **实测**：本次重启 `en0` 于 `3.935 s` 注册、`48.138 s` 获取信道表，但至 `89 s` 均未自动连接（`airportd` 持续报 `ENOENT`）；`89.144 s` 手动关闭 Wi-Fi（`power set 0`）、`92.649 s` 重新开启（`power set 1`）后，`92.660 s` 立即扫网成功并连上 5 GHz Wi-Fi；当前 `debug.x1e_wifi_awdl_dp_mode=4`（已退回上游默认值）。
+  - **根因**：当前启动的 `69c2099` 是基于上游纯净 `5057ceb` 仅叠加 iSC 480 KiB 与 `apps_mem` ABI v2 的临时验证 KC，未包含 `dev` 已毕业的 Wi-Fi/AWDL/802.1X 补丁（`34df2c3` 开机 `ENETDOWN` 竞态修复、`66c2676` 定向快连、`6d4cf84` 醒后保活、`4f9a05c` `awdl_dp_mode=0`、`85e6406`/`217223b` 802.1X）。
+  - **解决**：已列入第 14 节 Linux 侧统一 `dev` KC 合并与重链清单；合并重链部署后一并根治。
+- **附记：当前临时启动项下「系统设置 → 软件更新」转圈刷不出来（实测 + 日志实锤）**：
+  - **实测**：`/Library/Preferences/com.apple.SoftwareUpdate` 检出 `Command Line Tools for Xcode 27.3`（`142-28105`）及 `MSU_UPDATE_26C62_full_27.3_minor`（**严禁在 X1E 黑苹果上直接执行 macOS OTA 更新**）。打开「软件更新」时 `softwareupdated` 查到元数据后进入 `DeterminingPSUSAssets`（900 s 超时），通过 `mobileassetd` → `nsurlsessiond` 下载 `PSUSConfig` 资产并向 `com.apple.duetactivityscheduler`（`dasd`）提交后台任务，但被 PID 149 的 `x1e-absentd` 秒断（`xpc_connection_cancel()`），导致扫描永久卡死且后续请求报 `SUMacControllerError 7507`。
+  - **根因**：当前上游临时 `kern.bootargs` 含 `k27-deny-exec=...,/usr/libexec/dasd`（而 `dev` 的 `config/unixnu.toml` 早已放行 `dasd` 改为屏蔽 `PerfPowerServices`）。
+  - **解决**：已列入第 14 节 Linux 侧恢复 `dev` `config/unixnu.toml` 清单，随统一 `dev` KC 一并解决（同时避免影响 iCloud 照片后台同步）。
+- **附记：当前临时 KC 下 Antigravity（Electron）再次闪烁（实测确认）**：
+  - **实测与根因**：当前临时 KC 与上游启动项保持 `debug.x1e_gpu_preempt=3`（且缺少 `dev` 的 `debug.x1e_gpu_xring_sync` 跨环同步），与历史实测一致——`preempt=3` 的 Ring 1 Level-1 抢占切换/缓存失效会触发 Electron 应用（Antigravity 等）画面闪烁（详见 `docs-dev/done/display-gpu-metal.md` 第 1 节）。
+  - **解决**：用户已确认必须修回；已列入第 14 节 Linux 侧统一 `dev` KC 合并清单（恢复 `preempt=1`、`x1e_gpu_xring_sync`、静音均衡/流畅均衡默认档位、`gov=4` 及 `X1EHud` 完整匹配）。临时缓解可在当前会话执行 `sysctl -w debug.x1e_gpu_preempt=1`（或在 `X1EHud` 点选档位）。

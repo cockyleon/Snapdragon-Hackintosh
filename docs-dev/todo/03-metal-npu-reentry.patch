@@ -1,0 +1,33 @@
+--- a/tools/stage4-native-metal/X1ENpuOffload.hpp
++++ b/tools/stage4-native-metal/X1ENpuOffload.hpp
+@@ -1054,7 +1054,18 @@
+
+ #include "X1EMpsGraphNpuCompiler.hpp"
+
++// MPSGraph may implement run by calling runAsync on the same graph.
++// The outer hook owns routing and may already hold the graph's mutex.
++static thread_local const void *sync_graph = nullptr;
++
++struct SyncGraphScope {
++    const void *previous = sync_graph;
++    explicit SyncGraphScope(id graph) { sync_graph = (__bridge const void *)graph; }
++    ~SyncGraphScope() { sync_graph = previous; }
++};
++
+ static void x1e_mps_graph_run(id self, SEL _cmd, id queue, id feeds, id targetOps, id resultsDict) {
++    SyncGraphScope scope(self);
+     if (offload_enabled()) {
+         NpuOffloadCtx::instance().mpsgraph_seen.fetch_add(1u, std::memory_order_relaxed);
+         auto origCall = [&]() {
+@@ -1091,6 +1102,11 @@
+ }
+
+ static void x1e_mps_graph_run_async(id self, SEL _cmd, id queue, id feeds, id targetOps, id resultsDict, id execDesc) {
++    if (sync_graph == (__bridge const void *)self) {
++        if (orig_mps_graph_run_async)
++            orig_mps_graph_run_async(self, _cmd, queue, feeds, targetOps, resultsDict, execDesc);
++        return;
++    }
+     if (offload_enabled()) {
+         NpuOffloadCtx::instance().mpsgraph_seen.fetch_add(1u, std::memory_order_relaxed);
+         auto origCall = [&]() {
