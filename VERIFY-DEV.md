@@ -2,7 +2,7 @@
 
 本文件原有 2,500+ 行单文件记录已于 **2026-12-19** 重构为按任务拆分的多文档结构，方便多 Agent 按需加载与并行协作，且历史内容零丢失：
 
-- **2026-12-19 T01 / T02**　T01 分层渲染专项通过。T02 第十七轮首次 W8A8 RPC 失败。Linux v10j 收紧 HVX 页尾写入；macOS 实测发现约 500 ms 空闲后 RPC 超时，正常会话回收通过，SIGKILL 与 W8A8 暂缓。T03 上游 5057ceb 的 Linux KC、DSP 已完成离线验证。原版 KC 会覆盖本机 NVRAM，已部署 480 KiB 日志环候选，配套 Data 与 ESP 已回读，macOS 首启、VPU、Metal 和 CDSP 延时初始化通过；npud 的模块加载失败，实机反向 RPC 确认上游缺少 apps_mem，第二十轮已在独立候选补齐 apps_mem，恢复 4 KiB 对齐。ABI v2 候选 69c2099 macOS 实机 apps_mem 模块加载/回收、HMX 和 FP16 graph（含 15 s 空闲）均通过；Live Text 实际执行 NPU 但六行样张识别不完整，npud 收到 SIGTERM/SIGINT 后未正常退出，待进一步修复。
+- **2026-12-19 T01 / T02**　T01 分层渲染专项通过。T02 第十七轮首次 W8A8 RPC 失败。Linux v10j 收紧 HVX 页尾写入；macOS 实测发现约 500 ms 空闲后 RPC 超时，正常会话回收通过，SIGKILL 与 W8A8 暂缓。T03 上游 5057ceb 的 Linux KC、DSP 已完成离线验证。原版 KC 会覆盖本机 NVRAM，已部署 480 KiB 日志环候选，配套 Data 与 ESP 已回读，macOS 首启、VPU、Metal 和 CDSP 延时初始化通过；npud 的模块加载失败，实机反向 RPC 确认上游缺少 apps_mem，第二十轮已在独立候选补齐 apps_mem，恢复 4 KiB 对齐。ABI v2 候选 69c2099 macOS 实机 apps_mem 模块加载/回收、HMX 和 FP16 graph（含 15 s 空闲）均通过；Live Text 更换受损样张后六行正确、38/38 重复验证通过。管理员启动路径复现信号屏蔽，待 macOS 复验 npud 正常退出。
 - **总控看板与协作入口**：[docs-dev/INDEX.md](docs-dev/INDEX.md)
 - **双端环境与红线规则**：[docs-dev/ENV-AND-RULES.md](docs-dev/ENV-AND-RULES.md)
 - **活跃待办（一任务一文件）**：`docs-dev/todo/`

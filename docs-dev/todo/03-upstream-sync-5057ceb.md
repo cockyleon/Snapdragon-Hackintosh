@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: macos-apps-mem-hmx-graph-pass-live-text-and-npud-exit-fail
+status: macos-live-text-pass-npud-launch-mask-retest
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -222,7 +222,7 @@ sudo bash start.sh
 
 ## 10. 2026-12-19 第二十轮 macOS 实机验收（ABI v2 / `69c2099`）
 
-**结论（实测）**　上轮 `apps_mem` 加载故障已消除，NPU HMX 和 graph 空闲恢复均通过。Live Text 已实际调用 NPU，但识别准确性未通过；新增 npud 接收正常退出信号后不退出的问题。候选尚未完成用户端功能闭环。
+**结论（实测）**　上轮 `apps_mem` 加载故障已消除，NPU HMX 和 graph 空闲恢复均通过。第 10 节记录初测。第 11 节复核发现原图缺失像素，完整样张识别通过；退出异常已在 macOS 管理员启动环境复现信号屏蔽，仍待受控退出实测。
 
 | 项目 | 实机结果 |
 | --- | --- |
@@ -232,7 +232,7 @@ sudo bash start.sh
 | 独立 User PD | `get_info rc=0 abi=2 ready=1 glink=1`；`apps_mem` open 返回 0；2 次 map（0x1000 / 0x3f000）及 2 次 unmap 均 `kr=0 dsp=0`；`module_open rc=0 handle=32154416`，`module_close rc=0`、`session_closed`；回收后 `tx=31 rx=30 invOk=30 invErr=0 invTo=0 activeNpu=0 cbMask=0x1`。 |
 | HMX / npud | 单一进程 READY，arch=0x73、HVX=1024、HMX flags=0x3、hmx=1、1400 MHz、VTCM=8192 KB。 |
 | NPU graph | 强制 daemon 路径 64×64 FP16 GEMM，分别等待 0/500/1000/15000 ms 后执行，4 次均 rc=0、4096/4096 元素正确、max_err=0；主机端耗时 0.246/0.263/0.249/0.796 ms。daemon `exec_graph=4 err=0 activeBufs=0`。此前 500 ms 后超时在此候选此负载未复现。 |
-| Live Text | **未通过准确性。** 首次切换 ANE 服务后返回 No text，mediaanalysisd 有 XPC 4099、E5RT compile 11；依上游手册一次 kickstart 后识别返回 rc=0、11957.108 ms，但六行明文仅输出两行残缺文本（`A103`、`才电脑和充电器`）。实际 `exec_graph` 4→10、prepack 0→20、x1e-aned invokes=26 errs=0、bridge compile_ok=7 eval_ok=5 eval_err=0。 |
+| Live Text | **原图残缺，本次精度判定作废。** 首次切换 ANE 服务后返回 No text，mediaanalysisd 有 XPC 4099、E5RT compile 11；依上游手册一次 kickstart 后识别返回 rc=0、11957.108 ms，但六行明文仅输出两行残缺文本（`A103`、`才电脑和充电器`）。实际 `exec_graph` 4→10、prepack 0→20、x1e-aned invokes=26 errs=0、bridge compile_ok=7 eval_ok=5 eval_err=0。 |
 | npud 正常退出 | **未通过。** 临时 ANE 服务退出后向同一 daemon 发送 SIGTERM，等待 25 秒未退出；再采样并发送 SIGINT，等待 15 秒仍在线。未强杀。 |
 
 ### Live Text 诊断及下一轮复现
@@ -244,5 +244,22 @@ sudo bash start.sh
 ### 退出异常和最终系统状态
 
 - **实测**　回退脚本第一次在 `bootout` 后立即 `print` 时 x1e-aned 尚在退出，二次核对已卸载后回退成功。Apple `com.apple.aned`、`com.apple.aneuserd` 均已恢复启用并运行，临时 `/Library/LaunchDaemons/com.x1e.aned.plist` 已删除；无 npud 自动启动作业。媒体分析服务已重新启动。gate/诊断记录留在本机。
-- **实测**　npud 发送 SIGTERM 后仍在线，2 秒 sample 中主线程在 `poll`（1731/1732 样本），DSP worker 在 `__psynch_cvwait`，UserPD listener 在 `userpd_listener_main → invoke_direct_raw → IOConnectCallStructMethod → mach_msg2_trap`（1732/1732）。随后的 SIGINT 亦未退出；`ps -M` 显示 listener 线程 U。此时 `activeNpu=0 cbMask=0x3 activeBufs=0`，`invErr=0`，PAS 仍 OK；`invTo` 周期增加与上游 libcdsprpc 的 2500 ms listener idle poll 注释和当前计数速率相符，4 次 graph 无调用超时。未证实 SIGTERM/SIGINT 的具体投递障碍。须在 Linux 下复核 daemon 信号入口、reader 取消和 listener 生命周期；不要把此异常与已通过的独立 User PD 正常回收混为一谈。
-- **实测**　最终同一 npud 进程仍在线，为保护未退出的 listener，当前开机周期 IRQ / coherent 保持 1。未重复 PAS、未 SIGKILL、未强制重启。系统启动时间未变，VPU Ready，GPU preempt=3、CPU gov=3 符合此前用户决定。下一轮先在干净启动验证 graceful shutdown，再运行上述 Live Text 精度修复和完整基准；Metal NPU 协同及 T02 SIGKILL / W8A8 仍待测。
+- **实测**　npud 发送 SIGTERM 后仍在线，2 秒 sample 中主线程在 `poll`（1731/1732 样本），DSP worker 在 `__psynch_cvwait`，UserPD listener 在 `userpd_listener_main → invoke_direct_raw → IOConnectCallStructMethod → mach_msg2_trap`（1732/1732）。随后的 SIGINT 亦未退出；`ps -M` 显示 listener 线程 U。此时 `activeNpu=0 cbMask=0x3 activeBufs=0`，`invErr=0`，PAS 仍 OK；`invTo` 周期增加与上游 libcdsprpc 的 2500 ms listener idle poll 注释和当前计数速率相符，4 次 graph 无调用超时。未证实 SIGTERM/SIGINT 的具体投递障碍。投递诊断见第 11 节。
+- **实测**　最终同一 npud 进程仍在线，为保护未退出的 listener，当前开机周期 IRQ / coherent 保持 1。未重复 PAS、未 SIGKILL、未强制重启。系统启动时间未变，VPU Ready，GPU preempt=3、CPU gov=3 符合此前用户决定。下一轮在干净启动验证 graceful shutdown。Metal NPU 协同及 T02 SIGKILL / W8A8 仍待测。
+
+
+## 11. 2026-12-19 同次开机复核（更正第 10 节）
+
+**实测结论**　同一 ABI v2 内核、DSP、npud 和识别程序下，补齐样张像素后六行均正确，38 次重复识别逐字节一致。旧样张漏行的直接原因是输入损坏。退出信号在本机测试启动环境会被屏蔽。优先在 macOS 修正测试启动方式并复验退出。
+
+### 样张及识别结果
+
+- **实测**　原 PNG（SHA-256 `cbf79e424593a793750a231ed4f697085d54043121e2755aa0c740441ee3fe44`）前四行每行抽样 17,000 个像素全部透明，末两行斜向缺损。用原 `live-text --sample` 的 NSImage.lockFocus 路径再生成三次，三份均有大片透明区域。具体图形管线故障点待查。
+- **实测**　用不透明 sRGB 位图 CGContext 重绘，保持 2800×1520、相同明文、坐标、字号及比例，目视确认六行完整。新图 SHA-256 `e7d2878272fa8afb627ae5b5aac92d47e7d438c8028b681a8fd887a16bd4fbb1`。原 Apple 服务对完整图返回 No text。临时启用 x1e-aned 并刷新 mediaanalysisd 后，首份转录逐行去除空白与六行明文完全一致。参考转录 SHA-256 `d277133875187c202a0e352f7e09b1efce18ff823a424d24d977f65d739bdbb2`。之后同一服务再次依次读旧图和新图，分别逐字节复现原两段残文和完整六行。
+- **实测**　上游 measure.py live 用复核后的转录作重复性参考。3 次预热、30 次热态、5 次新进程全部通过逐字节比较。热态中位 1167.28 ms、p95 1224.29 ms，新进程中位 1421.45 ms。期间同一 npud 的 exec_graph 从 14 增至 166，调用错误 0。4 条 gate 进入 PROMOTED_NPU，包括 Espresso w450；原先 DEMOTED_CPU 的模型仍有 CPU 回退。结果适用于本张图及混合执行路径，未采用 Apple 独立基准。
+
+### 退出信号
+
+- **实测**　同一信号探针在普通 shell 中 mask=0，SIGTERM 直接进入 handler。通过本次测试所用的 osascript 管理员方式启动 bash，再用后台子进程及 bash exec 两条路径，均继承 `mask=0xfbf6e027`，SIGINT、SIGTERM 被屏蔽。注册 handler 后发 SIGTERM 得 `handled=0 pending=0x4000`，只解除这两个信号的屏蔽后立即 `handled=15`。
+- **源码及推断**　实际 npud 的 caught=0x4002，两个 handler 已注册。5057ceb 的 main 注册 handler 后直接创建工作线程，没有显式解除这两个信号的屏蔽。Darwin extern_proc.p_sigmask 已废弃，ps 显示 0 无法排除此因。启动环境可以解释主线程持续 poll，当前进程的实际线程掩码未直接测量。下一次从干净启动在普通终端按第 9 节启动，或在创建线程前用 pthread_sigmask(SIG_UNBLOCK) 只解除 SIGINT/SIGTERM，核对 TERM 后进程、socket 和 cbMask 的回收情况。
+- **收尾实测**　仅复用原 npud，PAS 未重试。回退时等待临时服务真正卸载再恢复，两个 Apple 服务及 mediaanalysisd 均运行，临时 plist 已移除。npud 仍在线，activeBufs=0，IRQ/coherent 仍为 1。未强杀、未重启。
