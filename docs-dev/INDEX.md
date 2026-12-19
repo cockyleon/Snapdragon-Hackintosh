@@ -30,7 +30,7 @@
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
 | **P1** | `T01` | NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | macOS 专项 9/9 + 扩展 5/5 通过，待 golden / 同条件性能比对 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 | **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ❌ 本轮仅 Data 卷 | 子任务 A 闭环：ABI v2 基线 `irq=1/coherent=1` 下 `SIGKILL`（2.05 s）与直连 15 s 空闲（`idle_rc=0`）均通过；子任务 B（W8A8 + Method 8 长度校验）留待 Linux 回迁合并后复验 | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
-| **P1** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | 视模块而定 | macOS 全栈验收通过：冷启动自动拉起 CDSP（52 ms）+ `x1e-npud` + 全局 `com.x1e.aned`（Live Text 6/6，热态 1.00 s）+ 正式 Metal 插件（`55652b94`）原生 24 层 NPU 分流（1.76×）；仅余 Linux 侧将 `69c2099` + 重入补丁 + Method 8 校验合回 `dev` | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
+| **P1** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | 视模块而定 | macOS NPU 全栈验收通过（冷启自启 + 正式 Metal `55652b94` 24 层 1.76× + 全局 `x1e-aned` 实况文本 6/6）；因临时上游 KC 不含 `dev` Wi-Fi 补丁致重启需开关一次，待 Linux 侧将 `69c2099` + 重入补丁 + Method 8 校验合回 `dev` 并重链统一 KC | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
 | **P2** | `T04` | 802.1X 企业网定向快切耗时补测与杂项清理 | macOS | ❌ 无 | 待企业网环境实测 | [04-wifi-8021x-fast-switch-retest.md](todo/04-wifi-8021x-fast-switch-retest.md) |
 
 ---

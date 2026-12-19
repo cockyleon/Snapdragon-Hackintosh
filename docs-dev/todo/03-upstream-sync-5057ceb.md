@@ -316,11 +316,13 @@ sudo bash start.sh
     2. 在 `x1e-npud` 在线后按需运行 `install-aned.sh` 正式切换系统级 `com.x1e.aned`（随时可用 `rollback-aned.sh` 或 `/private/var/db/x1e-ane-disabled` 停用），并用原生 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` 复核 `NM_V2_NPU_OFFLOAD=1` 同步 24 层路由 NPU。
 - **`dev` 源码回迁进度**：
   - **已在 macOS 合入 `dev`（零冲突）**：`tools/cdsp-npu/boot.sh`、`tools/cdsp-npu/manage-boot.sh`、`tools/cdsp-npu/tests/test_boot.py`（已在 `dev` 跑通 `test_boot.py` 4/4 通过）。
-  - **待 Linux 侧完成原子合并（因已实测的 `t03/5057ceb-isc-480k` 提交 `69c2099` 位于 Linux 盘）**：
-    1. 在 Linux 侧以 `t03/5057ceb-isc-480k`（`69c2099`，含 `5057ceb` + 480 KiB iSC 保护 + `apps_mem` ABI v2 + Hexagon 4 KiB LOAD 对齐）与 `dev` 合并，保留 `dev` 的 `docs-dev/`、`X1EHud`、`dynamic_island.py`、`X1EEAN`/NVRAM/iCloud/Wi-Fi/EC/Audio/Camera 与 `91d38c1` 等非冲突改动；
+  - **待 Linux 侧完成原子合并并重链统一 `dev` KC（因已实测的 `t03/5057ceb-isc-480k` 提交 `69c2099` 位于 Linux 盘）**：
+    1. 在 Linux 侧以 `t03/5057ceb-isc-480k`（`69c2099`，含 `5057ceb` + 480 KiB iSC 保护 + `apps_mem` ABI v2 + Hexagon 4 KiB LOAD 对齐）与 `dev` 合并，**务必保留 `dev` 已毕业的全部非冲突内核驱动修复**，包括：
+       - **Wi-Fi / AWDL / 802.1X**：`34df2c3`（开机 `ENETDOWN (50)` 竞态修复：推迟首次 `nw_wifi_power(1)` 至 `st.channels > 0` 后 + `nw_mainline.c:ready()` 尊重 `radio.enabled` + `Ath12kWifi-control-toplevel.patch`）、`66c2676`（定向频点快连与 32×16 持久缓存）、`6d4cf84`（醒后幂等 `kPower` 与 W16 非阻塞通道表更新）、`4f9a05c`（默认 `awdl_dp_mode=0` 与 `wifip2pd` 开机竞态）、`85e6406`/`ba78bc0`/`217223b`（802.1X 企业网）；
+       - **其余已毕业模块**：`docs-dev/`、`X1EHud`、`dynamic_island.py`、`X1EEAN`/双 Bank NVRAM/iCloud、蓝牙 `X1EBtH4`、EC 风扇/电池/合盖、Audio/Camera 与 `91d38c1` 等（GPU/CPU 默认性能档位按第 7 节用户决定暂维持上游默认，待需要时再恢复）；
     2. 将 [03-metal-npu-reentry.patch](03-metal-npu-reentry.patch) 正式合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；
-    3. 如 `irq=1/coherent=1` 下复测 T02 确认需要，再叠加 `v10j` W8A8 修复及 `THREAD_ABORTSAFE` 毫秒级 SIGKILL 回收；
-    4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py` 后推回 `origin/dev`。
+    3. 同步合入 `dev` v10j 的 Method 8 长度校验（修复 `5057ceb` `npu_skel.c` `case 8u` 缺少 `pra[1..n_in].buf.nLen` 校验导致的越界读 `0x8000040d`）与 W8A8 修复（并按需评估叠加 `THREAD_ABORTSAFE` 毫秒级 SIGKILL 回收）；
+    4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py`，并基于合并后的 `dev` 重链一套统一 KC（同时兼具 NPU 全栈与 `dev` Wi-Fi 开机自动秒连等已毕业修复）后推回 `origin/dev`。
 
 ## 15. 2026-12-20 冷启动全自动拉起、正式插件 NPU 分流与全局 `x1e-aned` 验收
 
@@ -334,3 +336,7 @@ sudo bash start.sh
   - 合计 16 次 NPU `exec_graph`，`total_invoke_errs=0`、`active_bufs=0`。
 - **系统级 `com.x1e.aned` 启用与实况文本验收（实测）**：执行 `install-aned.sh` 切换 `com.x1e.aned` 并刷新 `mediaanalysisd`；使用完整 6 行样张（`e7d28782...`）对照参考文本（`d2771338...`）连测 5 次 + 复核 1 次共 **6/6 逐字节一致**（首轮 `2063.78 ms`，热态 **`996.52 / 1003.37 / 1037.41 / 990.23 ms`**，复核 `1262.81 ms`）；`x1e-aned` 累计 64 次调用零错误，`exec_graph` 16 → 40，`prepacks` 0 → 40，`ane_bridge` `eval_ok=24 eval_err=0`。
 - **备注（本周期尾声）**：后续 T02 临时探针漏设 `A_U8` 标志触发 `5057ceb` Method 8 缺长度校验越界读（`0x8000040d`，见 T02），致本开机周期内 `x1e-npud` 无法再建 User PD；Linux 合并时须连同 `dev` v10j 的 Method 8 长度校验一并带入。下一次正常重启即可全自动恢复 `org.x1e.cdsp-npu` + `com.x1e.npud` + `com.x1e.aned` 全栈在线。
+- **附记：当前临时 KC 下重启后 Wi-Fi 需开关一次才连（实测 + 源码对照）**：
+  - **实测**：本次重启 `en0` 于 `3.935 s` 注册、`48.138 s` 获取信道表，但至 `89 s` 均未自动连接（`airportd` 持续报 `ENOENT`）；`89.144 s` 手动关闭 Wi-Fi（`power set 0`）、`92.649 s` 重新开启（`power set 1`）后，`92.660 s` 立即扫网成功并连上 5 GHz Wi-Fi；当前 `debug.x1e_wifi_awdl_dp_mode=4`（已退回上游默认值）。
+  - **根因**：当前启动的 `69c2099` 是基于上游纯净 `5057ceb` 仅叠加 iSC 480 KiB 与 `apps_mem` ABI v2 的临时验证 KC，未包含 `dev` 已毕业的 Wi-Fi/AWDL/802.1X 补丁（`34df2c3` 开机 `ENETDOWN` 竞态修复、`66c2676` 定向快连、`6d4cf84` 醒后保活、`4f9a05c` `awdl_dp_mode=0`、`85e6406`/`217223b` 802.1X）。
+  - **解决**：已列入第 14 节 Linux 侧统一 `dev` KC 合并与重链清单；合并重链部署后一并根治。
