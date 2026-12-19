@@ -164,3 +164,22 @@ session_closed
 - **推断**　优先在上游候选的独立工作树移植 `74a2e60` 中的 CDSP/FastRPC `apps_mem` 子改动，并针对 `a1625f6` 的映射生命周期修改检查兼容性。保留上游 Metal、NPU graph、IRQ/coherent 及启动守卫，保留现有 480 KiB iSC 保护。不能整文件套用旧 fork 驱动；上游 `X1ECdspMethodSurfaceRW=10`，而 fork 的 `MemMap=10` / `MemUnmap=11`，应保留 `SurfaceRW=10`，将迁入的 MemMap/Unmap 分配至未占用的 11/12，并同步 kernel 与 userland 的 ABI/调用和测试。
 - **下一轮构建**　在上游 `tools/cdsp-npu/build.sh` 的 Hexagon link 增加 `-Wl,-z,max-page-size=0x1000`，用 `llvm-readelf -lW` 明确断言两个 LOAD 的 Align 均为 `0x1000`，RX/RW 不重叠。此次取证已确认 `apps_mem` 缺失是直接阻塞，LOAD 对齐为另一项回归，待配套重建实测。KC、`libcdsprpc.dylib`（同一 selector ABI）和 DSP 模块必须成套更新；其他候选文件可在摘要相同情况下复用。运行 `test_apps_mem_reverse_rpc`（包括 32/64 位 map/unmap 及 unsupported 分支）、原版宿主和 QEMU 测试，随后回读核对。
 - **下一轮验收顺序**　干净启动并通过 60 秒 VPU 守卫；独立 User PD 先确认 `apps_mem` open 返回 0、map/unmap 成功、`module_open` 返回非零 handle 并回收；启动唯一 npud，核对 HMX、8 MiB VTCM 和 graph 正确性，复测此前 0.5 s / 15 s 空闲恢复。通过后再进行 ANE 服务切换和 Live Text。Apple 服务独立参考本轮无法取得，可先按样张生成器明文逐行核对，再以通过的 transcript 作为重复性基准，记录参考方式差异。原 fork T02 SIGKILL / W8A8 仍待验。
+
+
+### 追加实查：X1EHud 性能档位显示「自定」
+
+- **实测**　当前候选仍运行 26C60 / 27.3.0。用户菜单栏 X1EHud 是原 fork 的 12 月 17 日构建，`lastProfile=smooth`（流畅均衡），未开启开机恢复上次档位。HUD 每次按实时 GPU sysctl 匹配五套固定档位，均不匹配即标记「自定」。
+- **实测**　候选启动参数沿用 `5057ceb` 默认原生 GPU 菜单，显式 `preempt=3`、`cpufreq=3`、`slumber=0`、`swap=6`、`anim=10`；上游 `gpuDcvsThread` 初始化 `target=50`。当前值与之完全一致。旧 fork 默认及上次手选档位见下表。
+
+| 参数 | fork 默认静音均衡 | HUD 上次选中流畅均衡 | 当前上游候选 |
+| --- | ---: | ---: | ---: |
+| GPU preempt | 1 | 1 | 3 |
+| GPU slumber | 1 | 0 | 0 |
+| GPU DCVS target (%) | 35 | 25 | 50 |
+| GPU anim opp | 7 | 9 | 10 |
+| GPU swap opp | 5 | 7 | 6 |
+| GPU opp lock | 0 | 0 | 0 |
+| CPU governor（独立设置） | 4 | — | 3 |
+
+- **实测与源码核对**　候选缺少 `debug.x1e_gpu_xring_sync` sysctl，而 fork 中存在；候选 CPU gov setter 只接受 0…3，fork 的 4（schedutil+TSENS）未移植。HUD 档位匹配本身不依赖 CPU gov 或 xring_sync，但所有五个档位均要求 `preempt=1`，因此当前必显示「自定」；直接选档仅能写入当前驱动确有的 sysctl，旧 HUD 忽略 apply 的失败结果。旧 fork 已有 preempt=3 下 Electron 闪烁实测记录。
+- **推断 / 下轮**　NPU 复验候选若需保持用户原先的日常性能/温控体验，需复核或移植原 fork 的 GPU/CPU 调频默认值、gov=4、跨环同步及相关驱动实现，并与上游 ABI 兼容；只重写启动参数无法恢复缺失的内核功能。本次为只读排查，实时参数、HUD 偏好及 ESP 均未修改。
