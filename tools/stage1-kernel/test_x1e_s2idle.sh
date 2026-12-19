@@ -17,10 +17,18 @@ done
 for mode in plain sanitizers; do
     opts=(-O2)
     if [[ $mode == sanitizers ]]; then
-        opts=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+        if [[ $(uname -s) == Darwin ]]; then
+            opts=(-O1 -g -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+        else
+            opts=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+        fi
     fi
     "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -pthread "${opts[@]}" -I "$tmp" \
         "$here/test_x1e_s2idle.c" -o "$tmp/test"
-    timeout 30 "$tmp/test"
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 30 "$tmp/test"
+    else
+        "$tmp/test"
+    fi
     echo "test_x1e_s2idle ($mode): PASS"
 done

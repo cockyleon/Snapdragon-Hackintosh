@@ -144,8 +144,24 @@ index 80397d5..8d46784 100644
                              !post_a740_gmem_clear_ubwc &&
                              !a740_vsc_promote_ok &&
                              !preferGmem1x &&
+diff --git i/cpp/pm4-a740/src/sysmem_3d.cpp w/cpp/pm4-a740/src/sysmem_3d.cpp
+index 48a8016..298f05a 100644
+--- i/cpp/pm4-a740/src/sysmem_3d.cpp
++++ w/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1443,7 +1443,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         const auto cflag_pitch0 = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
+             0, .dword = ubwc0 ? color_ubwc[0].flag_pitch_reg_val : 0u);
+         const auto lrz_mrt0_fc = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = hw_fmt0);
++        // The MRT mask can stay constant across single-layer and layered passes.
++        const uint32_t arr_sz_fc = (pl.reserved > 1u) ? std::min<uint32_t>(pl.reserved - 1u, 2047u) : 0u;
++        const auto cl_arr_fc = GRAS_CL_ARRAY_SIZE(A7XX, .gras_cl_array_size = arr_sz_fc);
+         const std::pair<uint32_t, uint32_t> fc_bunch[] = {
++            {cl_arr_fc.reg, static_cast<uint32_t>(cl_arr_fc.value)},
+             {win_tl_fc.reg, static_cast<uint32_t>(win_tl_fc.value)},
+             {win_br_fc.reg, static_cast<uint32_t>(win_br_fc.value)},
+             {info0.reg, static_cast<uint32_t>(info0.value)},
 diff --git i/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm w/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2de506..04e87ea 100644
+index a2de506..f51b486 100644
 --- i/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ w/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -493,6 +493,15 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
@@ -303,7 +319,24 @@ index a2de506..04e87ea 100644
                  if (val >= 30 && val <= 240) hz = (unsigned)val;
              }
          }
-@@ -13632,7 +13762,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
+@@ -11371,6 +11501,8 @@ struct NMV2ThreadPtrScope {
+     NMV2CommandBuffer *_currentExecutingCB;              // Single CB currently inside _executeCommitOnSubmitQueue
+     BOOL _submitExecuting;                               // YES strictly while a thread is inside _executeCommitOnSubmitQueue
+     BOOL _submitWorkerDispatched;                        // YES while a _drainSubmitWorker block is queued/running on _submitQueue
++    uint64_t _surfaceWriterSeq;
++    uint64_t _surfaceWriterFence;
+     uint64_t _issuedSubmitSeq;                           // Monotonic seq assigned on entering _readyToSubmit
+     uint64_t _finishedSubmitSeq;                         // Highest seq whose _executeCommitOnSubmitQueue returned
+     uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
+@@ -11662,6 +11794,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
+     std::vector<NMV2CommitTimeDirectUboPatch> _commitTimeDirectUboPatches; // direct ST6_UBO argbuf ptrs patched at -commit
+     uint32_t _nextDirectUboPatchId;
+     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
++    BOOL _writesDirectSurface;
+     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
+     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
+     NSMutableArray *_retainedObjects;
+@@ -13632,7 +13765,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
                          (unsigned long)_length);
          return nil;
      }
@@ -312,7 +345,7 @@ index a2de506..04e87ea 100644
      if (fmt == NM_FMT_NONE) {
          nm_v2_oslog_err("buf.newLinearTex -> nil (unmapped_fmt mtlFmt=%lu type=%lu %lux%lu off=%lu bpr=%lu bpi=%lu len=%lu)",
                          (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
-@@ -16759,7 +16889,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+@@ -16759,7 +16892,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
      if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
      const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
      const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
@@ -321,7 +354,139 @@ index a2de506..04e87ea 100644
      if (fmt == NM_FMT_NONE) return nil;
      const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
      const BOOL is3D = (desc.textureType == MTLTextureType3D);
-@@ -37105,6 +37235,8 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -22678,11 +22811,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+                 std::vector<NMV2DirectAccessRecord> candDirect;
+                 std::vector<NmV2ResourceInfo> candDirty;
+                 BOOL candHasGpu = NO;
++                BOOL candWritesDirectSurface = NO;
+                 uint32_t candDraws = 0u, candDispatches = 0u;
+                 NMV2_LOCK(cand) {
+                     candDirect.swap(cand->_curBatchDirectAccesses);
+                     candDirty.swap(cand->_sharedArenaDirtyBos);
+                     candHasGpu = cand->_hasGpuCommands;
++                    candWritesDirectSurface = cand->_writesDirectSurface;
+                     candDraws = cand->_diagDrawCount;
+                     candDispatches = cand->_diagDispatchCount;
+                     cand->_dataArenaChunk = nil;
+@@ -22712,6 +22847,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+                             candDirty.begin(), candDirty.end());
+                     }
+                     if (candHasGpu) item->_hasGpuCommands = YES;
++                    if (candWritesDirectSurface) item->_writesDirectSurface = YES;
+                     item->_diagDrawCount += candDraws;
+                     item->_diagDispatchCount += candDispatches;
+                 }
+@@ -23127,8 +23263,22 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+         [self _runCompletedDrainerOnQueue:cbQ];
+     }
+ }
+-- (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ {
++- (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ afterFence:(uint64_t)producer {
+     void (^runBlock)(void) = ^{
++        // Only the private FIFO callback queue waits. Keep submit, completion
++        // and resource retirement independent, including on timeout or fault.
++        if (producer) {
++            NMV2DeviceState *state = self->_deviceState ?: nm_v2_state(self->_device);
++            const int32_t rc = state && state->_dev
++                ? nm_v2_wait_fence(state->_dev, producer, nm_v2_fence_wait_timeout_ns())
++                : NM_V2_ERR_BACKEND;
++            static const bool trace = [] {
++                const char *opt = getenv("NATIVE_METAL_SURFACE_TRACE");
++                return opt && *opt == '1';
++            }();
++            if (rc != NM_V2_OK || trace)
++                nm_v2_diag_logf("SURFWAIT f=%llu rc=%d", (unsigned long long)producer, (int)rc);
++        }
+         NMV2ThreadPtrScope qScope(&tNMV2ActiveCallbackQueue, cbQ ? (__bridge const void *)cbQ : tNMV2ActiveCallbackQueue);
+         NMV2ThreadPtrScope cbScope(&tNMV2ActiveScheduledCB, (__bridge const void *)self);
+         BOOL triggerComp = NO;
+@@ -23182,7 +23332,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+         }
+     }
+     if (launchDrainer) {
+-        [self _runScheduledDrainerOnQueue:cbQ];
++        [self _runScheduledDrainerOnQueue:cbQ afterFence:0];
+     }
+ }
+ - (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+@@ -23736,7 +23886,9 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+         };
+         collectEntries(_curBatchShadowSyncs);
+         for (const NMV2DirectAccessRecord &d : _curBatchDirectAccesses) {
+-            if (d.isWrite && d.range.byteExtent > 0ULL) writeRanges.push_back(d.range);
++            if (!d.isWrite || !d.range.byteExtent) continue;
++            writeRanges.push_back(d.range);
++            if (d.range.iosurfaceId || d.range.fallbackSurfPtr) _writesDirectSurface = YES;
+         }
+         for (NMV2CmdSegment *seg in _segments) {
+             if (!seg) continue;
+@@ -24743,6 +24895,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ }
+ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
+     NM_CPUPROF_SCOPE(kNmProfCommit);
++    // Inline and worker submits hold the same per-queue execution token.
++    // Every submission consumes the preceding record, even on failure.
++    uint64_t precedingFence = 0;
++    if (_queue && _queue->_surfaceWriterFence) {
++        if (_submitSeq > 1 && _queue->_surfaceWriterSeq == _submitSeq - 1)
++            precedingFence = _queue->_surfaceWriterFence;
++        _queue->_surfaceWriterSeq = 0;
++        _queue->_surfaceWriterFence = 0;
++    }
+     NSArray<NMV2PendingEventOp *> *waits = nil;
+     NSArray<NMV2CmdSegment *> *segs = nil;
+     NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
+@@ -25339,9 +25500,32 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     // Fix one immutable callback queue per CB for both scheduled and completed phases so
+     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
+     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
++    static const bool orderSurfaces = [] {
++        const char *opt = getenv("NATIVE_METAL_SURFACE_CALLBACK");
++        return !opt || *opt != '0';
++    }();
++    uint64_t callbackFence = 0;
+     BOOL needSchedDrainer = NO;
+     NMV2_LOCK(self) {
+         _resolvedCallbackQueue = cbQ;
++        // A separate empty buffer can publish the preceding surface from a
++        // scheduled handler. Even an empty batch has its own CP_NOP fence.
++        if ((_writesDirectSurface || precedingFence) && orderSurfaces &&
++            _queue && _submitSeq && cbQ && cbQ == _queue->_callbackQueue &&
++            !_queue->_rtCallbackExecutor && !hasAnyPresent && !hasExistingError &&
++            commitRc == NM_V2_OK && st && st->_dev && submittedFence &&
++            !tailReservationsHeld && !tailExplicitShadowSyncs.count && !segs.count &&
++            !_hasEventWaits && !_pendingEventSignals.count && !waits.count) {
++            if (!_scheduledHandlers.count && _writesDirectSurface) {
++                NMV2CommandBuffer *lastCb = coalescedFollowers.count ? coalescedFollowers.lastObject : self;
++                _queue->_surfaceWriterSeq = lastCb->_submitSeq;
++                _queue->_surfaceWriterFence = submittedFence;
++            } else if (_scheduledHandlers.count && precedingFence && !coalescedFollowers.count &&
++                       !_hasGpuCommands && tailDirectAccesses.empty() && !tailDeferredUboCopies.count &&
++                       !_diagDrawCount && !_diagDispatchCount) {
++                callbackFence = precedingFence;
++            }
++        }
+         if (_scheduledHandlers.count == 0) {
+             _schedHandlersSealed = YES;
+             _schedDrainerActive = NO;
+@@ -25354,7 +25538,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     }
+     if (needSchedDrainer) {
+         [self _markSubmitDoneWithQueue:cbQ];
+-        [self _runScheduledDrainerOnQueue:cbQ];
++        [self _runScheduledDrainerOnQueue:cbQ afterFence:callbackFence];
+     } else {
+         // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
+         [self _markScheduledHandlersDoneWithQueue:cbQ];
+@@ -25553,6 +25737,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                     canDirectWait =
+                         (_completedHandlers.empty() &&
+                          _scheduledHandlers.count == 0 &&
++                         !_schedDispatchInFlight && !_schedDrainerActive &&
+                          _pendingEventSignals.count == 0 &&
+                          _presentedDrawables.count == 0 &&
+                          _scheduledPresentTokens.empty());
+@@ -37105,6 +37290,8 @@ static inline Class nm_v2_device_superclass(void) {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -330,7 +495,7 @@ index a2de506..04e87ea 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";
-@@ -37153,6 +37285,8 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -37153,6 +37340,8 @@ static inline Class nm_v2_device_superclass(void) {
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -339,7 +504,7 @@ index a2de506..04e87ea 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
-@@ -37180,6 +37314,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -37180,6 +37369,7 @@ static inline Class nm_v2_device_superclass(void) {
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  - (NSString *)familyName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -347,7 +512,7 @@ index a2de506..04e87ea 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
  }
  - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-@@ -37711,7 +37846,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -37711,7 +37901,7 @@ static inline Class nm_v2_device_superclass(void) {
  }
  - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc {
      if (!desc) return 256;
@@ -356,7 +521,7 @@ index a2de506..04e87ea 100644
      const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount, nm_v2_state_chip_id(nm_v2_state(self)));
      return (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, (uint32_t)desc.width, samples);
  }
-@@ -38219,7 +38354,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -38219,7 +38409,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          return tex;
      }
  
@@ -365,7 +530,7 @@ index a2de506..04e87ea 100644
      if (fmt == NM_FMT_NONE) {
          nm_v2_log_nil_tex("newTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
          return nil;
-@@ -38826,7 +38961,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -38826,7 +39016,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
      const uint32_t chipId = nm_v2_state_chip_id(st);
      const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
@@ -374,7 +539,7 @@ index a2de506..04e87ea 100644
      if (fmt == NM_FMT_NONE || (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
          nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
          return nil;
-@@ -39037,7 +39172,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -39037,7 +39227,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          desc.mipmapLevelCount > 1 || desc.sampleCount > 1 || desc.arrayLength > 1 || desc.depth > 1) {
          return nil;
      }
@@ -383,7 +548,7 @@ index a2de506..04e87ea 100644
      if (fmt == NM_FMT_NONE || nm_v2_is_bc_format(fmt) != 0u) {
          return nil;
      }
-@@ -39132,22 +39267,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -39132,22 +39322,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              planeHeight = sh;
          }
      }
@@ -434,7 +599,7 @@ index a2de506..04e87ea 100644
          }
      }
      uint64_t nextPlaneRel = (uint64_t)allocSize;
-@@ -39978,7 +40125,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -39978,7 +40180,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      if (totalPinBytes == 0ULL || totalPinBytes > UINT64_MAX - pageAlignedBase) return nil;
      const uint64_t sliceOffsetFromPage = headSlack + relBase;
      BOOL sliceNeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, sliceOffsetFromPage);
@@ -443,7 +608,7 @@ index a2de506..04e87ea 100644
      const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
      const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
      const NSUInteger reqSlices = nm_v2_total_slices_for_desc(desc);
-@@ -40185,7 +40332,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -40185,7 +40387,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      }
      const uint32_t chipId = nm_v2_state_chip_id(nm_v2_state(self));
      const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
@@ -452,7 +617,7 @@ index a2de506..04e87ea 100644
      if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
      const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
      const BOOL is3D = (desc.textureType == MTLTextureType3D);
-@@ -40362,6 +40509,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -40362,6 +40564,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
  }
  
  - (id<MTLCommandQueue>)newCommandQueue {
@@ -460,7 +625,7 @@ index a2de506..04e87ea 100644
      NMV2DeviceState *st = nm_v2_state(self);
      NMV2CommandQueue *q = [[NMV2CommandQueue alloc] init];
      if (!q) return nil;
-@@ -40538,6 +40686,49 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+@@ -40538,6 +40741,49 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
          if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"empty or invalid metallib slice");
          return nil;
      }
@@ -510,7 +675,7 @@ index a2de506..04e87ea 100644
      NmAirFunctionDesc *funcs = nullptr;
      uint32_t count = 0;
      const NmAirStatus st = nm_air_metallib_list_functions(
-@@ -40577,6 +40768,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+@@ -40577,6 +40823,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
      }
      if (funcs) nm_air_metallib_free_functions(funcs);
      return lib;
@@ -518,7 +683,7 @@ index a2de506..04e87ea 100644
  #else
      if (error) {
          *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-@@ -43508,7 +43700,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -43508,7 +43755,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      for (NSUInteger i = 0; i < 8; ++i) {
          MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
          if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
@@ -527,7 +692,7 @@ index a2de506..04e87ea 100644
          if (mapped == NM_FMT_NONE) {
              nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
                              (unsigned long)i, (unsigned long)ca.pixelFormat,
-@@ -45202,9 +45394,21 @@ static Class nm_v2_metal_device_class(void) {
+@@ -45202,9 +45449,21 @@ static Class nm_v2_metal_device_class(void) {
      return deviceCls;
  }
  

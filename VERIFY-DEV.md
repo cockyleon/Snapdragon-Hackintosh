@@ -2309,3 +2309,91 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
 - `tools/stage4-native-metal/photos/` 与 `prepare-frontend.py` / `build-bundle-on-mac.sh`：面向 `v59` 前端树，本地已切换/暂存 `NativeMetal 91d38c1`（PR #69–#78），需单独核对；
 - `README.en.md` 删除与英文默认 `README.md` 重构：纯文档重组，暂不引入冲突；
 - `upstream/codex/npu-reproduction-26c60`（`5ccaedf` / `f1ea160` / `d4fdad6`）：+1.1 万行 NPU/Metal 路由改动，且上游末次提交备注了重建 26C60 内核在 Yoga 上存在未解启动复位，待专项排查时再评估。
+
+---
+
+<a id="round17-full-delivery"></a>
+
+## 三十五、2026-12-19 全量构建交付（AppleSMC `type-0/1` KC + NativeMetal `91d38c1`/PR #20 + 灵动岛 trustcache + `s2idle` macOS 单测兼容）与回 macOS 验收清单
+
+**本轮已完成四条主线的全部 Linux 侧构建、校验与 `/boot` ESP 部署（`BootNext=0003`，未改 `BootOrder`）；因 `linux-apfs-rw` 同时读写挂载同一容器的 `vol=1` 与 `vol=0` 触发内核 Oops，APFS 写入尚未落盘（CoW 保证分区零损坏），需先重启一次 Omarchy Linux 后执行单卷串行部署脚本 `build/deploy-macos-after-reboot.sh` 再进 macOS 验收。**
+
+### 1. 本轮代码改动与 Linux 离线验证
+1. **同步 macOS 侧提交**：从 macOS 仓库 fast-forward 对齐至 `096f424`（并入 `28f2847`、`d0468a9`、`096f424` 与 `build/dynamic-island/` 产物，SHA-256 校验与第三十四章逐字节一致；Linux 侧 `test_dynamic_island.py` 6/6 PASS，0.094s）。
+2. **`tools/stage1-kernel/test_x1e_s2idle.c` & `test_x1e_s2idle.sh` macOS 兼容修复**：
+   - `test_x1e_s2idle.c:32` 为 `#define __unused __attribute__((unused))` 补 `#ifndef __unused` 守卫，消除 macOS SDK `<sys/cdefs.h>:172` 的 `-Werror,-Wmacro-redefined` 冲突；
+   - `test_x1e_s2idle.sh` 在 `Darwin` 下自动切换仅开 `-fsanitize=undefined`（规避 X1E macOS 内核 ASan `errno: 12`），并对 `timeout` 做存在性检测。
+   - Linux 侧实测：`bash tools/stage1-kernel/test_x1e_s2idle.sh`（`plain` + `ASan/UBSan`）#1–#28 全绿；`test_apple_smc.cpp`（`ASan/UBSan`）PASS。
+3. **NativeMetal `91d38c1` 合入上游 PR #20（`3ac232e` / `f22a67c` / `7a26f74`）并交叉编译**：
+   - 核对确认 `91d38c1` 已原生包含 `7a26f74`（`commitAndWaitUntilSubmitted` 仅等待 `_submitDone`、与 `waitUntilScheduled` 解耦，且 `_scheduledHandlers` 延迟分配）；
+   - 在 `build/stage4-native-metal-next/src` 上合入 `3ac232e`（`cpp/pm4-a740/src/sysmem_3d.cpp` `fc_bunch` 补写 `GRAS_CL_ARRAY_SIZE`，配合既有 `pl.reserved <= 1u` 守卫）与 `f22a67c` + `7a26f74` 精简条件（`objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` 相邻 IOSurface 写入与空通知回调串行顺序保证，并适配 `coalescedFollowers` 合并路径传递 `_writesDirectSurface` 与末位 `_submitSeq`），已回写至 `tools/stage4-native-metal/patches/NativeMetal-91d38c1-x1e.patch`；
+   - 执行 `SKIP_RUST=1 bash tools/stage4-native-metal/build-bundle-91d38c1-linux.sh` 编译通过：
+     - Rust PAC 重写：`PASS: 578 blr, 72 br, 44 jt skipped, 0 x30 left (15 objects)`；
+     - 4K ad-hoc 签名：`code_limit=16101696 slots=3932 cdhash=0a5613895bdf0045e1bd651534e1e09328229fd1`；
+     - 二进制 SHA-256：`d0edac19f46f14d7ae48932b4c7a89526efb1175859674cb6b9b3e08cfec02a2`。
+4. **灵动岛 4-module trustcache 合并与 `KC_ONLY=1` 重编**：
+   - 备份原 `build/efi/kc-x1e.macho.trustcache`（`5fd12444...`）至 `build/efi-old-backups/kc-x1e.macho.trustcache.bak-20261219-pre-island`；
+   - 保留原 Apple `mod[1..3]` 逐字节不变（18,577 + 144 + 87 项，含原版 `MenuBarAgent` CDHash），仅将 `mod[0]`（72 B）替换为 macOS 侧生成的 `build/dynamic-island/MenuBarAgent.module`（`arm64e` `37ed48e1...` + `arm64e.x1` `6b7bd6de...`），合成 4 modules / 18,810 entries / `451,556` B；
+   - 执行 `KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` 重链新 KC（已确认 `strings` 含 `X1EAppleSmc: published minimal AppleSMC stand-in (type-0/1)`，全部 8 组 vtable 检查 `0 problem slots`，`verify_stage1.py` `ALL STAGE 1 OFFLINE CHECKS PASSED`，`X1E_MACOS_BUILD=custom desktop_payload.py` 校验通过）：
+     - `kc-x1e.macho`（`85.66 MiB`）：`a5eed0dfb94590de86095999481eb8e88ce06a1ec9a2b1ac83355dfcfc46c1ad`
+     - `kc-x1e.macho.adt`（`20,376 B`）：`b373c4eacfa6efc9477b15e89d2f881c35c3f39426de388d2226c33193b9cc70`
+     - `kc-x1e.macho.gpuaddon`（`9,990,144 B`）：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`
+     - `kc-x1e.macho.trustcache`（`451,556 B`）：`d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`
+   - **ESP 部署已完成**：`config/unixnu.toml` 单启动项 `macOS 27`（`args` `340/1023` B），`sudo bash tools/deploy-esp.sh --esp /boot` 已备份原 `/boot/EFI/UniXNU` 至 `build/esp-backup/UniXNU-20261219-122018` 并通过全部 SHA-256 校验，`BootNext=0003`（`BootOrder` `0003,0000,0001` 未改）。
+
+### 2. APFS 双卷同时读写触发内核 Oops 排查记录（实测 + 源码定位）
+- **实测现象**：在 `/mnt/macos`（`vol=1` Data 卷）仍保持 `readwrite` 挂载且有未提交延迟事务期间，同时以 `readwrite` 挂载同一容器 `/dev/nvme0n1p4` 的 `vol=0`（System 卷，实测确认为原版 `26C60` 系统卷，原 `MenuBarAgent` SHA-256 `b0e2bce2...` 与 `CodeResources` `54c07b4c...` 已安全备份至 `build/dynamic-island/orig-backup/`），首次执行 `install` 覆盖 `MenuBarAgent` 时触发内核 Oops（`PID 44546`, `NULL pointer dereference at 0x40`, `apfs_unlink -> apfs_create_dentry_rec -> apfs_query_join_transaction -> apfs_omap_lookup_block_with_xid -> apfs_node_locate_key`）。
+- **源码根因（已证实）**：`build/linux-apfs-rw/transaction.c:440-458` 仅在容器级 `nx_trans->t_starts_count == 0` 时调用 `apfs_map_volume_super` / `apfs_read_omap` / `apfs_read_catalog`；当 `vol=1` 的延迟事务（阈值 `APFS_TRANS_BUFFERS_MAX = 65536` ≈ 256 MiB）尚未提交时，对 `vol=0` 发起写操作跳过上述三个映射步骤，导致 omap 节点指针为空并永久锁死容器级 `nxi->nx_big_sem`。
+- **盘面一致性评估**：APFS 为严格 Copy-on-Write，崩溃事务未执行 `apfs_checkpoint_end`，`vol=0` 与 `vol=1` 盘面均停留在挂载前的干净检查点（零损坏）；但在本次 Linux 启动周期内无法再卸载或挂载 `/dev/nvme0n1p4`。
+- **硬规则备忘**：使用 `linux-apfs-rw` 操作同一 APFS 容器时，**严禁同时读写挂载两个卷**，必须先 `sync && umount` 并 `blockdev --flushbufs` 后再挂载另一个卷。
+
+### 3. 重启后 Linux 侧补完 APFS 部署（一次性执行，约 10 秒）
+重启时在 UniXNU 菜单选择 **Omarchy Linux**（若直接进 macOS，当前 `kc-x1e.macho.trustcache` 同时兼容原版与补丁版 `MenuBarAgent`，亦可正常启动但 NativeMetal 仍为旧版 `v59`、灵动岛未隐藏），进入 Linux 后执行：
+```bash
+sudo bash ~/Snapdragon-Hackintosh/build/deploy-macos-after-reboot.sh
+```
+该脚本严格按**单卷串行挂载 → `sync && umount` → `blockdev --flushbufs`** 顺序完成：
+1. 单独挂载 `vol=1`（Data）：备份 `v59` 至 `.NativeAdrenoMetalV2.bundle.v59.bak`，安装新版 `NativeAdrenoMetalV2.bundle`（`91d38c1 + PR #20`，SHA-256 `d0edac19...`），同步本轮修改文件、最新 `VERIFY-DEV.md`（属主 `501:20`）与 `linux-dev-<hash>.bundle` 至 macOS 目录，卸载刷盘；
+2. 单独挂载 `vol=0`（System）：预检通过后替换 `MenuBarAgent`（`0755 root:wheel`, `7570555c...`）与 `CodeResources`（`0644 root:wheel`, `7bc6b26c...`），校验 SHA-256，卸载刷盘；
+3. 只读回读 `vol=1` 校验两端 `VERIFY-DEV.md` 一致后卸载，并重新 `efibootmgr --bootnext 0003`。
+
+### 4. 回 macOS 端全项验收清单（完成第 3 节并重启进 macOS 后执行）
+1. **同步 macOS 仓库**：
+   ```bash
+   cd ~/Documents/"yoga on mac"/Snapdragon-Hackintosh
+   git bundle verify ../linux-dev-latest.bundle && git pull --ff-only ../linux-dev-latest.bundle dev
+   ```
+2. **验收 ① — AppleSMC `type-0/1` 新 KC 实机日志**：
+   ```bash
+   log show --last 5m --style compact --predicate 'eventMessage CONTAINS "X1EAppleSmc" OR process == "thermalmonitord"' | tail -n 40
+   # 预期：出现 "X1EAppleSmc: published minimal AppleSMC stand-in (type-0/1)"，不再出现 thermalmonitord type=0 被拒刷屏
+   ```
+3. **验收 ② — `test_x1e_s2idle.sh` macOS 直接运行复验（无需手动加 `-Wno-macro-redefined`）**：
+   ```bash
+   bash tools/stage1-kernel/test_x1e_s2idle.sh
+   # 预期：plain 与 sanitizers (UBSan) 两轮 #1–#28 全部 PASS
+   ```
+4. **验收 ③ — NativeMetal `91d38c1 + PR #20` 三个探针回归对照**：
+   ```bash
+   shasum -a 256 /Library/GPUBundles/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2
+   # 预期：d0edac19f46f14d7ae48932b4c7a89526efb1175859674cb6b9b3e08cfec02a2
+   cd tools/stage4-native-metal/probes
+   xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation sysmem_layer_chain.mm -o /tmp/layers
+   xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation -framework IOSurface surface_callback_order.mm -o /tmp/surface_order
+   xcrun clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation submission_wait.mm -o /tmp/submission_wait
+   for i in 1 2 3; do /tmp/layers; /tmp/surface_order --require-visible; /tmp/submission_wait --require-submit; done
+   NATIVE_METAL_SURFACE_CALLBACK=0 /tmp/surface_order
+   # 预期：
+   # - layers：3/3 rc=0，target=0/1 均为 bad_voxels=0/32768 bad_planes=0/32
+   # - surface_order --require-visible：3/3 rc=0，early=0 stale=0 order_errors=0（关闭开关对照仍应出现 early）
+   # - submission_wait --require-submit：3/3 rc=0，gate_timeouts=0 errors=0
+   # 一键回退 v59（若遇异常）：
+   # sudo bash -euo pipefail -c 'rm -rf /Library/GPUBundles/NativeAdrenoMetalV2.bundle && cp -R /Library/GPUBundles/.NativeAdrenoMetalV2.bundle.v59.bak /Library/GPUBundles/NativeAdrenoMetalV2.bundle && killall -HUP WindowServer'
+   ```
+5. **验收 ④ — 灵动岛按需隐藏（26C60）**：
+   ```bash
+   sw_vers -buildVersion && sysctl -n hw.model && pgrep -x MenuBarAgent
+   codesign --verify --strict --all-architectures /System/Library/CoreServices/MenuBarAgent.app
+   # 预期：26C60、Mac17,11、MenuBarAgent 正常运行、codesign 通过；空闲时顶部无常驻黑色胶囊，发起屏幕共享/隔空投送时活动卡片正常弹出，断开 15 秒后隐藏。
+   # 若需回退：在 Linux 单独挂载 vol=0 恢复 build/dynamic-island/orig-backup/{MenuBarAgent,CodeResources}，并恢复 build/efi-old-backups/kc-x1e.macho.trustcache.bak-20261219-pre-island。
+   ```

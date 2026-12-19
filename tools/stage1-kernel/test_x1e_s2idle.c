@@ -29,7 +29,9 @@
 #define PROCESSOR_OFF_LINE 0
 #define KERN_SUCCESS 0
 #define USEC_PER_SEC 1000000u
+#ifndef __unused
 #define __unused __attribute__((unused))
+#endif
 #define STARTUP(a,b,c)
 #define PE_parse_boot_argn(...) false
 #define os_atomic_load(p,order) atomic_load_explicit(p, memory_order_##order)
