@@ -2492,3 +2492,38 @@ sudo bash ~/Snapdragon-Hackintosh/build/deploy-macos-after-reboot.sh
    for i in 1 2 3; do /tmp/layers; /tmp/surface_order --require-visible; /tmp/submission_wait --require-submit; done
    # 预期：三组探针 3/3 全部 rc=0，layers 默认即 target=0/1 均 bad_voxels=0/32768 bad_planes=0/32
    ```
+
+---
+
+<a id="cdsp-npu-round16-verify"></a>
+
+## 三十六、2026-12-19 Hexagon CDSP NPU 第十六轮复测与 `kill -9` `?E+` 死锁根因定位
+
+### 1. 产物核对与主基准实测（2026-12-19 15:15，macOS 27.3 `26C60` / 新 KC `a5eed0df...`）
+- **产物校验（实测 PASS）**：已确认第十六轮交叉编译产物就位：
+  - `/usr/local/lib/libcdsprpc.dylib`：`4c109047793299b1dcf1461bc7171f90770d4944806d28cc3902de1f5ca06349`
+  - `/usr/local/bin/x1e_npu_bench`：`59419871cd594e05402ec8cd3f85377b88d276186fb4475981cc500165198619`
+  - `/usr/local/bin/x1e-npud`：`a4f29766560eaad3a305ea6c864452a020e8e38bac816be616820dd429568137`
+  - `/usr/local/lib/dsp/libx1e_npu_skel.so`：`8500cae334138fce19caaec003ec82765cc2b5bed5911642cc360e0b368a7965`
+  - `/usr/local/lib/dsp/fastrpc_shell_unsigned_3`：`0cc56488dabbad3f79a2933755bf32e8835274a5947d22a54db1585b6c03f653`
+- **CDSP 拉起与全套主基准（实测 PASS）**：
+  - `sysctl -w debug.x1e_cdsp_pas=2`（`CTLFLAG_ANYBODY` 免 `sudo`）：`0 -> 11`，**56 ms** 拉起（`class=OK`, `glinkUp=1`, `rootPdStage=5`）。
+  - `/usr/local/bin/x1e_npu_bench` 主链路全部通过（`invOk=1651, invErr=0, invTo=0`）：
+    - `x1e_npu_open(unsigned=1)`：`30.66 ms`（`cb=2, bank=68, sid=0xc02, clientId=100`）；`module_open(libx1e_npu_skel.so)` `rc=0`；`SYS_INFO` Hexagon v73 / 8 MB VTCM / `hmx_flags=0x3` / `1402 MHz`；
+    - `ECHO 1000x`：`0.169 ms`；`GEMM_FP16 1024³`：`4.48 ms`（`479.24 GFLOPS`）；`HMX_GEMM_FP16_PREPACK 1024³`：`4.41 ms`（`0.487 TFLOPS`, `max_err=0.000002`）；`HMX_GEMM_UNALIGNED_BIAS_SILU`：`max_err=0.000229`；`HMX_CONV3X3_NHWC`：`1.46 ms`（`158.09 GFLOPS`）；`HVX_DWCONV3_NHWC`：`3.66 ms`（`3.94 GFLOPS`）；`EXEC_GRAPH_6LAYER_CNN`：`2.87 ms`（`max_err=0.000005`）；`EXEC_GRAPH_8LAYER_VTCM 512³`：`1.55 ms`（**`1.388 TFLOPS`**）；`STRESS_HMX_500x`：`224.60 ms`（`0.449 ms/iter`, `fail=0`）。
+  - **`HMX_GEMM_W8A8` 仍复现既有误差/低速（实测）**：`64×32×32 max_err=0.799629`，`1024³ avg=113.92 ms`（`18.9 GOPS`, `sample_err=0.098000`）。代码核对确认上游 `upstream/main`（`5057ceb`）未修改 `npu_hmx_ops.h` 的 W8A8 路径。
+
+### 2. `kill -9` 泄漏回归测试复现 `?E+` 并锁定根因（实测 + 源码实锤）
+- **实测现象**：`x1e_npu_bench` 第 6 步 `fork()` 子进程（`PID 4100`）执行 `x1e_npu_open` + `alloc` + `perf_vote` 后由父进程（`PID 4098`）发 `SIGKILL`，子进程立即永久卡死在 **`?E+`** 不可中断内核退出态，父进程阻塞于 `waitpid`；`ioreg -r -c X1ECdspUserClient -l` 显示 `X1ECdspUserClient`（`IOUserClientCreator = "pid 4100, x1e_npu_bench"`）未销毁，`debug.x1e_cdsp_stats` 停在 `activeNpu=1 cbMask=0x3 tx=1653 rx=1651`（2 个滞留在途 RPC：Root PD listener + 子进程 User PD `next2` listener）。
+- **源码实锤根因（`a1625f6` 引入的鸡生蛋死锁）**：
+  1. `tools/cdsp-npu/libcdsprpc.c:491-493` 与 `tools/stage1-kc/native-cdsp/X1ECdspService.cpp:1907` 在 `a1625f6` 中将反向 RPC `adsp_listener next2` 改为 `timeoutMs = 0` 无限等待，依赖 `X1ECdspUserClient::cleanupClient()` 唤醒返回 `-ECONNRESET`；
+  2. 但 `tools/stage1-kc/native-cdsp/X1ECdspService.cpp:415-421` 的 `muxSubmitInvoke()` 等待循环写死了 **`assert_wait_deadline(..., THREAD_UNINT, dl)` 且未检查 `thread_block()` 返回值**；
+  3. 进程收到 `SIGKILL` 时，XNU `task_terminate` 必须先等全部用户线程（含阻塞在 `next2` 内的 `userpd_listener_main`）离开内核退出，**之后**才会销毁任务 Mach IPC 端口并调用 `X1ECdspUserClient::clientDied()` → `cleanupClient()`；
+  4. `userpd_listener_main` 处于 `THREAD_UNINT` + `timeoutMs == 0` 死循环无法被 `SIGKILL` 中断 → `task_terminate` 永不完成 → `clientDied()` / `cleanupClient()` 永不被调用 → `slot.done` 永不置 1，形成绝对死锁。（注：核对 `upstream/main` `5057ceb` 的 `muxSubmitInvoke()` 同样为 `THREAD_UNINT`，仅因上游 `libcdsprpc.c` 保留有限超时未暴露永久卡死。）
+- **环境备注**：本次开机周期内残留 1 个 `?E+` 进程（`PID 4100`，占 `cb=2 / activeNpu=1`），不影响日常使用，下次重启自动清空；当前若需再次复测主基准请加 `--no-leak-test` 参数跳过 `kill -9` 段。
+
+### 3. Linux 侧修复待办（归入下次 KC 重编窗口）
+1. **根治 `X1ECdspService.cpp` `SIGKILL` `?E+` 死锁**：
+   - 为 `muxSubmitInvoke()` 增加可中断参数（对用户态 `handleInvoke` 特别是 `isLst` / `timeoutMs == 0` 启用）：改用 **`THREAD_ABORTSAFE`**，检查 `wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);`，若 `wr == THREAD_INTERRUPTED` 立即归还 `slot.used` 并返回 `-EINTR`；
+   - 在 `handleInvoke()` 收到 `isLst && rc == -EINTR` 时，将该 `cslot` 记入独立的 `fAbortedCtrlSlotMask`（不归还 `fCtrlSlotMask` 空闲池，防止随后 `cleanupClient()` 的 `INIT_RELEASE` 复用 DSP 仍在引用的 `slotIova`），并在 `cleanupClient()` 排空循环改判 `(fCtrlSlotMask & ~fAbortedCtrlSlotMask) == 0u`，实现 `kill -9` 毫秒级安全退出且零 DMA 重叠。
+2. **可选同步项**：同时可评估排查 `npu_hmx_ops.h` / `npu_graph.h` 的 `HMX_GEMM_W8A8` 精度与性能问题，以及按需参考上游 `upstream/main`（`5057ceb`）的 `tools/cdsp-npu/{boot.sh,manage-boot.sh}` 与 `5ccaedf..5057ceb` 的 NPU/ANE 路线。
