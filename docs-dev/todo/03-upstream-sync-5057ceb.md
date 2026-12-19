@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: macos-upstream-boot-ok-apps-mem-unsupported
+status: macos-apps-mem-hmx-graph-pass-live-text-and-npud-exit-fail
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -185,3 +185,64 @@ session_closed
 - **推断 / 下轮**　NPU 复验候选若需保持用户原先的日常性能/温控体验，需复核或移植原 fork 的 GPU/CPU 调频默认值、gov=4、跨环同步及相关驱动实现，并与上游 ABI 兼容；只重写启动参数无法恢复缺失的内核功能。本次为只读排查，实时参数、HUD 偏好及 ESP 均未修改。
 
 - **用户决定（2026-12-19）**　暂时接受上游原生 GPU/CPU 默认性能配置，X1EHud 显示「自定」也暂不处理。NPU 后续修复继续维持这套性能参数；fork 的静音均衡 / 流畅均衡、`gov=4` 和 GPU 跨环同步保留上述差异及历史实测，待用户对功耗、噪音、流畅度或其他体验不满意并提出恢复时，再按需复核和恢复。当前不安排性能档位迁移或调整。
+
+
+## 8. 2026-12-19 第二十轮 Linux 复核与独立候选（未部署）
+
+**现场与停测范围**　从 macOS 的 dev 快进至 `ea32063`，保留第 7 节及 HUD 记录。只读复核原验收清单 12/12。上次 macOS 的 iSC 环已回卷，末尾为正常重启流程，当前保留片段中未找到 CDSP 故障现场。诊断依据为第 7 节实机反向 RPC 记录和本轮同请求对照。现场能打开 User PD 并读取 skel，随后 `apps_mem` open 报 0x5，加载 ELF 头失败，npud 返回 -2。没有进程被强杀的证据。未到 HMX、实况文本或 T02 强杀 / W8A8 验收。
+
+**改动**　在 `t03/5057ceb-isc-480k` 分支的 `2ee9c93` 上移植 `74a2e60` 和 `a1625f6` 的相关部分（源码树 `dea44f69716f`）。保留上游 IRQ、coherent、Metal、启动守卫、性能参数和 480 KiB 日志环。dev 驱动保持原状。
+
+- 内核和 libcdsprpc 共享 ABI v2。保留 SurfaceRW=10，新增 MemMap=11、MemUnmap=12。新库直连时在创建 User PD 前拒绝不匹配的内核。只为 User PD 加载器创建专属映射，串行化页表变更，按归属唤醒挂起的 RPC，解映射失败保留记录。超时退出时由尚在运行的监听线程回收会话。
+- **离线实测**　对原版与候选发送相同 remotectl_open 请求，原版 `rc=0x5 handle=0 dlret=5`，候选注册模拟回调后 `rc=0 handle=2 dlret=0`。句柄 2 指 apps_mem，DSP 模块句柄仍待真机验证。ASan/UBSan 宿主 3 项通过，含 32/64 位映射与解映射、无回调、无效参数和短回复缓冲。另用抽取的关闭逻辑模拟 200 次正常退出和 1 次超过 3 秒的延迟退出，均只回收一次。输出比较 30 项、Python 4+4 项通过，Hexagon QEMU DWConv3 结果 PASS。
+- **离线实测**　26C60 KC_ONLY 重链及原版校验通过，Darwin 27.3.0，108 成员，444 区段无重叠，94 Apple kext 匹配。对照上轮 54 个对象，5 个变化限于 CDSP 和共享 FastRPC 的 GopDisplay，NVMe 对象、trustcache、gpuaddon 及菜单不变。Hexagon 两个 LOAD 均为 0x1000，RX / RW 不重叠。此前 0x10000 对齐是否独立导致失败尚未验证。Linux 使用本机 macOS 26.1 SDK 与 ld64.lld 交叉链接 arm64 库，37 个导出符号与上机库一致，含 ad hoc 签名，未在 Mac 上做 codesign 或装载验证。
+- **产物**　独立工作树的 `build/SHA256.linux` 10 项核对通过。上轮 9 项已保留在 `build/pre-apps-mem/` 并校验。候选 SHA-256 如下。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| kc-x1e.macho | `fad527c8a6de995524351569731212125b0b8dce4fc576b5efd0874d1004bb68` |
+| libcdsprpc.dylib | `1e12422b1ee0d83908efa65fccb9b217c7bd132d785646a1e95a5ceba9cfb016` |
+| libx1e_npu_skel.so | `fe477e3f237a7c1a31df681bf707f70e4b6e983829a00a09e5792b0352b06832` |
+
+**待验证**　当前 ESP、运行库、两份 DSP、旧 verify 套件和 ANE 服务均保持第十九轮状态。后续取得部署确认、备份并核对签名后，需成套部署 KC 和配套文件、ABI v2 库及两份 DSP，更新独立验收清单。旧 start.sh 会直接启动 npud，不能代替首次独立模块检查。干净启动先过 60 秒 VPU 守卫，只启动一次 PAS，确认 apps_mem、map/unmap、非零 module_open 句柄和关闭回收，再启动单个 npud，核对 hmx=1、vtcm=8192、空闲恢复、graph 及实况文本。任一步失败即停，保留首错与统计。
+
+## 9. 2026-12-19 第二十轮部署（候选 `69c2099`，dev 文档基线 `7e10d92`）
+
+**Linux 实测**　先比对第十九轮启动文件、运行库、两份 skel、Metal 及两端记录。已在 Linux 仓库 `build/esp-backup/pre-t03-abi2-*` 留存 GPT、ESP 镜像、UniXNU、Data 原文件、三份文档和摘要。ESP 仅更换第 8 节的 KC 和同次 ADT，未改菜单、DarwinBoot、trustcache、gpuaddon、BootOrder 或 BootNext。唯一 macOS 27 条目为 979/1023 字节，保留 Linux 和 Windows 回退。Data 仅替换 libcdsprpc.dylib 和两处 libx1e_npu_skel.so，保留原件为同路径 .before-abi2。已核对两端安装文件并重新只读挂载 Data 回读。未切换 ANE 服务或新增自动启动作业。
+
+**验收准备**　新入口 `verify-v2` 与旧 `verify` 分开保存。Linux 交叉构建的 module-check 和 ABI v2 库分别通过 9 页、22 页 ad hoc CodeDirectory 摘要检查。外层脚本 15 个模拟场景通过。Mac 上的 codesign、动态装载和 CDSP 硬件调用仍待实测。首次进入 macOS 后，在 Mac 项目根目录运行：
+
+```bash
+cd build/upstream-npu-5057ceb/verify-v2
+sudo bash start.sh
+```
+
+脚本检查签名与内容，等待 60 秒并二次确认 VPU，就绪后只尝试一次 PAS。先用独立 User PD 打开并关闭模块，确认 apps_mem、映射、解映射和回收，要求 activeNpu=0、cbMask=0x1 且无调用错误、超时，随后才在前台启动唯一 npud。另开终端执行 `/usr/local/bin/x1e-ane-stat`，核对 online、hmx=1、vtcm=8192。失败保留首次报错、Module log 路径及 stats，本次启动不要重复写 PAS 或再跑旧脚本。如黑屏或复位，下一次直接进 Linux 取 iSC 日志。回退需配套恢复上轮 KC、ADT、库和两份 DSP，不得单换内核。此轮未重启，未验证 HMX、空闲恢复或实况文本。
+
+
+## 10. 2026-12-19 第二十轮 macOS 实机验收（ABI v2 / `69c2099`）
+
+**结论（实测）**　上轮 `apps_mem` 加载故障已消除，NPU HMX 和 graph 空闲恢复均通过。Live Text 已实际调用 NPU，但识别准确性未通过；新增 npud 接收正常退出信号后不退出的问题。候选尚未完成用户端功能闭环。
+
+| 项目 | 实机结果 |
+| --- | --- |
+| 26C60 启动 / VPU | 23:18:11 启动，Darwin 27.3.0，至 23:31 未重启；VPU 一直 `st=20 err=0 sysErr=0`。 |
+| 完整性 / 签名 | verify-v2 8/8 SHA-256 通过，4 项安装的 host 可执行/库逐字节匹配且签名通过；两份 DSP 模块摘要匹配；module-check 与 Metal 签名通过。DSP 两个 LOAD 的 `p_align=0x1000`，RX/RW 不重叠。 |
+| CDSP / IRQ / coherent | 单次 PAS 启动 `readyMs=53`，`stage=11 glinkUp=1 rootPdStage=5 class=OK`；IRQ、coherent 均成功。 |
+| 独立 User PD | `get_info rc=0 abi=2 ready=1 glink=1`；`apps_mem` open 返回 0；2 次 map（0x1000 / 0x3f000）及 2 次 unmap 均 `kr=0 dsp=0`；`module_open rc=0 handle=32154416`，`module_close rc=0`、`session_closed`；回收后 `tx=31 rx=30 invOk=30 invErr=0 invTo=0 activeNpu=0 cbMask=0x1`。 |
+| HMX / npud | 单一进程 READY，arch=0x73、HVX=1024、HMX flags=0x3、hmx=1、1400 MHz、VTCM=8192 KB。 |
+| NPU graph | 强制 daemon 路径 64×64 FP16 GEMM，分别等待 0/500/1000/15000 ms 后执行，4 次均 rc=0、4096/4096 元素正确、max_err=0；主机端耗时 0.246/0.263/0.249/0.796 ms。daemon `exec_graph=4 err=0 activeBufs=0`。此前 500 ms 后超时在此候选此负载未复现。 |
+| Live Text | **未通过准确性。** 首次切换 ANE 服务后返回 No text，mediaanalysisd 有 XPC 4099、E5RT compile 11；依上游手册一次 kickstart 后识别返回 rc=0、11957.108 ms，但六行明文仅输出两行残缺文本（`A103`、`才电脑和充电器`）。实际 `exec_graph` 4→10、prepack 0→20、x1e-aned invokes=26 errs=0、bridge compile_ok=7 eval_ok=5 eval_err=0。 |
+| npud 正常退出 | **未通过。** 临时 ANE 服务退出后向同一 daemon 发送 SIGTERM，等待 25 秒未退出；再采样并发送 SIGINT，等待 15 秒仍在线。未强杀。 |
+
+### Live Text 诊断及下一轮复现
+
+- **实测**　首次 mediaanalysisd 沿用已失效旧 Apple ANE XPC 连接；重启 gui mediaanalysisd 后 x1e-aned 收到请求，NPU 确有 graph 增量，不能将识别缺字归为未调用 NPU。上游样张明文 6 行、Apple 原生独立基准上一轮不可用；本轮按同一个样张及明文判断准确性，未运行正式 30 次计时。
+- **实测**　gate `x1e_fd27f07bc736f581` 为 `DEMOTED_CPU`，cos=0.9924220，mismatch out=5 idx=57883 max_abs=0.010826 rel_l2=0.149319 norm_ratio=0.9076。识别 Espresso `esp_38ca3eabefa0ecea#w250` 为 `PROBING`，pass_cnt=1，cos=0.9999996、max_abs=0.01172、rel_l2=0.00098、copyB=0；两个 `main_ane_384` gate 为 PROBING（pass_cnt=2/1，cos=0.9999999）。未观察到相应 `PROMOTED_NPU`。相关 gate 状态保存在本机 `/var/db/x1e-ane/gate_status.tsv`。
+- **推断 / 待验**　先以同一图像核对检测组件、CPU 回退路径的正确性及各模型 gate，与上游对应模型的输入/输出约定做对照；再定位缺行与错字。不得仅凭 graph 增量或高余弦认定整图识别通过，勿降低精度门限掩盖问题。此前 Apple 原生服务也不能提供可信基准，因此尚未证明缺字直接由 ABI v2 或某个 gate 引发。
+
+### 退出异常和最终系统状态
+
+- **实测**　回退脚本第一次在 `bootout` 后立即 `print` 时 x1e-aned 尚在退出，二次核对已卸载后回退成功。Apple `com.apple.aned`、`com.apple.aneuserd` 均已恢复启用并运行，临时 `/Library/LaunchDaemons/com.x1e.aned.plist` 已删除；无 npud 自动启动作业。媒体分析服务已重新启动。gate/诊断记录留在本机。
+- **实测**　npud 发送 SIGTERM 后仍在线，2 秒 sample 中主线程在 `poll`（1731/1732 样本），DSP worker 在 `__psynch_cvwait`，UserPD listener 在 `userpd_listener_main → invoke_direct_raw → IOConnectCallStructMethod → mach_msg2_trap`（1732/1732）。随后的 SIGINT 亦未退出；`ps -M` 显示 listener 线程 U。此时 `activeNpu=0 cbMask=0x3 activeBufs=0`，`invErr=0`，PAS 仍 OK；`invTo` 周期增加与上游 libcdsprpc 的 2500 ms listener idle poll 注释和当前计数速率相符，4 次 graph 无调用超时。未证实 SIGTERM/SIGINT 的具体投递障碍。须在 Linux 下复核 daemon 信号入口、reader 取消和 listener 生命周期；不要把此异常与已通过的独立 User PD 正常回收混为一谈。
+- **实测**　最终同一 npud 进程仍在线，为保护未退出的 listener，当前开机周期 IRQ / coherent 保持 1。未重复 PAS、未 SIGKILL、未强制重启。系统启动时间未变，VPU Ready，GPU preempt=3、CPU gov=3 符合此前用户决定。下一轮先在干净启动验证 graceful shutdown，再运行上述 Live Text 精度修复和完整基准；Metal NPU 协同及 T02 SIGKILL / W8A8 仍待测。
