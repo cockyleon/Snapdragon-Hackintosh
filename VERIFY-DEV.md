@@ -1,6 +1,6 @@
 # `dev` 分支（`226d5a9`）本次构建改动记录与六项特性逐项验收清单
 
-> **睡眠阶段 1 修复待复测（2026-12-19）** 已修复 `IOService::PMinit()` 在 arm64e PAC 下漏置根电源域 `fPCDFunctionOverride` 的问题，并构建部署新 KC `cb2d9c8d6af8`（默认仍关闭睡眠）。详见[第二十九节修复与复测清单](#s2idle-cb2d9c8d6af8)；请勿使用旧版脚本，先单测阶段 1。
+> **睡眠阶段 1 醒后 Wi-Fi 断联与 20 秒卡死修复待复测（2026-12-19）** KC `cb2d9c8d6af8` 阶段 1 往返实机通过（`count=1 aborts=0 last_reason=clients(7) missing=0`，完整 `0->f` 图形唤醒、GPU 零下电）；现已修复醒后冗余 `power set 1` 拆断连接与 `ath12k_regd_update_chan_list_work()` 单执行器 20 秒阻塞死锁，构建新 KC `58cf901e337c`（默认仍关闭睡眠）。详见[第三十节实测记录](#s2idle-cb2d9c8d6af8-result)与[第三十一节修复与复测清单](#s2idle-58cf901e337c)；请用新版脚本复测阶段 1。
 
 > 构建时间：2026-12-15  
 > 内核分支：`origin/dev` @ `226d5a9`  
@@ -2096,3 +2096,80 @@ sudo bash tools/fetch-xnu-log.sh "$log" && sudo grep -aE 'x1e-sleep|x1e-gpu|x1e-
   3. 日志出现完整检查点链：`will-sleep → will-sleep-priority → gpu-pre → gpu-skip-collapse → clients-down → clients-only → pmrd-wake-req → tasks-resumed → gpu-post → gpu-post-done → clients-up → pmrd-on-done`；
   4. 人工确认屏幕亮度、键鼠、Wi-Fi、蓝牙、音频、文件读写和电池读数均正常。**到此停止，勿直接跳测阶段 2/3。**
 - **若仍黑屏卡死（>90 秒无恢复）**：长按电源键强制关机，**下一次开机务必直接选 Omarchy Linux（先别进 macOS，避免覆盖 iSC 日志环）**，执行 `sudo bash ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh` 保留完整现场。
+
+---
+
+<a id="s2idle-cb2d9c8d6af8-result"></a>
+
+## 三十、2026-12-19 S2Idle 阶段 1 实机通过（KC `cb2d9c8d6af8`）与醒后 Wi-Fi 断联根因
+
+**阶段 1 睡眠往返通过，按计划停止（未测阶段 2/3）；发现并定位醒后 Wi-Fi 断联与 20 秒卡死问题，待回 Linux 修复后再推进。**
+
+### 1. 实机结果（北京时间）
+
+本轮于 `01:30:52` 启动 KC `cb2d9c8d6af8`（运行内核 `kern.uuid = 03ECA561-36EC-3885-AC82-02319ED96B02`），开盖接交流电（100%），运行桌面一次性脚本 `~/Desktop/S2Idle-cb2d9c8d6af8.command`。
+
+| 检查项 | 实测 |
+|---|---|
+| 基线 | `01:36:41` 核对通过。`enable=0 stage=3 flags=0 max_s=0 count=0 aborts=0 missing=0`，`lid_open=1`，`AC Power 100%`。 |
+| 睡眠往返 | **通过**。`01:36:54` 开启阶段 1 并触发 `pmset sleepnow`，`01:37:01` 自动亮屏回到桌面，`01:37:03` 脚本正常退出并恢复 `debug.x1e_sleep_enable=0`（`stage=3 flags=0 max=0`）。 |
+| 核心计数 | `count=1 aborts=0 last_stage=1 last_flags=0 last_reason=clients(7) last_ms=0 missing=0`。 |
+| GPU 与 NVMe | 睡前/返回/测试后均为 `slumber=0 gx=1 entries=1 wakes=1 fail=0`（零下电、零失败、无 `ME_INIT TIMEOUT`）；`[x1e-nvme] WillSleep flush rc=0`。 |
+| PMRD 路径 | `log show` 确认 `ON_STATE->SLEEP_STATE (9->0)` → `SLEEP_STATE->ON_STATE (0->f, tag 410002)`（`fPCDFunctionOverride` 修复生效，相比上版 `0->9, tag 440008` 已触发完整图形唤醒），`kIOMessageSystemWillPowerOn` / `kIOMessageSystemHasPoweredOn` 正常派发至全部驱动与用户态客户端。 |
+| 检查点链 | 脚本 `dmesg` 捕获 `[x1e-nvme] WillSleep flush rc=0`、`Driver PreSleep coordinator entering`、`#1 clients-only reason=clients ... missing=0`、`Driver PostWake coordinator resuming`；`kprintf` 侧完整 12 个检查点需回 Linux 经 `fetch-xnu-log.sh` 读取 iSC 环核对（本轮 macOS 持续运行 20 余分钟后 iSC 环已被 AWDL 周期日志回绕，`seq=712 wrapped=1`）。 |
+| 外设复核 | 屏幕亮回、键鼠正常、蓝牙 `State: On`（`BCM_4355`）、音频 `Yoga Slim 7x Audio`（48 kHz）、电池 `AC 100%`、磁盘读写正常；**Wi-Fi 醒后断联并短暂卡死 20 秒**（手动开关 Wi-Fi 后恢复并稳定在线 15 分钟以上）。 |
+| 现场日志 | 本机桌面保留 `S2Idle-stage1-20261219-013641-kjs8e0` 与 `S2Idle-stage1-20261219-013641-kernel.log`。 |
+
+### 2. 醒后 Wi-Fi 断联与 20 秒阻塞根因分析
+
+1. **实锤根因 1：唤醒后冗余 `power set 1` 未判重，主动拆除现有连接**
+   - 唤醒瞬间（`a80211_log 371.205s` / `kernel.log 01:37:01.092`），`airportd` 下发 `APPLE80211_IOC_POWER = 1`（`a80211: power set 1`），尽管睡前 `gPower` 已为 `1` 且 STA 已连接 5 GHz AP。
+   - `tools/stage1-kc/native-wifi/X1EApple80211.cpp`（`case kPower`，第 1114–1147 行）未对 `on && gPower` 做幂等短路，无条件再次调用 `nw_wifi_power(1)`。
+   - `Ath12kWifi` 的 `nw_wifi_power(1)`（`nw_mainline.c`）无条件执行 `clear_connection(NW_STA_IDLE); epoch++;`（导致发包拒绝 `tx refused/down=456`），并置 `radio.pending = true` 向 `x1e-wpa_supplicant` 发送 `NW_CONTROL_POWER_REQUEST`。
+   - `x1e-wpa_supplicant` 收到 `NW_CONTROL_POWER_REQUEST` 后固定执行 `DISCONNECT` + `REMOVE_NETWORK all`（`01:37:01.136 CTRL-EVENT-DISCONNECTED reason=3 locally_generated=1`），主动拆断原有连接。
+2. **实锤根因 2：`ath12k_regd_update_chan_list_work()` 在单执行器下同步等待 `ATH12K_SCAN_TIMEOUT_HZ`（20 秒）导致工作线程死锁**
+   - `X1EWifi` 自身的休眠协调计数正常（`debug.x1e_wifi_stats`: `sleep: req=0 parked=0 entries=1 wakes=1 timeouts=0`），但对照 `S2Idle-stage1-20261219-013641-kernel.log` 中 `0:109` 线程时间轴（`01:37:01.092` `radio on applied` → `01:37:01.094` `DEAUTHENTICATE` → `01:37:01.296` `monvdev awdl-only rc 0` → `01:37:01.316` `ctl <- request SCAN (0x2)` → **完整静默 20.033 秒** → `01:37:21.329` `monvdev 0` + `scan done: 25 networks`）：
+   - STA 断联触发 `ath12k_mac_op_unassign_vif_chanctx()`（`ath12k/mac.c:12196`），执行 `reinit_completion(&ar->completed_11d_scan); ar->state_11d = ATH12K_11D_PREPARING;`（此时固件并未启动 11d 扫描，需等待后续 `hw_scan` 才启动）。
+   - 上游 `ath12k_regd_update_chan_list_work()`（`ath12k/reg.c:822–845`）对 `ar->state_11d != ATH12K_11D_IDLE`（包含 `PREPARING`）及 `ar->scan.state == STARTING/RUNNING` 调用阻塞式 `wait_for_completion_timeout(..., ATH12K_SCAN_TIMEOUT_HZ)`（`20 * HZ` = 20.0 秒，超时仅打 `ath12k_dbg` 静默日志）。
+   - 在 `Ath12kWifi` 单执行器模型（`lx_rt.c`）下，`ab->workqueue` 在唯一无线工作线程 `0:109` 的 `lx_pump()` 中执行；一旦进入 20 秒阻塞等待，`nw_wifi_control_poll()` 与 `nw_mainline_run()` 均被饿死，用户态 `NW_CONTROL_SCAN` 无法入栈启动 11d 扫描形成死锁，`x1e-wpa_supplicant` 连续两次 8 秒控制 RPC 超时退出（`01:37:09.317` `op=0x2`、`01:37:17.334` `op=0x1`，`errno=60`），直至满 20.0 秒超时后 `01:37:21.329` 才解卡。
+
+---
+
+<a id="s2idle-58cf901e337c"></a>
+
+## 三十一、2026-12-19 S2Idle 阶段 1 醒后 Wi-Fi 修复构建（KC `58cf901e337c`，待实机复测）
+
+### 1. 改动摘要
+1. **修复 `X1EApple80211.cpp` `case kPower` 幂等性（`tools/stage1-kc/native-wifi/X1EApple80211.cpp`）**：
+   - 当 `on && gPower` 时通过 `nw_wifi_status_get(&rawSt)` 检查原始驱动状态：若 `rawSt.state != NW_STA_OFF && rawSt.state != 0xffffffffu`（无线电已处于开启态），直接短路返回而不调用 `nw_wifi_power(1)`，避免 `clear_connection()` 与 `NW_CONTROL_POWER_REQUEST` 强拆已连接的 STA 链路；同时记录 `a80211: power set 1 (already on, state %u; keeping link)`、清除 `gLinkSuppressed`、同步 `x1e_wifi_awdl_radio_power(1)`、唤醒 worker 并上报 `kEvPowerChanged`。
+   - 保留开机 `rawSt.state == NW_STA_OFF` 首次拉起及用户手动关开 Wi-Fi（`on == false` 或 `gPower == false`）的完整路径。
+2. **修复 `ath12k_regd_update_chan_list_work()` 单执行器 20 秒阻塞死锁（`tools/stage5-wifi/build-ath12k-objs.py`）**：
+   - 新增 `patch_reg_nonblocking_chan_list()`（W16）修补 `out/ath12k-src/reg.c`（并将脚本板级补丁摘要纳入 `8021x-enterprise.sha256` 使 `--incremental-awdl` 自动感知重编）：
+     - 忽略未启动固件扫描的 `ATH12K_11D_PREPARING` 状态，仅在 `ar->state_11d == ATH12K_11D_RUNNING` 或 `ar->scan.state` 为 `ATH12K_SCAN_STARTING`/`ATH12K_SCAN_RUNNING` 时将待发列表插回队列头部并通过 `mod_delayed_work(..., msecs_to_jiffies(100))` 非阻塞延后重排（保留 20 秒总上限，超时后同上游复位 `ATH12K_11D_IDLE` 并继续下发 `WMI_SCAN_CHAN_LIST_CMDID`）；
+     - 在 `ath12k_reg_free()` 中同步调用 `cancel_delayed_work_sync(&x1e_reg_chan_defer.dwork)`，防止驱动卸载或 `destroy_workqueue()` 残留武装定时器。
+
+### 2. 离线构建与校验结果
+- **宿主测试与校验**：
+  - `python3 tools/stage5-wifi/test-awdl-host.py`：`PASS: check-wifi-awdl-host (1657 checks, sleep-ack=0 ms)`、`PASS: X1EWifiAwdl.cpp & X1EEthernet.cpp static invariants check`；
+  - `python3 tools/stage1-kernel/verify_stage1.py`：`ALL STAGE 1 OFFLINE CHECKS PASSED`；
+  - `Ath12kWifi` 128/128 编译零错误（`18 symbols left for board / XNU`），`X1EWifi` / `X1EApple80211` / `X1EWifiAwdl` 零错误。
+- **反汇编与符号实锤**：
+  - `ath12k_reg.o` 中 `_ath12k_regd_update_chan_list_work` 仅调用 `_lx_now_ms`、`___ath12k_dbg`、`_ath12k_wmi_send_scan_chan_list_cmd`、`_lx_free`、`_lx_mod_delayed_on`，**零调用 `_lx_pump` / `_lx_idle`**（彻底消除同步阻塞）；`_ath12k_reg_free` 在加锁释放前调用 `_lx_cancel_delayed_sync`。
+  - `kc-x1e.macho` 已嵌入新日志串 `a80211: power set 1 (already on, state %u; keeping link)`。
+- **产物校验值**：
+  - `kc-x1e.macho`：**`58cf901e337c128542da037be38ec460dd62d4a4172beba6ba0e3aa753206d36`**（`108` fileset entries，8 项原生 kext 虚表检查 `0 problem slots`；`com.apple.kernel` UUID `03ECA561-36EC-3885-AC82-02319ED96B02`，`com.x1e.driver.Wifi` UUID **`85463FBA-FCF3-576A-991B-ECB5F3ADA30E`**）
+  - `kc-x1e.macho.adt`：`6d804e1eaefea49b37dc88d11c05bc9936c2c23fff29dfe6855e4e23185505de`
+  - `kc-x1e.macho.gpuaddon`：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`
+  - `kc-x1e.macho.trustcache`：`5fd12444fdaef8b61a58c8bea2424f8f686ce0c421bff6253bdc7aa5e990a1a5`（原样保留）
+  - `config/unixnu.toml`：单个 `macOS 27` 启动项，`args` 长度 **`340 / 1023` 字节**，无睡眠 boot-arg 覆盖。
+
+### 3. 回 macOS 复测阶段 1 步骤
+- 已通过 `deploy-esp.sh --esp /boot` 将新 KC + `.adt` + `.gpuaddon` 部署至 `/boot/EFI/UniXNU/`（自动备份旧 ESP，未改 `BootOrder`），并在 macOS 桌面放置新版一次性验证脚本 **`~/Desktop/S2Idle-58cf901e337c.command`**（追加睡前/醒后 `en0` IP、`debug.x1e_wifi_stats`、`debug.x1e_wifi_a80211_log` 与网关连通性自动记录）。
+- 重启进 `macOS 27`，确认**接通电源、保持开盖、Wi-Fi 已连上网**，在终端运行：
+  ```bash
+  ~/Desktop/S2Idle-58cf901e337c.command
+  ```
+- **通过标准**：
+  1. 阶段 1 计数与 GPU 基线同上轮通过（`count=1 aborts=0 last_stage=1 last_flags=0 last_reason=clients(7) missing=0`，GPU `entries`/`fail` 不变且 `slumber=0 gx=1`）；
+  2. **醒后 Wi-Fi 全程不断联、不卡死**：`en0` 保持同一 IP 且醒后立即可 ping 通网关，无需手动开关 Wi-Fi；`debug.x1e_wifi_a80211_log` 出现 `a80211: power set 1 (already on, state 6; keeping link)`，`debug.x1e_wifi_stats` 中 `sleep: req=0 parked=0 entries=1 wakes=1 timeouts=0`，无 `x1e-wpa_supplicant` RPC 超时或 20 秒卡顿；
+  3. 人工确认屏幕亮度、键鼠、Wi-Fi、蓝牙、音频、文件读写和电池读数均正常。**到此停止，确认通过后再推进阶段 2/3。**

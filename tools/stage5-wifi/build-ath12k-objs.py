@@ -225,6 +225,182 @@ def patch_reg_freq_range():
     p.write_text(s)
 
 
+def patch_reg_nonblocking_chan_list():
+    # W16 (X1E board build): on single-executor lx_rt, ath12k_regd_update_chan_list_work() runs inside
+    # lx_pump() on the sole wireless worker thread. Blocking inside wait_for_completion_timeout(..., 20 * HZ)
+    # starves nw_wifi_control_poll() (8 s x1e-wpa_supplicant RPC timeout) and deadlocks for the full 20 s
+    # whenever STA disconnect leaves ar->state_11d == ATH12K_11D_PREPARING (waiting for a future hw_scan
+    # that cannot be dispatched while lx_pump() is blocked). Defer non-blockingly via a 100 ms delayed
+    # requeue only while a 11d scan or hw scan is genuinely running in firmware, preserving the 20 s cap.
+    p = SRC / "out/ath12k-src/reg.c"
+    s = p.read_text()
+    if "W16 (X1E board build)" in s:
+        return
+    old_work = (
+        "void ath12k_regd_update_chan_list_work(struct work_struct *work)\n"
+        "{\n"
+        "\tstruct ath12k *ar = container_of(work, struct ath12k,\n"
+        "\t\t\t\t\t regd_channel_update_work);\n"
+        "\tstruct ath12k_wmi_scan_chan_list_arg *arg;\n"
+        "\tstruct list_head local_update_list;\n"
+        "\tint left;\n"
+        "\n"
+        "\tINIT_LIST_HEAD(&local_update_list);\n"
+        "\n"
+        "\tspin_lock_bh(&ar->data_lock);\n"
+        "\tlist_splice_tail_init(&ar->regd_channel_update_queue, &local_update_list);\n"
+        "\tspin_unlock_bh(&ar->data_lock);\n"
+        "\n"
+        "\twhile ((arg = list_first_entry_or_null(&local_update_list,\n"
+        "\t\t\t\t\t       struct ath12k_wmi_scan_chan_list_arg,\n"
+        "\t\t\t\t\t       list))) {\n"
+        "\t\tif (ar->state_11d != ATH12K_11D_IDLE) {\n"
+        "\t\t\tleft = wait_for_completion_timeout(&ar->completed_11d_scan,\n"
+        "\t\t\t\t\t\t\t   ATH12K_SCAN_TIMEOUT_HZ);\n"
+        "\t\t\tif (!left) {\n"
+        "\t\t\t\tath12k_dbg(ar->ab, ATH12K_DBG_REG,\n"
+        "\t\t\t\t\t   \"failed to receive 11d scan complete: timed out\\n\");\n"
+        "\t\t\t\tar->state_11d = ATH12K_11D_IDLE;\n"
+        "\t\t\t}\n"
+        "\n"
+        "\t\t\tath12k_dbg(ar->ab, ATH12K_DBG_REG,\n"
+        "\t\t\t\t   \"reg 11d scan wait left time %d\\n\", left);\n"
+        "\t\t}\n"
+        "\n"
+        "\t\tif ((ar->scan.state == ATH12K_SCAN_STARTING ||\n"
+        "\t\t     ar->scan.state == ATH12K_SCAN_RUNNING)) {\n"
+        "\t\t\tleft = wait_for_completion_timeout(&ar->scan.completed,\n"
+        "\t\t\t\t\t\t\t   ATH12K_SCAN_TIMEOUT_HZ);\n"
+        "\t\t\tif (!left)\n"
+        "\t\t\t\tath12k_dbg(ar->ab, ATH12K_DBG_REG,\n"
+        "\t\t\t\t\t   \"failed to receive hw scan complete: timed out\\n\");\n"
+        "\n"
+        "\t\t\tath12k_dbg(ar->ab, ATH12K_DBG_REG,\n"
+        "\t\t\t\t   \"reg hw scan wait left time %d\\n\", left);\n"
+        "\t\t}\n"
+        "\n"
+        "\t\tath12k_wmi_send_scan_chan_list_cmd(ar, arg);\n"
+        "\t\tlist_del(&arg->list);\n"
+        "\t\tkfree(arg);\n"
+        "\t}\n"
+        "}"
+    )
+    new_work = (
+        "/* W16 (X1E board build): non-blocking channel-list update for single-executor lx_rt */\n"
+        "static struct {\n"
+        "\tstruct delayed_work dwork;\n"
+        "\tstruct ath12k *ar;\n"
+        "\tu64 deadline_ms;\n"
+        "\tbool initialized;\n"
+        "} x1e_reg_chan_defer;\n"
+        "\n"
+        "static void x1e_reg_chan_defer_cb(struct work_struct *work)\n"
+        "{\n"
+        "\tstruct ath12k *ar = x1e_reg_chan_defer.ar;\n"
+        "\tbool pending;\n"
+        "\n"
+        "\t(void)work;\n"
+        "\tif (!ar || !ar->ab)\n"
+        "\t\treturn;\n"
+        "\tspin_lock_bh(&ar->data_lock);\n"
+        "\tpending = !list_empty(&ar->regd_channel_update_queue);\n"
+        "\tspin_unlock_bh(&ar->data_lock);\n"
+        "\tif (pending)\n"
+        "\t\tqueue_work(ar->ab->workqueue, &ar->regd_channel_update_work);\n"
+        "\telse\n"
+        "\t\tx1e_reg_chan_defer.deadline_ms = 0;\n"
+        "}\n"
+        "\n"
+        "void ath12k_regd_update_chan_list_work(struct work_struct *work)\n"
+        "{\n"
+        "\tstruct ath12k *ar = container_of(work, struct ath12k,\n"
+        "\t\t\t\t\t regd_channel_update_work);\n"
+        "\tstruct ath12k_wmi_scan_chan_list_arg *arg;\n"
+        "\tstruct list_head local_update_list;\n"
+        "\tbool busy_11d, busy_scan;\n"
+        "\tu64 now_ms;\n"
+        "\n"
+        "\tINIT_LIST_HEAD(&local_update_list);\n"
+        "\n"
+        "\tspin_lock_bh(&ar->data_lock);\n"
+        "\tlist_splice_tail_init(&ar->regd_channel_update_queue, &local_update_list);\n"
+        "\tbusy_scan = (ar->scan.state == ATH12K_SCAN_STARTING ||\n"
+        "\t\t     ar->scan.state == ATH12K_SCAN_RUNNING);\n"
+        "\tspin_unlock_bh(&ar->data_lock);\n"
+        "\n"
+        "\tif (list_empty(&local_update_list)) {\n"
+        "\t\tif (x1e_reg_chan_defer.ar == ar)\n"
+        "\t\t\tx1e_reg_chan_defer.deadline_ms = 0;\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\n"
+        "\t/* ATH12K_11D_PREPARING has no firmware scan in flight; only defer for RUNNING. */\n"
+        "\tbusy_11d = (ar->state_11d == ATH12K_11D_RUNNING);\n"
+        "\tif (busy_11d || busy_scan) {\n"
+        "\t\tnow_ms = lx_now_ms();\n"
+        "\t\tif (!x1e_reg_chan_defer.initialized) {\n"
+        "\t\t\tINIT_DELAYED_WORK(&x1e_reg_chan_defer.dwork,\n"
+        "\t\t\t\t\t  x1e_reg_chan_defer_cb);\n"
+        "\t\t\tx1e_reg_chan_defer.initialized = true;\n"
+        "\t\t}\n"
+        "\t\tif (x1e_reg_chan_defer.ar != ar || !x1e_reg_chan_defer.deadline_ms) {\n"
+        "\t\t\tx1e_reg_chan_defer.ar = ar;\n"
+        "\t\t\tx1e_reg_chan_defer.deadline_ms = now_ms + 20000ULL;\n"
+        "\t\t}\n"
+        "\t\tif (now_ms < x1e_reg_chan_defer.deadline_ms) {\n"
+        "\t\t\tspin_lock_bh(&ar->data_lock);\n"
+        "\t\t\tlist_splice_init(&local_update_list,\n"
+        "\t\t\t\t\t &ar->regd_channel_update_queue);\n"
+        "\t\t\tspin_unlock_bh(&ar->data_lock);\n"
+        "\t\t\tmod_delayed_work(ar->ab->workqueue,\n"
+        "\t\t\t\t\t &x1e_reg_chan_defer.dwork,\n"
+        "\t\t\t\t\t msecs_to_jiffies(100));\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n"
+        "\t\tif (busy_11d)\n"
+        "\t\t\tar->state_11d = ATH12K_11D_IDLE;\n"
+        "\t\tath12k_dbg(ar->ab, ATH12K_DBG_REG,\n"
+        "\t\t\t   \"reg chan list defer timed out (11d=%d scan=%d)\\n\",\n"
+        "\t\t\t   busy_11d, busy_scan);\n"
+        "\t}\n"
+        "\tif (x1e_reg_chan_defer.ar == ar)\n"
+        "\t\tx1e_reg_chan_defer.deadline_ms = 0;\n"
+        "\n"
+        "\twhile ((arg = list_first_entry_or_null(&local_update_list,\n"
+        "\t\t\t\t\t       struct ath12k_wmi_scan_chan_list_arg,\n"
+        "\t\t\t\t\t       list))) {\n"
+        "\t\tath12k_wmi_send_scan_chan_list_cmd(ar, arg);\n"
+        "\t\tlist_del(&arg->list);\n"
+        "\t\tkfree(arg);\n"
+        "\t}\n"
+        "}"
+    )
+    assert s.count(old_work) == 1, "regd_update_chan_list_work mark"
+    s = s.replace(old_work, new_work, 1)
+
+    old_free = "void ath12k_reg_free(struct ath12k_base *ab)\n{\n\tint i;\n\n\tmutex_lock(&ab->core_lock);"
+    new_free = (
+        "void ath12k_reg_free(struct ath12k_base *ab)\n"
+        "{\n"
+        "\tint i;\n"
+        "\n"
+        "\tif (x1e_reg_chan_defer.initialized &&\n"
+        "\t    (!x1e_reg_chan_defer.ar || x1e_reg_chan_defer.ar->ab == ab)) {\n"
+        "\t\tcancel_delayed_work_sync(&x1e_reg_chan_defer.dwork);\n"
+        "\t\tx1e_reg_chan_defer.ar = NULL;\n"
+        "\t\tx1e_reg_chan_defer.deadline_ms = 0;\n"
+        "\t}\n"
+        "\n"
+        "\tmutex_lock(&ab->core_lock);"
+    )
+    assert s.count(old_free) == 1, "ath12k_reg_free mark"
+    s = s.replace(old_free, new_free, 1)
+
+    if p.is_symlink():
+        p.unlink()
+    p.write_text(s)
+
+
 def patch_dp_peer_id_zero():
     # W11: WCN7850 firmware validly assigns peer_id 0 on radio power/reconnect rotation;
     # ath12k_dp_peer_find_by_peerid() mistakenly rejected !peer_id as invalid, dropping all RX/TX data-plane frames.
@@ -344,10 +520,12 @@ def refresh_bridge():
 
 def build(incremental):
     enterprise_digest = patch_8021x_enterprise()
+    board_patch_digest = hashlib.sha256(
+        f"{enterprise_digest}:{Path(__file__).read_bytes().hex()}".encode()
+    ).hexdigest()
     enterprise_stamp = OBJ / "8021x-enterprise.sha256"
     enterprise_current = (
-        not enterprise_digest
-        or (enterprise_stamp.is_file() and enterprise_stamp.read_text().strip() == enterprise_digest)
+        enterprise_stamp.is_file() and enterprise_stamp.read_text().strip() == board_patch_digest
     )
     lines = [line.strip() for line in (SRC / "tools/sources.txt").read_text().splitlines()]
     jobs = [job(line) for line in lines if line and not line.startswith("#")]
@@ -358,6 +536,7 @@ def build(incremental):
             return refresh_bridge()
     patch_bhie_hooks()
     patch_reg_freq_range()
+    patch_reg_nonblocking_chan_list()
     patch_dp_peer_id_zero()
     with tempfile.TemporaryDirectory(dir=OBJ) as directory:
         staging = Path(directory)
@@ -376,8 +555,7 @@ def build(incremental):
             (staging / dest.name).replace(dest)
         (staging / "undefined.txt").replace(OBJ / "undefined.txt")
         (staging / "objects.json").replace(manifest)
-        if enterprise_digest:
-            enterprise_stamp.write_text(enterprise_digest + "\n")
+        enterprise_stamp.write_text(board_patch_digest + "\n")
     print(f"{len(missing)} symbols left for board / XNU -> {OBJ / 'undefined.txt'}")
     return 0
 

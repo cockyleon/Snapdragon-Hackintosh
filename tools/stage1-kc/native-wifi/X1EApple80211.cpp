@@ -1114,6 +1114,21 @@ int apple80211(bool set, apple80211req &rq)
             if (copy_in(rq, in, sizeof in))
                 return EFAULT;
             const bool on = in[2] != 0;
+            if (on && gPower) {
+                nw_wifi_status rawSt;
+                nw_wifi_status_get(&rawSt);
+                if (rawSt.state != NW_STA_OFF && rawSt.state != 0xffffffffu) {
+                    // System wake (airportd) re-sends APPLE80211_IOC_POWER = 1 even when the radio is already on.
+                    // Avoid calling nw_wifi_power(1), which unconditionally calls clear_connection() and triggers
+                    // x1e-wpa_supplicant DISCONNECT + REMOVE_NETWORK all on an active STA link.
+                    log("a80211: power set 1 (already on, state %u; keeping link)\n", rawSt.state);
+                    gLinkSuppressed = false;
+                    x1e_wifi_awdl_radio_power(1);
+                    x1e_wifi_wake();
+                    post_event(kEvPowerChanged, nullptr, 0);
+                    return 0;
+                }
+            }
             log("a80211: power set %u\n", on);
             if (!on) {
                 // 4.33 log: airportd itself switches the radio off and on 2 ms after its ignored leave (128.310 s); that
