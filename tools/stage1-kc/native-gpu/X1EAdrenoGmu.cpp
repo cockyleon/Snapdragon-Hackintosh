@@ -67,6 +67,7 @@ static constexpr uint32_t kGccDdrssGpuAxiOff  = 0x15Cu;
 
 // GPU register dword offsets (relative to 0x03d00000)
 static constexpr uint32_t kRegRbbmStatus        = 0x0210u;
+static constexpr uint32_t kRegCpScratch2        = 0x0885u;
 static constexpr uint32_t kRegCpAlwaysOnCounter = 0x0980u;
 static constexpr uint32_t kRegGbifQsbSide0      = 0x3C03u;
 
@@ -1157,7 +1158,10 @@ static bool ensureGxMmioReady(bool verbose)
     uint32_t rbbm = 0u;
     uint32_t aoLo = 0u;
     uint32_t aoHi = 0u;
+    uint32_t scratchProbe = 0u;
     uint32_t fenceAfter = fenceBefore;
+    uint32_t fenceStat = 0u;
+    uint32_t gdscr = 0u;
     bool ready = false;
     unsigned elapsedUs = 0u;
     for (unsigned i = 0u; i < 200u; i++) {
@@ -1167,14 +1171,31 @@ static bool ensureGxMmioReady(bool verbose)
             __asm__ volatile("dsb sy" ::: "memory");
             fenceAfter = gmuRd(gGmu.gmuCore.va, kGmuAhbFenceCtrl);
         }
+        fenceStat = gmuRd(gGmu.gmuCore.va, kGmuAhbFenceStatus);
+        gdscr = rd32(gGmu.gpuccVa, kCcGxGdscr);
+        const bool gxOn = (gdscr != 0xFFFFFFFFu) && ((gdscr & 0x80000000u) != 0u);
         rbbm = rd32(gGmu.gpu.va, kRegRbbmStatus * 4u);
         aoLo = rd32(gGmu.gpu.va, kRegCpAlwaysOnCounter * 4u);
         aoHi = rd32(gGmu.gpu.va, (kRegCpAlwaysOnCounter + 1u) * 4u);
-        // Idle A740/X1-85 GX legitimately reads RBBM_STATUS == 0x0 before CP/SQE start;
-        // verify GX MMIO reachability using CP_ALWAYS_ON_COUNTER (19.2 MHz non-zero) as well.
+        // Idle A740/X1-85 GX legitimately reads BOTH RBBM_STATUS == 0x0 and
+        // CP_ALWAYS_ON_COUNTER == 0x0:0x0 right after cold GX power-on before CP/SQE init.
+        // When AHB fence is clear and GX_GDSCR is ON, verify GX AHB MMIO reachability via a
+        // reversible write/readback on CP_SCRATCH_REG2 (0x0885) so idle GX never false-timeouts.
+        const bool rbbmValid = (rbbm != 0xFFFFFFFFu) && (rbbm != 0xDEADBEEFu);
         const bool aoValid = ((aoLo | aoHi) != 0u) && (aoLo != 0xFFFFFFFFu) && (aoHi != 0xFFFFFFFFu);
-        const bool gxAlive = (rbbm != 0xFFFFFFFFu) && ((rbbm != 0u) || aoValid);
-        if (fenceAfter == 0u && gxAlive) {
+        bool gxAlive = rbbmValid && ((rbbm != 0u) || aoValid);
+        if (!gxAlive && fenceAfter == 0u && fenceStat == 0u && gxOn && rbbmValid) {
+            constexpr uint32_t kScratchProbePattern = 0x5A5A1234u;
+            const uint32_t origScratch = rd32(gGmu.gpu.va, kRegCpScratch2 * 4u);
+            wr32(gGmu.gpu.va, kRegCpScratch2 * 4u, kScratchProbePattern);
+            __asm__ volatile("dsb sy" ::: "memory");
+            scratchProbe = rd32(gGmu.gpu.va, kRegCpScratch2 * 4u);
+            wr32(gGmu.gpu.va, kRegCpScratch2 * 4u, origScratch);
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (scratchProbe == kScratchProbePattern)
+                gxAlive = true;
+        }
+        if (fenceAfter == 0u && fenceStat == 0u && gxOn && gxAlive) {
             ready = true;
             break;
         }
@@ -1183,9 +1204,9 @@ static bool ensureGxMmioReady(bool verbose)
     }
 
     if (!ready || (verbose && (fenceBefore != 0u || elapsedUs > 0u))) {
-        IOLog("[x1e-gpu] GX MMIO %s (%u us): RBBM=%#x AO=%#x:%#x fenceCtrl=%#x->%#x fenceStat=%#x GX_GDSCR=%#x\n",
-              ready ? "ready" : "NOT READY", elapsedUs, rbbm, aoHi, aoLo, fenceBefore, fenceAfter,
-              gmuRd(gGmu.gmuCore.va, kGmuAhbFenceStatus), rd32(gGmu.gpuccVa, kCcGxGdscr));
+        IOLog("[x1e-gpu] GX MMIO %s (%u us): RBBM=%#x AO=%#x:%#x scr=%#x fenceCtrl=%#x->%#x fenceStat=%#x GX_GDSCR=%#x\n",
+              ready ? "ready" : "NOT READY", elapsedUs, rbbm, aoHi, aoLo, scratchProbe,
+              fenceBefore, fenceAfter, fenceStat, gdscr);
     }
     return ready;
 }

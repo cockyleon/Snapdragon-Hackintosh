@@ -1474,9 +1474,20 @@ static bool wakeFromSlumberLocked(bool countAsWake = true)
             const uint32_t rbbmBeforeReset = gpuRd(gpu, kRegRbbmStatus);
             const uint32_t aoLoBefore = gpuRd(gpu, kRegCpAlwaysOnCounter);
             const uint32_t aoHiBefore = gpuRd(gpu, kRegCpAlwaysOnCounter + 1u);
-            const bool gxResponding = (rbbmBeforeReset != 0xFFFFFFFFu) &&
+            const bool rbbmValid = (rbbmBeforeReset != 0xFFFFFFFFu) && (rbbmBeforeReset != 0xDEADBEEFu);
+            bool gxResponding = rbbmValid &&
                 ((rbbmBeforeReset != 0u) || (((aoLoBefore | aoHiBefore) != 0u) &&
                                              (aoLoBefore != 0xFFFFFFFFu) && (aoHiBefore != 0xFFFFFFFFu)));
+            if (!gxResponding && rbbmValid) {
+                constexpr uint32_t kScratchProbePattern = 0x5A5A1234u;
+                const uint32_t origScratch = gpuRd(gpu, kRegCpScratch2);
+                gpuWr(gpu, kRegCpScratch2, kScratchProbePattern);
+                __asm__ volatile("dsb sy" ::: "memory");
+                const uint32_t probe = gpuRd(gpu, kRegCpScratch2);
+                gpuWr(gpu, kRegCpScratch2, origScratch);
+                __asm__ volatile("dsb sy" ::: "memory");
+                gxResponding = (probe == kScratchProbePattern);
+            }
             if (gxResponding) {
                 gpuWr(gpu, kRegRbbmInt0Mask, 0u);
                 gpuWr(gpu, kRegCpSqeCntl, 0u);

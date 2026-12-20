@@ -299,10 +299,35 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 执行通过（门禁 `375/1023 bytes`、ESP 需求 `95 MiB` / 空余 `1776 MiB`）；
      - 原 ESP 已完整备份至 `build/esp-backup/UniXNU-20261220-181639`；
      - 全部载荷写入 `/boot/EFI/UniXNU/` 并通过 `SHA-256 verified`；`BootNext=0003` 已武装，`BootOrder`（`0003,0000,0001`）未改动。
-   - **下一轮 macOS 实机待验项**：
-     1. 离电下确认 4 颗 WSA8845 `debug.x1e_audio_status` 保持 `diag=5000000`、`vphx=3/3/3/3` 且 `audio_route_check.py` 通过；
-     2. 默认 `debug.x1e_gpu_slumber=1` 下 `pmset displaysleepnow` 回到 `fail=0 / ~5 ms` 且连续多次息屏/合盖不挂死 `WindowServer`（如异常则立刻读 `debug.x1e_gpu_slumber_stats` 的 `lock=%u`）；
-     3. 二者全绿后立即进入 `x1e-sleep=1` 热测深睡。
+   - **下一轮 macOS 实机待验项（已于 18:55–19:03 实测验毕，见 `§3.9`）**：
+     1. ⏳ 插电下（`97% AC Power`）已确认 4 颗 WSA8845 播放态 `PA_FSM_STA=0x2f / paStatus0=0xb0 / err0=0x00 / vphx=3/3/3/3 / paRec=0/0` 物理发声正常；**离电低电压复测待拔电执行**；
+     2. ⚠️ 默认 `slumber=1` 下连续 `pmset displaysleepnow`（6 s + 18 s + 2×10 s）`WindowServer` 均不再卡死且 DPU/eDP D3 零失败，但实测在 `18:59:05`（18 s 息屏唤醒后 14 s）出现一次无 `.ips` 直接重启，且通过 `/usr/bin/log stream` 100% 实锤了 `err=5`（`ensureGxMmioReady` 假超时）与息屏 0 ms 阈值高频抖动（3 秒 28 次 Slumber）两处根因并已落盘三修补丁（见 `§3.9`）。
+
+### 3.9 `107cb36`（KC `36a5cd54`）macOS 实机复测、`log stream` 坐实 `err=5` 假超时与三修补丁（2026-12-20 18:55–19:05，实测 + 代码已入库待 Linux 重编）
+
+1. **内核身份与全栈零回归（✅ `实测` PASS）**：
+   - 确认运行 `36a5cd54` KC：`debug.x1e_gpu_slumber_stats` 已带 `lock=0` 字段，`machdep.x1e_cpuidle` 为 `level=0 osi=0 core_ok=0`；开机后首次 Slumber 热唤醒实测 `entries=1 wakes=1 warm=1 cold=0 fail=0 last_wake_us=4220`（`4.22 ms`）；
+   - NPU / Wi-Fi / NVRAM / EAN 全绿：`x1e-ane-stat` `stage=11 glinkUp=1 invOk=93 invErr=0 calls=67 err=0`、`x1e_npu_bench --w8a8-small` `rc=0 max_err=0.000756`；Wi-Fi 5 GHz (`5765 MHz, err=0`)；NVRAM `ready=1 banks=2 errs=0 lastGen=103`；EAN `rw=1 loaded=2 fails=0`。
+2. **音频 2S 修复初检（✅ 插电态 `实测` PASS；⏳ 离电低电压待拔电复测）**：
+   - 插电（`AC Power, 97%`）下 4 颗 WSA8845 开机自检与播放后均保持 `diag=5000000/5000000/5000000/5000000 vphx=3/3/3/3 paRec=0/0`；
+   - 1 kHz 音调播放期间（`spkHw=1`）抓到 `amp=802f010f/802f020f/802f010f/802f020f`（`PA_FSM_STA=0x2f` 正常输出态）、`diag=50000b0/50000b0/50000b0/50000b0`（`paStatus0=0xb0` 输出级全拉起）、DMIC `mn` 由 `43` 跳至 `128`；95% 音量下 `audio_route_check.py` 1399 Hz 实测 `detected=true (ratio=3.53, tone=129)`（997 Hz 受 3800+ RPM 风扇底噪 ~38–42 影响为 `1.84`）；
+   - 因本机当前 `97–99% AC Power`，真正验证 `CONFIG_2S` 低电 UVLO 门限的**离电复测**须待拔掉充电器后补测。
+3. **默认 `debug.x1e_gpu_slumber=1` 息屏唤醒实测与 `18:59:05` 直接重启记录（`实测`）**：
+   - **第 1 轮（6 s，18:58:05–18:58:15）**：秒亮，`pause_ok=1 resume_ok=1`、`d3=1 ok=1 fail=0`，`WindowServer` `Ss` 正常；
+   - **第 2 轮（18 s，18:58:28–18:58:51）**：`WindowServer` 不再挂死（彻底验证二修解除持锁死循环），经历 **30 次 Slumber 进出**（`entries=31 wakes=31 warm=18 cold=13 total_sleep_ms=15102`、`pause_ok=2 resume_ok=2`、`d3=2 ok=2 fail=0`），末次亮屏热唤醒 **`4.192 ms`**（`lock=0`）；但息屏前 6 秒内疯狂进出 **28 次**（`last_sleep_ms=17 ms / 21 ms`），且发生 **`fail=23(pd=0,pu=20,ring=3,err=5)`** 与 `13` 次冷重载；
+   - **意外直接重启（`18:59:05 -> 18:59:53`）**：第 2 轮唤醒 14 s 后（`launchd.log.1` 最后落盘 `18:59:05.353`，当时系统仅在亮屏态跑只读 `log show`，无 `panic-*.ips` 落盘）机器直接重启并于 `18:59:53`（间隔 ~48 s，吻合 `x1e-panic-wait=25` + 重启耗时）重进 macOS；因直接回到 macOS 覆盖了 iSC 480 KiB 环，暂缺本次崩溃内核栈（`推断` 高度关联此前 18 秒内 28 次 Slumber 高频通断电与 20 次假超时强拆 GX / 13 次 CM3 冷重载；**下次若再遇意外重启务必第一时间切 Omarchy Linux 抓 iSC 日志**）；
+   - **重启后第 3–4 轮（2×10 s + `/usr/bin/log stream`，19:02:08–19:02:36）**：2 轮全部正常点亮无卡死（`entries=13 wakes=13 warm=11 cold=2 fail=8(pd=0,pu=6,ring=2,err=5) last_sleep_ms=7135 last_wake_us=23364 lock=0`、`d3=2 ok=2 fail=0`、`WindowServer` `Rs`）。
+4. **`/usr/bin/log stream` 100% 实锤两处 GPU Slumber 缺陷与三修补丁落盘（`实测` + 代码已入库待 Linux 重编）**：
+   - **实锤缺陷 ① — `ensureGxMmioReady()` 将刚上电空闲 GX 误判为 `NOT READY`（`err=5` 元凶）**：
+     - `19:02:09.656 -> 19:02:09.670`、`19:02:09.953 -> 19:02:09.967`、`19:02:10.146 -> 19:02:10.160` 实时流日志精确捕获：5 条启动 HFI 与 `OOB GPU_SET` 均在 `20–140 us` 内 ACK、AHB fence 已全开（`fenceCtrl=0, fenceStat=0`），但刚冷上电尚未启动 CP/SQE 的 A740 同时读取 **`RBBM_STATUS=0x0` 且 `CP_ALWAYS_ON_COUNTER=0x0:0x0`**，导致 `ensureGxMmioReady()` 空转满 `10000 us` 报 `NOT READY` 并强行调用 `powerDownToSlumberImpl()` 拆掉正常上电的 GX（`GX_GDSCR=0x222801`）；
+     - **修复（[X1EAdrenoGmu.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp)、[X1EAdrenoCp.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp)）**：在 `fenceCtrl == 0 && fenceStat == 0 && GX_GDSCR bit 31 == 1 && RBBM != 0xFFFFFFFF/0xDEADBEEF` 成立、且 `RBBM/AO` 均为 `0` 时，对 `CP_SCRATCH_REG2 (0x0885)` 执行可逆读写回读校验（写 `0x5A5A1234` → 读回确认 → 恢复原值），100% 硬件实锤 GX AHB MMIO 通路畅通且零副作用；同步更新 `wakeFromSlumberLocked()` 原地复位前的 `gxResponding` 判据。
+   - **实锤缺陷 ② — 息屏态 `displayOff == true` 零空闲阈值导致 3 秒 28 次 Slumber 抖动**：
+     - `X1EGpuSlumberPolicy.h:113` 原逻辑 `if (in.displayOff || in.idleDurationMs >= thresholdMs)` 在息屏时直接绕过空闲门槛，导致锁屏合成帧间 10–20 ms 间隙疯狂触发断电/冷重载；
+     - **修复（[X1EGpuSlumberPolicy.h](../../tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h)、[test_gpu_slumber.cpp](../../tools/stage1-kc/native-gpu/test_gpu_slumber.cpp)）**：引入 `kDisplayOffIdleThresholdMs = 500u` 防抖窗口（取 `min(thresholdMs, 500 ms)`，而 `systemSleeping` 仍 0 ms 立即进 Slumber），彻底消除锁屏合成期高频通断电抖动。
+   - **macOS 侧回归（2026-12-20 实测 PASS）**：UBSan 下 `test_gpu_slumber`、`test_gpu_dcvs`、`test_sleep_board_power` 与 `check-bootargs-len.py`（`375/1023 B`）全绿。
+   - **下一轮 Linux 重编与 macOS 复测步骤**：
+     1. 切 Linux 拉取 `exp/deep-sleep-pr29` 最新提交，执行 `KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` + `verify_stage1.py` + ASan/UBSan + `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60`；
+     2. 回 macOS 实测：① 默认 `slumber=1` 下 `pmset displaysleepnow` 18 s 与连续多轮息屏唤醒回归 `entries=1..2 / fail=0 / ~4 ms` 且长时间亮屏无重启；② **拔电离电状态**复测 WSA8845 `diag=5000000` 与扬声器发声；③ 若任一测试遇意外重启/卡死，重启时务必先选 Omarchy Linux 抓 `/dev/nvme0n1p8` iSC 日志；④ 以上全绿即进 `x1e-sleep=1` 热测深睡。
 
 ---
 

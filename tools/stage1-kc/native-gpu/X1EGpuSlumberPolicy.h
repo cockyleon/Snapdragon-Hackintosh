@@ -55,9 +55,10 @@ static inline X1EGmuWakePrecondition evaluateWakePrecondition(bool gxPowered,
     return X1EGmuWakePrecondition::kPowerDownFirst;
 }
 
-static constexpr uint32_t kDefaultIdleThresholdMs = 3000u;
-static constexpr uint32_t kMinIdleThresholdMs     = 100u;
-static constexpr uint32_t kMaxIdleThresholdMs     = 10000u;
+static constexpr uint32_t kDefaultIdleThresholdMs    = 3000u;
+static constexpr uint32_t kDisplayOffIdleThresholdMs = 500u;
+static constexpr uint32_t kMinIdleThresholdMs        = 100u;
+static constexpr uint32_t kMaxIdleThresholdMs        = 10000u;
 static constexpr uint32_t kMaxConsecutiveFailures = 3u;
 static constexpr uint32_t kDdrBwFloorBlockIdx     = 6u;
 
@@ -110,7 +111,13 @@ static inline X1EGpuSlumberAction evaluateSlumberAction(const X1EGpuSlumberConfi
     if (in.ringBusy || urgentWork || !in.hasUserActivity)
         return X1EGpuSlumberAction::kNone;
 
-    if (in.displayOff || in.idleDurationMs >= thresholdMs)
+    // Debounce displayOff with a short idle floor (500 ms, or thresholdMs if smaller) so
+    // lock-screen compositing bursts after pmset displaysleepnow do not thrash GMU Slumber
+    // every 10-20 ms; true systemSleeping still enters immediately above.
+    const uint32_t effectiveThresholdMs = in.displayOff
+        ? ((thresholdMs < kDisplayOffIdleThresholdMs) ? thresholdMs : kDisplayOffIdleThresholdMs)
+        : thresholdMs;
+    if (in.idleDurationMs >= effectiveThresholdMs)
         return X1EGpuSlumberAction::kEnter;
 
     return X1EGpuSlumberAction::kNone;

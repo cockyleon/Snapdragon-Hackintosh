@@ -72,9 +72,10 @@ int main()
     }
 
     // 2. Idle < 3000 ms holds minOpp (avoids 6-12ms warm wake on short reading pauses);
-    //    >= 3000 ms enters Slumber; displayOff still enters immediately.
+    //    >= 3000 ms enters Slumber; displayOff uses a 500 ms debounce floor (or smaller cfg threshold).
     {
         static_assert(kDefaultIdleThresholdMs == 3000u, "expected 3000ms default slumber threshold");
+        static_assert(kDisplayOffIdleThresholdMs == 500u, "expected 500ms display-off debounce threshold");
         auto in = makeIdleInput();
         in.idleDurationMs = 500;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
@@ -86,9 +87,21 @@ int main()
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kEnter);
 
         in = makeIdleInput();
-        in.idleDurationMs = 10;
         in.displayOff = true;
+        in.idleDurationMs = 10;
+        assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
+
+        in.idleDurationMs = 499;
+        assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
+
+        in.idleDurationMs = 500;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kEnter);
+
+        const X1EGpuSlumberConfig shortCfg{ 1u, 200u };
+        in.idleDurationMs = 199;
+        assert(evaluateSlumberAction(shortCfg, in) == X1EGpuSlumberAction::kNone);
+        in.idleDurationMs = 200;
+        assert(evaluateSlumberAction(shortCfg, in) == X1EGpuSlumberAction::kEnter);
 
         assert(sanitizeIdleThresholdMs(0u) == kMinIdleThresholdMs);
         assert(sanitizeIdleThresholdMs(500u) == 500u);
