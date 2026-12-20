@@ -1443,7 +1443,41 @@ static bool wakeFromSlumberLocked(bool countAsWake = true)
             wokeOk = true;
             break;
         }
-        IOLog("[x1e-gpu] Slumber wake CP/Ring init FAILED (attempt=%u)\n", attempt);
+        IOLog("[x1e-gpu] Slumber wake CP/Ring init FAILED (attempt=%u RBBM=%#x)\n",
+              attempt, gpuRd(gpu, kRegRbbmStatus));
+
+        // If GX is powered and responding, attempt an in-place RBBM_SW_RESET before collapsing GMU.
+        if (x1eGmuIsGxPowered()) {
+            const uint32_t rbbmBeforeReset = gpuRd(gpu, kRegRbbmStatus);
+            if (rbbmBeforeReset != 0u && rbbmBeforeReset != 0xFFFFFFFFu) {
+                gpuWr(gpu, kRegRbbmInt0Mask, 0u);
+                gpuWr(gpu, kRegCpSqeCntl, 0u);
+                gpuWr(gpu, kRegRbbmSwResetCmd, 1u);
+                (void)gpuRd(gpu, kRegRbbmSwResetCmd);
+                IODelay(200);
+                gpuWr(gpu, kRegRbbmSwResetCmd, 0u);
+                (void)gpuRd(gpu, kRegRbbmSwResetCmd);
+                IODelay(200);
+                ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, true, true);
+                if (ok && gCp.zapLoaded) {
+                    uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
+                    ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0", true);
+                }
+                if (ok) {
+                    IOLog("[x1e-gpu] Slumber wake CP/Ring recovered via in-place RBBM_SW_RESET (attempt=%u)\n", attempt);
+                    wokeOk = true;
+                    break;
+                }
+            }
+            // Collapse GX cleanly while GMU HFI is still alive before any cold CM3 retry or
+            // returning failure; resetting CM3 with GX_GDSCR=ON causes permanent PwrI timeouts.
+            uint32_t pdFail = kSlumberFailNone;
+            if (!x1eGmuPowerDownToSlumber(&pdFail)) {
+                IOLog("[x1e-gpu] Slumber wake rollback power-down FAILED (pdFail=%u gxOn=%d)\n",
+                      pdFail, x1eGmuIsGxPowered() ? 1 : 0);
+            }
+        }
+
         __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
         __atomic_add_fetch(&gCp.slumberFailWakeRing, 1ULL, __ATOMIC_RELAXED);
         __atomic_store_n(&gCp.slumberLastFailCode, kSlumberFailCpRing, __ATOMIC_RELAXED);

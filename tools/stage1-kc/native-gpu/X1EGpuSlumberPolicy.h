@@ -29,6 +29,7 @@ struct X1EGpuSlumberInput {
     uint32_t ddrBwFloorIdx;       // >= 6 requests GMU DDR bandwidth vote, avoid slumber
     uint64_t idleDurationMs;
     uint32_t consecutiveFailures;
+    bool     hasUserActivity;     // false during early boot before first user-space GPU submit
 };
 
 enum class X1EGpuSlumberAction : uint32_t {
@@ -36,6 +37,23 @@ enum class X1EGpuSlumberAction : uint32_t {
     kEnter = 1u,
     kWake  = 2u,
 };
+
+enum class X1EGmuWakePrecondition : uint32_t {
+    kBootCm3        = 0u, // GX is OFF: safe to warm/cold boot GMU CM3
+    kReuseLiveGx    = 1u, // GX is already ON and HFI alive (non-forceCold): skip CM3 reset
+    kPowerDownFirst = 2u, // GX is ON and CM3 reset is needed: must collapse GX first
+};
+
+static inline X1EGmuWakePrecondition evaluateWakePrecondition(bool gxPowered,
+                                                              bool hfiReady,
+                                                              bool forceCold)
+{
+    if (!gxPowered)
+        return X1EGmuWakePrecondition::kBootCm3;
+    if (hfiReady && !forceCold)
+        return X1EGmuWakePrecondition::kReuseLiveGx;
+    return X1EGmuWakePrecondition::kPowerDownFirst;
+}
 
 static constexpr uint32_t kDefaultIdleThresholdMs = 3000u;
 static constexpr uint32_t kMinIdleThresholdMs     = 100u;
@@ -89,7 +107,7 @@ static inline X1EGpuSlumberAction evaluateSlumberAction(const X1EGpuSlumberConfi
                           : X1EGpuSlumberAction::kNone;
     }
 
-    if (in.ringBusy || urgentWork)
+    if (in.ringBusy || urgentWork || !in.hasUserActivity)
         return X1EGpuSlumberAction::kNone;
 
     if (in.displayOff || in.idleDurationMs >= thresholdMs)

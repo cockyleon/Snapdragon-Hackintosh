@@ -96,6 +96,7 @@ static constexpr uint32_t kGmuRbbmIntUnmaskedStat = 0x23B0Cu; // byte 0x8EC30
 static constexpr uint32_t kGmuAoGpuCxBusyMask     = 0x23B0Eu;
 static constexpr uint32_t kGmuAhbFenceCtrl        = 0x23B10u; // byte 0x8EC40
 static constexpr uint32_t kGmuAhbFenceRange0      = 0x23B11u;
+static constexpr uint32_t kGmuAhbFenceStatus      = 0x23B13u; // byte 0x8EC4C
 
 // RSCC register dword offsets (relative to 0x03d50000)
 static constexpr uint32_t kRsccStatus0Drv0        = 0x0004u;
@@ -1098,6 +1099,45 @@ static bool buildAndCacheHfiTables()
     return true;
 }
 
+static bool ensureGxMmioReady(bool verbose)
+{
+    if (!gGmu.gmuCore.va || !gGmu.gpu.va || !gGmu.gpuccVa)
+        return false;
+
+    const uint32_t fenceBefore = gmuRd(gGmu.gmuCore.va, kGmuAhbFenceCtrl);
+    if (fenceBefore != 0u) {
+        gmuWr(gGmu.gmuCore.va, kGmuAhbFenceCtrl, 0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+
+    uint32_t rbbm = 0u;
+    uint32_t fenceAfter = fenceBefore;
+    bool ready = false;
+    unsigned elapsedUs = 0u;
+    for (unsigned i = 0u; i < 200u; i++) {
+        fenceAfter = gmuRd(gGmu.gmuCore.va, kGmuAhbFenceCtrl);
+        if (fenceAfter != 0u) {
+            gmuWr(gGmu.gmuCore.va, kGmuAhbFenceCtrl, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            fenceAfter = gmuRd(gGmu.gmuCore.va, kGmuAhbFenceCtrl);
+        }
+        rbbm = rd32(gGmu.gpu.va, kRegRbbmStatus * 4u);
+        if (fenceAfter == 0u && rbbm != 0u && rbbm != 0xFFFFFFFFu) {
+            ready = true;
+            break;
+        }
+        IODelay(50);
+        elapsedUs += 50u;
+    }
+
+    if (!ready || (verbose && (fenceBefore != 0u || elapsedUs > 0u))) {
+        IOLog("[x1e-gpu] GX MMIO %s (%u us): RBBM=%#x fenceCtrl=%#x->%#x fenceStat=%#x GX_GDSCR=%#x\n",
+              ready ? "ready" : "NOT READY", elapsedUs, rbbm, fenceBefore, fenceAfter,
+              gmuRd(gGmu.gmuCore.va, kGmuAhbFenceStatus), rd32(gGmu.gpuccVa, kCcGxGdscr));
+    }
+    return ready;
+}
+
 static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, bool verbose)
 {
     if (!gpuccVa || !buildAndCacheHfiTables())
@@ -1153,7 +1193,18 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
         IOLog("[x1e-gpu] OOB GPU_SET: %s (%u us) GX_GDSCR=%#x -> %#x (on=%u)\n",
               oobAck ? "ACK" : "TIMEOUT", elapsedUs, gxBefore, gxAfter, gxOn ? 1u : 0u);
     }
-    return oobAck && gxOn;
+    if (!oobAck || !gxOn) {
+        if (gxOn)
+            (void)x1eGmuPowerDownToSlumber(nullptr);
+        return false;
+    }
+    if (!ensureGxMmioReady(verbose)) {
+        // GX powered on but AHB fence / RBBM did not open; collapse GX cleanly while HFI is
+        // still alive so any retry boots CM3 from GX_GDSCR=OFF instead of tripping PwrI.
+        (void)x1eGmuPowerDownToSlumber(nullptr);
+        return false;
+    }
+    return true;
 }
 
 static void enableGmuBusyCounter()
@@ -1431,12 +1482,17 @@ static void gpuDcvsThread(void *, wait_result_t)
             (rtLock > 0) ? rtLock : -1,
             minBwIdx,
             idleDurationMs,
-            slumberFails
+            slumberFails,
+            (act > 0ULL || compute > 0ULL)
         };
         const x1e_slumber::X1EGpuSlumberAction sAct = x1e_slumber::evaluateSlumberAction(sCfg, sIn);
 
         if (isSlumbering) {
             if (sAct == x1e_slumber::X1EGpuSlumberAction::kWake) {
+                if (slumberFails >= x1e_slumber::kMaxConsecutiveFailures) {
+                    // Back off after repeated wake failures so klog/gCp.lock aren't flooded every 10 ms.
+                    sleepDcvsSliceMs(500u);
+                }
                 if (x1eGpuWakeFromSlumber()) {
                     slumberFails = 0;
                     lastBusy = readGmuBusyTicks();
@@ -1724,6 +1780,28 @@ bool x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback, uint32_t 
     if (!gGmu.gpuccVa || !gGmu.gmuCore.va || !gGmu.cxMisc.va) {
         if (outFailCode) *outFailCode = kSlumberFailNotMapped;
         return false;
+    }
+
+    // Never assert CM3 reset while GX_GDSCR is still powered ON: cold/warm CM3 boot with GX
+    // already powered triggers GMU firmware PwrI errors and permanent HFI[CORE_FW_START] timeouts.
+    const x1e_slumber::X1EGmuWakePrecondition pre =
+        x1e_slumber::evaluateWakePrecondition(x1eGmuIsGxPowered(), gGmu.hfiReady, forceCold);
+    if (pre == x1e_slumber::X1EGmuWakePrecondition::kReuseLiveGx) {
+        if (ensureGxMmioReady(true)) {
+            (void)voteGpuOpp(wakeOpp);
+            enableGmuBusyCounter();
+            return true;
+        }
+        // Live GX did not open MMIO; fall through to collapse GX cleanly before CM3 boot.
+    }
+    if (x1eGmuIsGxPowered()) {
+        uint32_t pdFail = kSlumberFailNone;
+        if (!x1eGmuPowerDownToSlumber(&pdFail) || x1eGmuIsGxPowered()) {
+            if (outFailCode) *outFailCode = pdFail ? pdFail : kSlumberFailGxNotOff;
+            IOLog("[x1e-gpu] GMU Slumber wake aborted: GX still powered before CM3 boot (GX_GDSCR=%#x hfi=%d pdFail=%u forceCold=%d)\n",
+                  rd32(gGmu.gpuccVa, kCcGxGdscr), gGmu.hfiReady ? 1 : 0, pdFail, forceCold ? 1 : 0);
+            return false;
+        }
     }
 
     const bool tcmRetained = !forceCold && ((rd32(gGmu.cxMisc.va, kCxMiscTcmRetCntl * 4u) & 1u) != 0u);

@@ -21,6 +21,7 @@ static X1EGpuSlumberInput makeIdleInput()
     in.ddrBwFloorIdx = 0;
     in.idleDurationMs = 0;
     in.consecutiveFailures = 0;
+    in.hasUserActivity = true;
     return in;
 }
 
@@ -146,6 +147,37 @@ int main()
 
         in.currentlySlumbering = true;
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
+    }
+
+    // 6. Early boot guard: never enter runtime Slumber before the first user-space GPU submit,
+    //    even if displayOff is transiently true or idleDurationMs exceeds the threshold.
+    {
+        auto in = makeIdleInput();
+        in.hasUserActivity = false;
+        in.idleDurationMs = 15000;
+        assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
+
+        in.displayOff = true;
+        assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
+
+        // System sleep still overrides if explicitly requested.
+        in.systemSleeping = true;
+        assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kEnter);
+
+        // Once first user-space submit arrives, runtime Slumber is armed again.
+        in.systemSleeping = false;
+        in.hasUserActivity = true;
+        assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kEnter);
+    }
+
+    // 7. Wake precondition: never assert CM3 reset while GX is already powered ON.
+    {
+        assert(evaluateWakePrecondition(/*gxPowered=*/false, false, false) == X1EGmuWakePrecondition::kBootCm3);
+        assert(evaluateWakePrecondition(/*gxPowered=*/false, false, true)  == X1EGmuWakePrecondition::kBootCm3);
+        assert(evaluateWakePrecondition(/*gxPowered=*/true,  true,  false) == X1EGmuWakePrecondition::kReuseLiveGx);
+        assert(evaluateWakePrecondition(/*gxPowered=*/true,  true,  true)  == X1EGmuWakePrecondition::kPowerDownFirst);
+        assert(evaluateWakePrecondition(/*gxPowered=*/true,  false, false) == X1EGmuWakePrecondition::kPowerDownFirst);
+        assert(evaluateWakePrecondition(/*gxPowered=*/true,  false, true)  == X1EGmuWakePrecondition::kPowerDownFirst);
     }
 
     std::printf("test_gpu_slumber: ALL PASSED\n");

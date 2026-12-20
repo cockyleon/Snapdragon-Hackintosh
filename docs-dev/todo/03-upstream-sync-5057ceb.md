@@ -407,3 +407,28 @@ sudo bash start.sh
 - **双端 git 历史对齐（实测）**：已在 Linux 侧 fetch 并合并 macOS `dev`（`eb845f9`、`8f91e09`）至统一 `dev`（合并提交 `6a01c0d`），补全此前 macOS 仓库与 `origin/dev` 缺失的 `909cf98`（66 文件核心合并代码）及 `f551ed2`（`t03/` 工具），并在本轮修复提交后将 Linux 与 macOS 本地 `dev` 对齐到完全一致的 `HEAD` 提交号。
 - **冷启守卫加固（实测离线通过）**：将 `tools/cdsp-npu/boot.sh` 的 `wait_for video_ready` 从 `90 s` 延至 `300 s`（含 `sleep 60` 共 `360 s` 窗口，覆盖实测 `185 s` 冷启 VPU 就绪），`x1e-npud-launch.sh` 的 `wait_for npud_ready` 从 `180 s` 延至 `420 s`，同步更新 `tools/cdsp-npu/tests/test_boot.py`（4/4 通过，含 `ready=185` 成功与 `ready=361` 超时）。
 - **DSP 载荷更新**：部署 ABI `0x00010019` `libx1e_npu_skel.so`（`b2615669...`，修复 `GEMM_FP16 1024³` 4 MiB VTCM 跨页故障，详见 T02）至 Data 卷两处路径并更新 `/usr/local/libexec/{x1e-cdsp-npu-boot.sh,x1e-npud-launch.sh}`（同时保持 `x1e-cdsp-boot.previous/installed` 一致以便 `manage-boot.sh restore`），只读回读校验通过；待 macOS 实机冷启复验与按需推送 `origin/dev`。
+
+## 19. 2026-12-20 11:41 冷启卡 `X1EBacklight` 取证定位与 GPU GMU Slumber 唤醒死锁根治
+
+- **故障现场与 iSC 取证（实测）**：部署 `60fe3e8` 后于 `11:41:45 CST` 冷启 macOS 时画面停在 `X1EBacklight` 无法进入登录界面，强关机切 Linux 拉取 iSC 日志（`build/xnu-crash-20261220-114739.log`，6,279 行，启动时间戳 `03:41:45 UTC`）：
+  1. **排除 `60fe3e8` 嫌疑**：`/boot/EFI/UniXNU/` 文件时间仍为 `09:04`，且 GPU 在第 1926 行即永久失效；CDSP 直到第 5342 行才拉起并成功上线（`readyMs=53`），`x1e-npud` 也成功创建 User PD `cid=100`。
+  2. **三层叠加根因（全部日志实锤）**：
+     - **开机期提前进入 Slumber**：`09:04` 统一 `dev` KC 恢复默认 `slumber=1 (3000 ms)`，在 `WindowServer` 尚未提交首帧前，因开机早期 `displayOff=1` 且空闲超 3 s，第 1917 行已将 GPU 送入 Slumber（`submits=0, opp=0 0MHz bw=0`）；
+     - **首次唤醒未放行 AHB Fence / 未等 GX MMIO 就绪**：第 1926 行 `WindowServer` 首次唤醒 GPU（`attempt=0`），`OOB GPU_SET` 虽拉高 `GX_GDSCR=0xf8222800`，但 `sendStartupHfiAndOobGx()` 未检查 `kGmuAhbFenceCtrl` / `RBBM_STATUS != 0` 即写 GX 寄存器，所有 GX 寄存器读出全为 `0`（`RBBM=0 INT0=0 CP_FLT=0`），导致 `CP[ME_INIT]` 超时失败；
+     - **致命死循环（GX 带电复位 GMU CM3）**：`wakeFromSlumberLocked()` 在 `attempt=0` 失败后未先调用 `x1eGmuPowerDownToSlumber()` 给 GX 下电，直接进 `attempt=1 (forceCold=1)` 在 `GX_GDSCR=0xf8222800` 状态下强行复位 CM3，导致 GMU 固件报 `PwrI`（`0x49727750`）错误并触发 `HFI[CORE_FW_START] TIMEOUT`；此后 `gCp.slumbering` 一直为 `true`，连续失败 **595 次**（第 1938–6279 行）致 GPU 永久死亡，`WindowServer` 无法渲染登录界面，`-v vc-text=1` 屏幕停在 `X1EBacklight: apply raw=749..705/2047`（第 1993–2284 行）。
+- **代码根治（Linux 已完成）**：
+  1. `tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h` + `X1EAdrenoGmu.cpp`：新增 `hasUserActivity` 门控（首笔用户态 GPU 提交到达前禁止进入运行时 Slumber，即使开机期 `displayOff` 瞬态为 `1` 也不触发）；新增 `evaluateWakePrecondition()` 纯状态机判定及唤醒连续失败退避（`500 ms`）。
+  2. `tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp`：新增 `ensureGxMmioReady()`，在 `OOB GPU_SET` 成功后显式写 `kGmuAhbFenceCtrl = 0`（ALLOW）并轮询确认 `AHB_FENCE_CTRL == 0` 且 `RBBM_STATUS != 0`（最长 10 ms，正常热态 0 us）；若未就绪则趁 HFI 仍存活先调用 `x1eGmuPowerDownToSlumber()` 干净下电 GX 再返回失败。同时在 `x1eGmuPowerUpFromSlumber()` 入口强制检查 `x1eGmuIsGxPowered()`，严禁在 GX 带电状态下复位 CM3（非 `forceCold` 且 `hfiReady` 时直接复用存活 GX，否则先干净下电 GX）。
+  3. `tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp`：`wakeFromSlumberLocked()` 若 `CP/Ring init` 失败，在 GX 有响应时先尝试原位 `RBBM_SW_RESET` 重试 CP，若仍失败则在进入 `attempt=1 (forceCold=1)` 或返回前必须先调用 `x1eGmuPowerDownToSlumber()` 干净下电 GX。
+  4. `tools/stage1-kc/native-gpu/test_gpu_slumber.cpp`：新增第 6、7 组单测覆盖开机 `hasUserActivity=false`（含 `displayOff=true`）拦截与 `evaluateWakePrecondition()` 全分支。
+- **离线验证（实测全通过）**：
+  - 宿主机 `clang++ -Wall -Wextra -Werror -fsanitize=address,undefined`：`test_gpu_slumber`、`test_gpu_dcvs`、`test_adreno_abi`、`test_scanout_fences`、`test_gpu_pt_2m`、`test_gpu_route2` 6/6 全通过；
+  - `X1E_KC_PROFILE=26C60 KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` 增量重链成功；`verify_26c60.py`（85.19 MiB，108 成员，444 段无重叠，94 Apple kext UUID 匹配，TrustCache 4 模块 / 18,807 项）与 `verify_stage1.py` 全通过；`config/unixnu.toml` 单条启动参数 `340 / 1023` B；
+  - 新产物 SHA-256：
+    - `kc-x1e.macho`：`379e8e045e2cee831c0be4febf2196fe9eed047b0137e2864e525ce26fbbdcc5`
+    - `kc-x1e.macho.adt`：`6213aea30f880a135e161ee638b6843a9b1479bcc9bf26fe8b11baaed7b2e23e`
+    - `kc-x1e.macho.gpuaddon`：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`
+    - `kc-x1e.macho.trustcache`：`d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`
+- **待 macOS 实机复验**：
+  1. 多次冷启直达登录界面与桌面，不再卡 `X1EBacklight`；开机后检查 `sysctl debug.x1e_gpu_slumber_stats`（首次进入桌面前 `entries=0`，空载 >3 s 后正常 `entries>=1, wakes>=1, fail=0`）；
+  2. 同步复验 `60fe3e8` 项：`boot.sh` 冷启自动拉起 CDSP + `x1e-npud` 与 `GEMM_FP16 1024³`（ABI `0x00010019`）。
