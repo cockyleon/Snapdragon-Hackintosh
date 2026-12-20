@@ -1332,8 +1332,37 @@ public:
         }
     }
 
+    static bool shouldBypassVpuForPid(int32_t targetPid, char *outPath, size_t outCap) {
+        if (outPath && outCap) outPath[0] = '\0';
+        if (targetPid <= 0) return false;
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        const int n = proc_pidpath(targetPid, path, sizeof(path));
+        if (n <= 0) return false;
+        path[sizeof(path) - 1] = '\0';
+        if (outPath && outCap) {
+            snprintf(outPath, outCap, "%s", path);
+        }
+        /* macOS Aerial / Video dynamic wallpaper extensions decode HEVC B-frame pyramids
+         * synchronously (decodeFlags=0, 1 frame at a time), which deadlocks Qualcomm VPU33
+         * (sub=1 emit=0) and freezes the wallpaper while pinning VPU33/DDR. Returning -12900
+         * at dsta lets VideoToolbox fall back cleanly to Apple's native NEON HEVC decoder. */
+        if (strstr(path, "WallpaperAerialsExtension") != nullptr ||
+            strstr(path, "WallpaperVideoExtension") != nullptr ||
+            strstr(path, "NeptuneOneExtension") != nullptr) {
+            return true;
+        }
+        return false;
+    }
+
     void handleMessage(const WireHeader &h, const uint8_t *msg, uint32_t len) {
         if (h.type == cc("dsta")) {
+            char procPath[256];
+            if (shouldBypassVpuForPid(pid, procPath, sizeof(procPath))) {
+                logSessionErr("dsta cid=%u pid=%d bypass VPU33 (%s) -> Apple SW decoder",
+                              clientId, pid, procPath);
+                sendStatusReply(h.type, h.request, -12900);
+                return;
+            }
             DecStreamConfig parsed{};
             const char *why = "unknown";
             if (!parseFdsParam(msg, len, codec, parsed, &why)) {
@@ -1448,7 +1477,7 @@ public:
                                   started ? 1 : 0, stopping ? 1 : 0, faulted ? 1 : 0,
                                   frames.size(), rejectLogCount);
                 }
-                sendStatusReply(h.type, h.request, -12903, true, 0u);
+                sendStatusReply(h.type, h.request, faulted ? kVtInvCancelled : -12903, true, 0u);
                 return;
             }
             if (gotFdsc) {

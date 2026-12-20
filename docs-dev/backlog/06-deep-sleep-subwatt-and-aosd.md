@@ -76,11 +76,14 @@ updated: 2026-12-21
      - `/var/log/x1e-vt-encoderd.log` 记录 `23:40:13` / `23:41:38` `pid=1295 (WallpaperAerialsExtension)` 开启 2 路 `hvc1` 解码后队列满死（`[x1e-vt-dec] dfrm reject state started=1 stop=0 fault=0 q=8 cnt=8800`）且未关闭；
      - `ps -M 260` 实证 2 条线程持续卡在内核态 `U`（合计 **`8.3%` CPU**、40 分钟烧掉 `3m42s` 纯内核时间），同时使 `VPU33` 长期处于 `[READY (SW_ON) 481MHz]` 且 `shared->vpuActiveCount > 0` 触发 `X1EAdrenoGmu.cpp:1522` `mediaBusy=true`，**顺带把 DDR 带宽长期锁死在 `X1EGpuBwIdx = 7`**！
      - **临时绕过**：macOS 系统设置将动态航拍壁纸改为**静态壁纸**（并重启/重载 `x1e-vt-encoderd`）；
-     - **保留动态壁纸的根治修复（已编码并在本机编译通过，待 `sudo` 安装实测）**：在 [X1EVtDecoder.h](../../tools/stage1-kc/native-video/daemon/X1EVtDecoder.h) `DecoderSession::workerLoop()` 实现三项低功耗改造：
-       1. **空闲零内核轮询**：无待解码/在途帧时严禁调用 `bridge.decPoll()`（彻底消除原 5 ms = 200 次/秒内核轮询）；
-       2. **10 秒空闲自动休眠 `VPU33` 并按需无感重连**：动态壁纸解锁后在桌面暂停超过 `10 s`，自动 `bridge.decClose(vpuSlot)` 释放 `vpuActiveCount` 与 `DDR BW 7` 带宽锁并纯阻塞休眠（`0.0%` CPU）；下次锁屏/唤醒收到新 `dfrm` 时自动 `decOpen` + 重补 VPS/SPS/PPS 恢复硬解；
-       3. **2.5 秒 VPU 卡死看门狗**：当在途解码帧连续 `2500 ms` 零输出（如 `q=8 / dfrm reject` 僵尸会话），自动置 `faulted=true`、`decClose()` 释放 `VPU33`/DDR 并以 `-12911` 通知 VideoToolbox 优雅回退/重建，根治永久 `8.3%` 内核空转。
-     - **已编译通用产物（`arm64 + arm64e` 零告警，ad-hoc 签名）**：`build/stage5-video/x1e-vt-encoderd`（SHA-256 `01516989ec04876a6efaf179f40bdd5ce193328a0ea53532b78a141c6eb02b19`，原文件 `/usr/local/libexec/x1e-vt-encoderd` SHA-256 `62403f14...`），部署替换命令见下方（需用户输 `sudo` 密码）。
+     - **保留动态壁纸的根治修复（2026-12-21 01:41 实测破案 + 二修已编译待装）**：
+       - **实机日志实锤壁纸不动 + 78% CPU 根因**：`WallpaperAerialsExtension` 以 **同步单帧模式（`decodeFlags=0x0`）** 解码 4K HEVC B 帧金字塔（`PTS 14.858 -> 14.854 -> 14.863 -> 14.933 -> 14.900`），每发 1 帧即同步阻塞等输出，而 Qualcomm VPU33 硬件解码器收到 `sub=1` 单帧不吐首帧，形成 100% 死锁（`sub=1 emit=0` → 壁纸完全静止不动）；且一旦在 `dsta` 阶段放行后中途 `fault=1` 返 `-12903`，`VideoToolbox` 不会切回软件解码器反而以 `72,000 次/分` 疯狂重发 `dfrm` 烧掉 `60% + 18% = 78%` CPU；
+       - 在 [X1EVtDecoder.h](../../tools/stage1-kc/native-video/daemon/X1EVtDecoder.h) + [x1e_vt_encoderd.mm](../../tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm) 实现四项修复：
+         1. **`dsta` 阶段直拒动态壁纸扩展回退 Apple 原生 NEON 解码**：通过 `proc_pidpath(pid)` 识别 `WallpaperAerialsExtension` / `WallpaperVideoExtension` / `NeptuneOneExtension`，在 `dsta` 立即返回 `-12900`，让 macOS `VideoToolbox` 原生走 Apple 软件 HEVC 解码（动态壁纸立刻流畅动起来，同时零占用 `VPU33`、零锁 `DDR BW 7`，桌面静止时 `0%` CPU）；普通视频播放器仍全走 VPU33 硬解；
+         2. **空闲零内核轮询**：无待解码/在途帧时严禁调用 `bridge.decPoll()`；
+         3. **10 秒空闲自动释放 `VPU33` 并按需无感重连**：常规异步硬解会话静止超 `10 s` 自动 `decClose()` 释放 `vpuActiveCount` 与 DDR 带宽锁，来新帧自动重开；
+         4. **2.5 秒 VPU 卡死看门狗 + `faulted` 返 `-12911`**：彻底消灭无限挂死与 `-12903` 拒帧风暴。
+       - **已编译通用产物（`arm64 + arm64e` 零告警，ad-hoc 签名）**：`build/stage5-video/x1e-vt-encoderd`（SHA-256 `4f97ad9bcd7c5e889f0d434b147a6d120b97418333409c52f04da44269dda894`，原文件备份 `/usr/local/libexec/x1e-vt-encoderd.bak`）。
   2. **`config/unixnu.toml` 残留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`**：
      - 此前 §3.6 排查 `WindowServer` 卡死时临时加入（§3.7 已 100% 排除 CPUIdle 嫌疑），导致 12 核亮屏态零核心断电（`level=0, core_ok=0`）；
      - 00:35 免 `sudo` 在线执行 `sysctl -w machdep.x1e_cpuidle_level=1`，2 分钟内平稳执行 **`851,267` 次核心级 `PSCI_CPU_SUSPEND` 断电（`err=0`）**；后续切 Linux 建议从 `unixnu.toml` 移除 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，恢复完整 `osi=1 + level=2`（核心 + 集群断电）。

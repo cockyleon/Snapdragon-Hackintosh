@@ -38,6 +38,7 @@
 #include <thread>
 #include <vector>
 #include <unistd.h>
+#include <libproc.h>
 #include <sys/stat.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
