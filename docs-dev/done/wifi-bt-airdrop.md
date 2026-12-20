@@ -1,7 +1,7 @@
 # 已毕业：Wi-Fi / 802.1X 企业网 / AWDL / 蓝牙 / AirDrop
 
 > **覆盖模块**：`Ath12kWifi`、`X1EWifi`、`X1EApple80211`、`X1EWifiAwdl`、`X1EEthernet`、`x1e-wpa_supplicant`、`X1EBluetooth`、`X1EBtH4`  
-> **低优补测项**：802.1X 切换耗时复测见 `../todo/04-wifi-8021x-fast-switch-retest.md`；同 Apple ID AirDrop 平台限制见 `../backlog/03-airdrop-same-account-limit.md`。
+> **低优补测项**：802.1X 切换耗时复测见 `../backlog/05-wifi-8021x-fast-switch-retest.md`（最低优先级）；同 Apple ID AirDrop 平台限制见 `../backlog/03-airdrop-same-account-limit.md`。
 
 ---
 

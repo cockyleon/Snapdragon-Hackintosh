@@ -1,17 +1,17 @@
 ---
-id: T04
+id: B05
 title: 802.1X 企业网定向快切耗时补测与仓库杂项清理
-status: todo
-priority: P2
+status: backlog
+priority: P4
 env: macos
 needs_kc_rebuild: false
 needs_esp_update: false
 apfs_volumes: []
 files_touched: []
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
-# T04：802.1X 企业网定向快切耗时补测与杂项清理
+# B05：802.1X 企业网定向快切耗时补测与杂项清理（最低优先级）
 
 ## 1. 任务目标与验收标准（Done Definition）
 1. 在真实 5 GHz 802.1X 企业网环境下，从普通 Wi-Fi / 个人热点点击切换至企业网，实测验证第十五轮 `hint_freqs` 三级扫网 + `8000 ms` RPC 超时优化生效：
