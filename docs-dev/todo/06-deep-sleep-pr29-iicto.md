@@ -303,7 +303,7 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      1. ⏳ 插电下（`97% AC Power`）已确认 4 颗 WSA8845 播放态 `PA_FSM_STA=0x2f / paStatus0=0xb0 / err0=0x00 / vphx=3/3/3/3 / paRec=0/0` 物理发声正常；**离电低电压复测待拔电执行**；
      2. ⚠️ 默认 `slumber=1` 下连续 `pmset displaysleepnow`（6 s + 18 s + 2×10 s）`WindowServer` 均不再卡死且 DPU/eDP D3 零失败，但实测在 `18:59:05`（18 s 息屏唤醒后 14 s）出现一次无 `.ips` 直接重启，且通过 `/usr/bin/log stream` 100% 实锤了 `err=5`（`ensureGxMmioReady` 假超时）与息屏 0 ms 阈值高频抖动（3 秒 28 次 Slumber）两处根因并已落盘三修补丁（见 `§3.9`）。
 
-### 3.9 `107cb36`（KC `36a5cd54`）macOS 实机复测、`log stream` 坐实 `err=5` 假超时与三修补丁（2026-12-20 18:55–19:05，实测 + 代码已入库待 Linux 重编）
+### 3.9 `107cb36`（KC `36a5cd54`）macOS 实机复测、`log stream` 坐实 `err=5` 假超时与三修重编部署（2026-12-20 18:55–19:30，已重编部署待 macOS 复测）
 
 1. **内核身份与全栈零回归（✅ `实测` PASS）**：
    - 确认运行 `36a5cd54` KC：`debug.x1e_gpu_slumber_stats` 已带 `lock=0` 字段，`machdep.x1e_cpuidle` 为 `level=0 osi=0 core_ok=0`；开机后首次 Slumber 热唤醒实测 `entries=1 wakes=1 warm=1 cold=0 fail=0 last_wake_us=4220`（`4.22 ms`）；
@@ -326,8 +326,20 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      - **修复（[X1EGpuSlumberPolicy.h](../../tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h)、[test_gpu_slumber.cpp](../../tools/stage1-kc/native-gpu/test_gpu_slumber.cpp)）**：引入 `kDisplayOffIdleThresholdMs = 500u` 防抖窗口（取 `min(thresholdMs, 500 ms)`，而 `systemSleeping` 仍 0 ms 立即进 Slumber），彻底消除锁屏合成期高频通断电抖动。
    - **macOS 侧回归（2026-12-20 实测 PASS）**：UBSan 下 `test_gpu_slumber`、`test_gpu_dcvs`、`test_sleep_board_power` 与 `check-bootargs-len.py`（`375/1023 B`）全绿。
    - **下一轮 Linux 重编与 macOS 复测步骤**：
-     1. 切 Linux 拉取 `exp/deep-sleep-pr29` 最新提交，执行 `KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` + `verify_stage1.py` + ASan/UBSan + `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60`；
-     2. 回 macOS 实测：① 默认 `slumber=1` 下 `pmset displaysleepnow` 18 s 与连续多轮息屏唤醒回归 `entries=1..2 / fail=0 / ~4 ms` 且长时间亮屏无重启；② **拔电离电状态**复测 WSA8845 `diag=5000000` 与扬声器发声；③ 若任一测试遇意外重启/卡死，重启时务必先选 Omarchy Linux 抓 `/dev/nvme0n1p8` iSC 日志；④ 以上全绿即进 `x1e-sleep=1` 热测深睡。
+     1. ✅ Linux 侧已拉取 `14362b0` 并完成重编验收与 ESP 部署（见下方第 5 节）；
+     2. ⏳ 回 macOS 实测：① 默认 `slumber=1` 下 `pmset displaysleepnow` 18 s 与连续多轮息屏唤醒回归 `entries=1..2 / fail=0 / ~4 ms` 且长时间亮屏无重启；② **拔电离电状态**复测 WSA8845 `diag=5000000` 与扬声器发声；③ 若任一测试遇意外重启/卡死，重启时务必先选 Omarchy Linux 抓 `/dev/nvme0n1p8` iSC 日志；④ 以上全绿即进 `x1e-sleep=1` 热测深睡。
+5. **Linux 侧三修 KC 重编、离线/ASan+UBSan 验收与 ESP 部署（2026-12-20 19:28–19:30，实测 PASS）**：
+   - **重编产物与离线校验（`X1E_KC_PROFILE=26C60 KC_ONLY=1`，28 s，PASS）**：
+     - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`verify_26c60.py` 全绿），SHA-256 `206c783ef3f7bc5127d7e1c6655616d2f0de6e9c41c16a6c79946a1aa9682a1b`（已确认内含 `[x1e-gpu] GX MMIO %s (%u us): RBBM=%#x AO=%#x:%#x scr=%#x fenceCtrl=%#x->%#x fenceStat=%#x GX_GDSCR=%#x`）；
+     - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `c6b0c8980b26dbc2822a5b566c9d15c9b55885904b974120b489de77fe1b7b7f`；
+     - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+     - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+     - `config/unixnu.toml`：`375/1023 B`，SHA-256 `9ffbdea34743758605dc2d9ff8c3ae14b4f030c85dfb8269eb8cf2de2588bbbd`；
+     - 离线与宿主回归全绿：`verify_stage1.py --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、`tools/macos`（11/11）、ASan+UBSan（`test_gpu_slumber`、`test_gpu_dcvs`、`test_adreno_abi`、`test_sleep_board_power`）。
+   - **ESP 部署验收（2026-12-20 19:29 实测 PASS）**：
+     - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 执行通过（门禁 `375/1023 bytes`、ESP 需求 `95 MiB` / 空余 `1776 MiB`）；
+     - 原 ESP 已完整备份至 `build/esp-backup/UniXNU-20261220-192940`；
+     - 全部载荷写入 `/boot/EFI/UniXNU/` 并通过 `SHA-256 verified`；`BootNext=0003` 已武装，`BootOrder`（`0003,0000,0001`）未改动。
 
 ---
 
