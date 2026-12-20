@@ -273,4 +273,4 @@ bash tools/cdsp-npu/verify-w8a8.sh
 - **资源与宿主机单测（实测）**：
   - 完整基准共经 `x1e-npud` 执行 `1620` 次调用，`errs=0`、`invErr=0`、`invTo` 零新增，`activeBufs=0`，基准结束与直连测试后均回落 `activeNpu=0 cbMask=0x7`，`ioreg -r -c X1ECdspUserClient -l` 仅保留常驻 `x1e-aned` 与 `x1e-npud`，无泄漏客户端；
   - macOS Clang UBSan 复跑 `test_w8a8_tiles.c` 4/4 全通过；
-  - 已在 macOS 本地编译并 ad-hoc 签名含 `0x8000040d` 失效退出保护的新版 `build/cdsp-npu/x1e-npud`（SHA-256 `4a7f35c7e2e691a89b490285f4a375b86f9a779684f8087b8ea67ba50e05a6de`，`codesign --verify --strict` 通过）；因 `/usr/local/bin/x1e-npud`（`8e5c9cfa...`）属 `root:wheel` 需管理员口令，当前保留在 `build/cdsp-npu/x1e-npud`，后续可按需一行 `sudo install -m 755 build/cdsp-npu/x1e-npud /usr/local/bin/x1e-npud` 覆盖安装。
+  - 已在 macOS 本地编译、ad-hoc 签名并正式安装含 `0x8000040d` 失效退出保护的新版 `/usr/local/bin/x1e-npud`（SHA-256 `4a7f35c7e2e691a89b490285f4a375b86f9a779684f8087b8ea67ba50e05a6de`，`codesign --verify --strict` 通过）；经 `launchctl kickstart -k system/com.x1e.npud` 拉起（`pid=11297`, `hmx=1`, `vtcm=8192KB`, `1400 MHz`）并实测 `--w8a8-small`（`rc=0`, `max_err=0.000756`, `invokes=4 errs=0`）通过。
