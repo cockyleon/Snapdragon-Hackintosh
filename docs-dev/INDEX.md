@@ -3,7 +3,7 @@
 > **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `27.3.0` / KC `3fd40792`）  
 > **当前分支**：`cockyleon/Snapdragon-Hackintosh` `dev`（已合并 `exp/deep-sleep-pr29`，固化 `x1e-sleep=1 x1e-gpu-slumber=1`，`unixnu.toml` `405/1023 B`）  
 > **上游参考**：`sqlsec/Snapdragon-Hackintosh` `main`（已合入至 `f3b09b6` 精选 + 社区 PR #26 / #29 / #30 全量闭环）  
-> **最后更新**：2026-12-20
+> **最后更新**：2026-12-21
 
 本目录将所有**待办、长线暂缓、已完成模块与历史归档**按“一任务一文件”拆分，便于多 Agent 并行读取、独立认领和按任务回写，无需加载数百 KB 的单文件历史日志。
 
@@ -26,10 +26,11 @@
 
 ## 二、活跃待办（`docs-dev/todo/`）
 
-> **日用稳态全面毕业（无 P1 阻塞项）**：`T05`（上游 `6ba03ad` / `335271f` / PR #26 / PR #30）与 `T06`（上游 PR #29 原生深度睡眠 `PSCI_SYSTEM_SUSPEND` + RPMh + PDC + Wi-Fi 醒后自动重连 + WSA8845 2S 自愈 + CDSP 登录后静默守卫）已于 2026-12-20 合并回 `dev` 并全量实机闭环归档至 `docs-dev/archive/`。当前 `todo/` 仅保留 1 项可选升级任务。
+> **日用稳态全面毕业（无 P1 阻塞项）**：`T05`（上游 `6ba03ad` / `335271f` / PR #26 / PR #30）与 `T06`（上游 PR #29 原生深度睡眠 `PSCI_SYSTEM_SUSPEND` + RPMh + PDC + Wi-Fi 醒后自动重连 + WSA8845 2S 自愈 + CDSP 登录后静默守卫）已于 2026-12-20 合并回 `dev` 并全量实机闭环归档至 `docs-dev/archive/`。当前 `todo/` 保留 2 项可选升级与社区精选任务。
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
+| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | ✅ 内核项需重编 KC；音频/控制栏无需 | 调研与实机比对完成：`X1EAudio-MicNS` 单测/编译通过，`X1EControlBar` 单测全过（需留意 `gov=4` 适配）；已定位 `dumike` 可借鉴项（`platform-name` 修本机 `sirittsd` 崩溃、`IORTC`、Wi-Fi #33、FastRPC `opsOpenDir` 泄漏与 `0020` 关机诊断） | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---
