@@ -31,18 +31,19 @@ updated: 2026-12-21
 
 ## 2. 用户态即时可用项（无需重编 KC）
 
-### 2.1 `iicto/X1EAudio-MicNS`（已通过本机单测与编译，`实测`）
+### 2.1 `iicto/X1EAudio-MicNS`（已通过本机单测、编译与探针构建，待本机 `sudo` 热部署，`实测`）
 - **验证命令与结果**（`实测`）：
   - `diff -u tools/stage1-kc/native-audio/X1EAudioAbi.h ../X1EAudio-MicNS/X1EAudioAbi.h` → **ABI 完全一致**。
   - `bash build-x1e-audio-ns.sh` → 5/5 宿主机全链路单测全过（粉红噪声抑制 `34.2 dB`、`±200 ppm` 漂移 0 欠载、写指针跳变恢复、双设备分方向引用计数防误杀）；成功产出 `arm64 + arm64e` 通用胖包（`433,312 B`）及薄 `arm64e` 包（`203,936 B`）。
-- **部署与回滚**：仅替换 `/Library/Audio/Plug-Ins/HAL/X1EAudio.driver` 并重启 `coreaudiod`（部署前备份至 `/Library/Audio/Plug-Ins/HAL_Backup/X1EAudio.driver.orig`），零内核改动、5 秒可回滚。
+  - 已编译并自签实机探针 `out/x1e_audio_probe`（`34 KB`）及本机一键部署/回滚脚本 `install-local.sh`（因本机 `sudo` 需交互输密，待用户终端执行一键安装并自动跑探针）。
+- **部署与回滚**：仅替换 `/Library/Audio/Plug-Ins/HAL/X1EAudio.driver` 并重启 `coreaudiod`（部署前备份至 `/Library/Audio/Plug-Ins/HAL_Backup/X1EAudio.driver.orig`），零内核改动、5 秒可回滚（`bash install-local.sh --rollback`）。
 
-### 2.2 `iicto/X1EControlBar` v1.5.0（已测单测并获取官方预编译包，`实测`）
-- **本机实测与适配注意点**（`实测`）：
-  1. `bash Tests/check.sh` → 12/12 单测全过（`verify_estimator` 5/5 + `verify_yoga` 7/7）。
-  2. **本机 CLT 编译限制**：macOS 27.3 CommandLineTools（Swift 6.4.2）不自带 `SwiftUIMacros`，源码直编会在仅有的 4 处 `@State`（`DashboardView.swift:11-13`、`PowerCurveView.swift:6`）报 `plugin for module 'SwiftUIMacros' not found`（且 `build.sh:51` 在 macOS bash 3.2 `set -u` 下对空数组 `EXTRA_SWIFTC_ARGS` 报错）。直接运行官方 Release 预编译包 `X1EControlBar-v1.5.0-arm64.zip` 可绕过，或将这 4 处 `@State` 迁至 `TelemetryStore` 即可本机原生编译。
-  3. **`gov=4 (schedutil)` 兼容注意（关键）**：本机 `dev` 内核默认 `debug.x1e_cpufreq_gov=4`，而 `X1EControlBar v1.5.0` 的 `原生节能` 策略写死了 `gov == 3`（`YogaPower.swift:208`、`DashboardView.swift:264`、`AppController.swift:904/926`），点击“恢复原生调频”会将 `schedutil (4)` 降级为 `gov=3`。原版运行建议先切「仅监控」模式，若长期使用建议做轻量本地补丁放行 `gov == 4`。
-  4. **可选配套**：本机目前未安装 `/usr/local/bin/x1e-battery-set`（源码已在 `tools/macos/x1e-battery-set.c`），需编译安装后方可在面板中一键切换 65%/85%/95% 硬件限充；本机内核未暴露 `debug.x1e_power` / `machdep.x1e_idle`，应用会自动降级至第三级 `X1E 估算` 模型。
+### 2.2 `iicto/X1EControlBar` v1.5.0（已完成 `gov=4` + CLT 原生适配编译并安装运行，`实测`）
+- **本机实测与已完成适配**（`实测`）：
+  1. **CLT 原生编译修复**：修复 `build.sh` 在 macOS bash 3.2 `set -u` 下对空数组 `EXTRA_SWIFTC_ARGS` 报错；将全项目 4 处 `@State`（`DashboardView.swift` 3 处、`PowerCurveView.swift` 1 处）迁至 `TelemetryStore`（`@Published`），绕过 macOS 27.3 CommandLineTools（Swift 6.4.2）缺失 `SwiftUIMacros` 的限制，实现本机零 Xcode 零告警原生编译。
+  2. **`gov=4 (schedutil)` 适配**：在 `YogaPower.swift`、`DashboardView.swift`、`Models.swift`、`AutoGovernor.swift`、`AppController.swift` 中将 `gov=4` 纳入原生动态调频（恢复动态调频优先 `gov=4`、回退 `gov=3`，不再将本机 `schedutil` 降级回 `gov=3`）。
+  3. **单测与实机启动验收**：`bash Tests/check.sh` 12/12 全过；`bash build.sh` 原生编译签名通过；已安装至 `/Applications/X1EControlBar.app` 并启动常驻（零崩溃报告）；实测 `debug.x1e_cpufreq_gov=4` 保持不变，且离电自动 GPU 节能（`BatteryGPU`：`anim_opp=0 / dcvs_target=75`）在 `gov=4` 下正常生效。
+  4. **电池限充工具**：已从 `tools/macos/x1e-battery-set.c` 原生编译并自签 `x1e-battery-set`（`34 KB`），待用户随 `sudo` 一并装入 `/usr/local/bin/x1e-battery-set` 后即可在控制栏内切换 65%/85%/95% 硬件限充。
 
 ---
 

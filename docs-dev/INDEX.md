@@ -30,7 +30,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | ✅ 内核项需重编 KC；音频/控制栏无需 | 调研与实机比对完成：`X1EAudio-MicNS` 单测/编译通过，`X1EControlBar` 单测全过（需留意 `gov=4` 适配）；已定位 `dumike` 可借鉴项（`platform-name` 修本机 `sirittsd` 崩溃、`IORTC`、Wi-Fi #33、FastRPC `opsOpenDir` 泄漏与 `0020` 关机诊断） | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
+| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | ✅ 内核项需重编 KC；音频/控制栏无需 | `X1EControlBar` 已完成 `gov=4`/CLT 适配编译并安装运行；`X1EAudio-MicNS` 与 `x1e-battery-set` 已编好待 `sudo` 一键装入；`dumike` 内核补丁（`platform-name`/`IORTC`/Wi-Fi #33/FastRPC/`0020`）待用户决定后合入 | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---
