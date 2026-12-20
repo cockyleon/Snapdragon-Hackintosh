@@ -1618,6 +1618,25 @@ extern "C" void x1e_a80211_link_lost(int reason)
     post_link_down(true, reason);
 }
 
+extern "C" void x1e_a80211_post_wake(void)
+{
+    if (!gPower)
+        return;
+    gLinkSuppressed = false;
+    gAssocResult = kAssocFailed;
+    gEnterpriseJoin = false;
+    gEnterpriseAssocSent = false;
+    gAuthLower = 1;
+    gAuthUpper = 0;
+    gUsedPassphrase = false;
+    gRsnIeOverrideLen = 0;
+    // Notify airportd that the pre-sleep STA link is gone and radio power is back ON,
+    // clearing any early-wake WiFiOff abort (reason=82) so Auto-Join runs immediately.
+    post_link_down(true, 1);
+    post_event(kEvPowerChanged, nullptr, 0);
+    log("a80211: post_wake link_down + power_changed posted\n");
+}
+
 extern "C" void x1e_a80211_link_update(const nw_wifi_status *status)
 {
     if (!gPower || gLinkSuppressed || !status || status->state != NW_STA_UP || status->signal_dbm >= 0)

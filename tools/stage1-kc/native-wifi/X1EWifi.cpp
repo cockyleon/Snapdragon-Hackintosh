@@ -66,6 +66,7 @@ void x1e_a80211_connect_done(int result);
 void x1e_a80211_link_lost(int reason);
 void x1e_a80211_link_update(const struct nw_wifi_status *status);
 void x1e_a80211_driver_available(void);
+void x1e_a80211_post_wake(void);
 
 // W9: GICv3 SPI attach (ArmCpu kext) + thread scheduling & preemption hooks for real-IRQ worker loop.
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -2054,14 +2055,17 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
     for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
         nw_wifi_status st = {};
         nw_wifi_status_get(&st);
-        if (!nw_wifi_teardown_pending()) {
-            radioStarted = (st.state != NW_STA_OFF);
+        if (!nw_wifi_teardown_pending() && st.state != NW_STA_OFF && st.state != 0xffffffffu) {
+            radioStarted = true;
             break;
         }
         IOSleep(10);
     }
     x1e_wifi_awdl_radio_power(1);
     __atomic_store_n(&gWifiSuspended, 0u, __ATOMIC_RELEASE);
+    if (radioStarted) {
+        x1e_a80211_post_wake();
+    }
     __atomic_add_fetch(&gWifiWakeOk, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gWifiLastWakeMs, pNowMs() - t0, __ATOMIC_RELEASE);
     xlog("setPowerState(kOn): done in %llu ms (was_m3=%d radio_on=%d imsi_mask=%#x)\n",

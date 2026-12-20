@@ -504,8 +504,35 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   1. `debug.x1e_usb_sleep_stats` 在第 2、3 轮睡眠后显示 `sleep_ok=3 wake_ok=1 halted_mask=0 c0(gctl=0,p2=0,p3=0)`（第 1 轮正常恢复 `wake_ok=1` 后，后两轮 `gDwc3SleepSave[i].saved` 未置位导致 `x1eUsbPostWake()` 未自增 `wake_ok`；待插 U 盘/扩展坞复核连睡 2 次后 USB 热插拔是否正常）；
   2. 33% 刚插电冷启时 `debug.x1e_audio_status` 初始自检仍带 `diag=5020000`（`paRec=0/0`，未触发播放态复位）；待离电低电压时单独播音验证 `recoverWsa884xPa()` 与 `CONFIG_2S` 恢复路径。
 - **下一步动作**：
-  - 当前已将 `debug.x1e_sleep_max` 复归 `0`（保持 `enable=1 / pd_mode=4 / rpmh_mask=0x42` 免改 ESP 热态），可直接做**离电真实合盖深睡（5–15 分钟或更长）→ 开盖唤醒**验证 Lid PDC 138 唤醒耗时、整机功耗压降与长时间跨深睡时钟精度；
+  - 当前已将 `debug.x1e_sleep_max` 复归 `0`（保持 `enable=1 / pd_mode=4 / rpmh_mask=0x42` 免改 ESP 热态），可直接做**离电真实合盖深睡（5–15 分钟或更长）→ 开盖唤醒**验证 Lid PDC 138 唤醒耗时、整机功耗压降与长时间跨深睡时钟精度（已于 `23:02–23:10` 实测完成，见 `§3.17`）；
   - 若离电合盖长睡实测通过，即可将 `x1e-sleep=1 x1e-gpu-slumber=1` 固化至 `config/unixnu.toml`（并决定是否保留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`），合并 `exp/deep-sleep-pr29` 回 `dev` 闭环 `T06`。
+
+### 3.17 8 分 21 秒真实离电合盖深睡验收与醒后 Wi-Fi 自动重连修复（2026-12-20 22:59–23:15，实测 PASS + Wi-Fi 补丁已入库待 Linux 重编）
+- **音频自愈顺带验证（22:58，`实测` PASS）**：针对 `§3.16` 33% 刚插电冷启时 `diag=5020000` 播放 1 s 1 kHz 正弦波实测，播放态 4 颗 WSA8845 立即自清故障并全拉起输出（`amp=802f010f/802f020f`、`diag=50000b0/50000b0/50000b0/50000b0`、DMIC `mn=18 -> 149`），播毕归零 `diag=5000000`。
+- **8 分 21.6 秒真实离电合盖深睡 → 开盖唤醒实机数据（`23:02:23 -> 23:10:46`，`实测` PASS）**：
+  - **`pmset -g log` 精准时间线**：
+    - `23:02:23`：`Entering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:39%) 503 secs`；
+    - `23:10:46`：`Wake from Invalid [CDNVA] : due to x1e.lid/User Using BATT (Charge:38%)`，**`WakeTime: 0.214 sec`**（214 ms 瞬亮，略快于上游同机型文档 `0.225 s`）；
+    - 注：唤醒后 `23:11:13` 接入 AC 充电（`3002 mAh / 38%`），因此本次仅记录到整机掉电 `<= 1%`；如需精确计算亚瓦级纯离电深睡功耗（mWh / W），下次长睡开盖后**先不插电**读取 `ioreg -rn AppleSmartBattery` 再插电。
+  - **Qualcomm 硬件断电与 PDC/QTMR 多切片实锤（`machdep.x1e_sleep` & `machdep.x1e_rpmh_tcs`）**：
+    - `machdep.x1e_sleep`：`count=4 aborts=0 last_reason=lid(3) last_ms=501629 total_ms=561859 ok=239 pd=4/239/0/0/0(0) err=0(0) rpmh=0x42/flushed(11/11) pdc=3/0x30000(1:0)`；
+    - **`smem_now`**：`apss` 由睡前 `(c=1, ms=19998)` 增至 **`(c=18, ms=521123)`**（增量 **`Δc=17` 次、`Δms=501,125 ms`**），**APSS 整簇硬件真实断电占比 = `501,125 / 501,629 = 99.90%`**；
+    - **`pdc`**：`arms=2 last_mask=0x7 wakes(lid=1,spmi=0,qtmr=17) last_lid(arm=0x4,dis=0xc,bk=0x400,tlmm=0x72,pend=0) qtmr(m=1,att=1,slices=17)`——完整跑通 **17 轮 30 s 常电 QTMR 喂狗切片**（跨 45 s SBSA GWDT 阈值零复位、零误醒）与 **Lid PDC 138 开盖硬中断秒醒**；
+    - **跨长睡时钟精度**：`sntp time.apple.com` 实测偏移 **`-0.032810 +/- 0.395323 s`**（误差 ~33 ms，验证 `19.2 MHz -> 24 MHz` 补偿精准无 20% 偏慢）；
+    - **全栈醒后零回归**：CDSP NPU 跨 8 分 21 秒整簇断电后完全存活（`npud online`、`invOk=390 invErr=0`、`calls=364 err=0`、`HMX_GEMM_W8A8_VERIFY rc=0 max_err=0.000756`）；DPU/eDP D3 `4/4`、Board GDSC `4/4 to=0`、NVMe/BT/Audio `4/4` 全绿；GPU Slumber `entries=6 wakes=6 lock=0`（注：本次含 `fail=17(pu=16,ring=1)` 冷重载兜底恢复，待后续顺手核查是否与整簇断电后初次唤醒有关）。
+- **暴露缺陷与 100% 根因定位 — 醒后 Wi-Fi 不自动重连（`实测` + 日志实锤 + 代码修复已入库）**：
+  - **现象**：`23:10:46` 开盖醒来后 22 秒内 Wi-Fi 未自动连回，直到 `23:11:08.387` 用户手动点击菜单后才在 `5 ms` 内连上（`115 ms` 拿 DHCP）。
+  - **Unified Log + `debug.x1e_wifi_a80211_log` 证据链**：
+    1. `23:10:45.795`（早醒瞬间、`X1EWifi::setPowerState(kOn)` 尚未完成 `nw_wifi_power(1)`）：`airportd` 查询 `GET POWER` 命中 `X1EApple80211.cpp:1260`（`st.state == NW_STA_OFF` 返回 `0`），以 `error=(82 'WiFi interface is OFF'), reason=WiFiOff` 终止本次 Auto-Join；
+    2. `33 ms` 后 `setPowerState(kOn)` 恢复 MHI M3 → M0 并调用 `nw_wifi_power(1)`，但**未向 `X1EApple80211` / `airportd` 发送任何 `kEvLinkChanged(down)` 或 `kEvPowerChanged` 事件**（`debug.x1e_wifi_a80211_log` 在 `1432.931` 唤醒至 `1455.291` 手动点击期间 0 条事件）；
+    3. `23:10:46.393` `airportd` 仅收到 `awdl0` 上线并因 `Request exceeds configured throttle interval` 退避至 **`481402 ms`（8 分钟后）重试**。
+  - **修复落盘（[X1EApple80211.cpp](../../tools/stage1-kc/native-wifi/X1EApple80211.cpp)、[X1EWifi.cpp](../../tools/stage1-kc/native-wifi/X1EWifi.cpp)）**：
+    1. `X1EWifi::setPowerState(kOn)` 射频就绪等待收严为 `!nw_wifi_teardown_pending() && st.state != NW_STA_OFF && st.state != 0xffffffffu`（消除提前跳出竞态）；
+    2. 新增 `x1e_a80211_post_wake()` 并在 `setPowerState(kOn)` 完成 `gWifiSuspended=0` 且 `radioStarted` 后调用：重置残留关联状态并发送 `post_link_down(true, 1)` + `post_event(kEvPowerChanged, nullptr, 0)`，立刻清除早醒 `WiFiOff` 状态并触发 `airportd` 秒级 Auto-Join。
+- **下一步动作（切 Linux 一趟闭环）**：
+  1. Linux 侧 `git pull` 拉取本轮 Wi-Fi 醒后自动重连修复，执行 `KC_ONLY=1`（~28 s）重编 `26C60` KC；
+  2. （征得用户确认后）在 `config/unixnu.toml` 固化 `x1e-sleep=1 x1e-gpu-slumber=1` 并部署 `/boot` ESP；
+  3. 回 macOS 复测“合盖深睡 → 开盖 0.2 s 秒亮 → Wi-Fi 自动重连 + 离电功耗精确读数”，通过后合并 `exp/deep-sleep-pr29` 回 `dev` 闭环 `T06`。
 
 ---
 
