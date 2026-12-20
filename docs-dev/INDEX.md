@@ -38,6 +38,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 暂缓原因 | 任务文档 |
 | :---: | :--- | :--- | :--- | :--- |
+| **P3** | `B06` | 深度睡眠功耗继续下探（`VPU33`/`CDSP`/`USB` 睡眠门控与 `CXSD`/`AOSD` 探索） | 当前 `T06` 已达成 `99.89%` APSS 断电与 `0.203 s` 秒醒；待补测无虚电 1–2 h 稳态功耗基线后，再按需依次推进 `VPU33`/`CDSP`/`USB` 门控（压至 `~0.5–0.6 W`）与 `CXSD`/`AOSD` 探索（冲刺 `~0.3–0.4 W`） | [06-deep-sleep-subwatt-and-aosd.md](backlog/06-deep-sleep-subwatt-and-aosd.md) |
 | **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游处于实验性独立构建（已通三口冷启/CL0/XDomain/雷电网桥 3.189 Gbps），代码尚未合入公开仓库或日用 KC，待开源后第一时间评估 | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
 | **P3** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo） | 需防重置同口活动 USB 3.0；日常可用纯 C-to-HDMI/DP（`mux=2`）绕过 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |
