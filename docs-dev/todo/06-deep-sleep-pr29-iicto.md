@@ -529,10 +529,31 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   - **修复落盘（[X1EApple80211.cpp](../../tools/stage1-kc/native-wifi/X1EApple80211.cpp)、[X1EWifi.cpp](../../tools/stage1-kc/native-wifi/X1EWifi.cpp)）**：
     1. `X1EWifi::setPowerState(kOn)` 射频就绪等待收严为 `!nw_wifi_teardown_pending() && st.state != NW_STA_OFF && st.state != 0xffffffffu`（消除提前跳出竞态）；
     2. 新增 `x1e_a80211_post_wake()` 并在 `setPowerState(kOn)` 完成 `gWifiSuspended=0` 且 `radioStarted` 后调用：重置残留关联状态并发送 `post_link_down(true, 1)` + `post_event(kEvPowerChanged, nullptr, 0)`，立刻清除早醒 `WiFiOff` 状态并触发 `airportd` 秒级 Auto-Join。
-- **下一步动作（切 Linux 一趟闭环）**：
-  1. Linux 侧 `git pull` 拉取本轮 Wi-Fi 醒后自动重连修复，执行 `KC_ONLY=1`（~28 s）重编 `26C60` KC；
-  2. （征得用户确认后）在 `config/unixnu.toml` 固化 `x1e-sleep=1 x1e-gpu-slumber=1` 并部署 `/boot` ESP；
-  3. 回 macOS 复测“合盖深睡 → 开盖 0.2 s 秒亮 → Wi-Fi 自动重连 + 离电功耗精确读数”，通过后合并 `exp/deep-sleep-pr29` 回 `dev` 闭环 `T06`。
+- **下一步动作（切 Linux 一趟闭环 — 已于 `23:25–23:28` 完成重编、固化与 ESP 部署，见 `§3.18`）**：
+  1. Linux 侧拉取 `6769330` / `5c9ba72`，加固 Wi-Fi 醒后自动重连路径并执行 `KC_ONLY=1` 重编 `26C60` KC；
+  2. 在 `config/unixnu.toml` 固化 `x1e-sleep=1 x1e-gpu-slumber=1` 并部署 `/boot` ESP；
+  3. 回 macOS 复测“冷启默认深睡 → 合盖深睡 → 开盖 0.2 s 秒亮 → Wi-Fi 自动重连 + 纯离电功耗精确读数”，通过后合并 `exp/deep-sleep-pr29` 回 `dev` 闭环 `T06`。
+
+### 3.18 Wi-Fi 醒后自动重连加固、`x1e-sleep=1` 固化重编与 ESP 部署（2026-12-20 23:25–23:28，离线+ESP 部署 PASS，待 macOS 复测）
+- **Wi-Fi 醒后自动重连补丁审查与两处边界加固（基于 `5c9ba72`，`实测` 编译与离线验收 PASS）**：
+  1. [X1EApple80211.cpp](../../tools/stage1-kc/native-wifi/X1EApple80211.cpp) `x1e_a80211_post_wake()`：在重置关联状态并发送 `post_link_down(true, 1)` + `post_event(kEvPowerChanged, nullptr, 0)` 的基础上，补齐清零跨睡可能残留的 `gJoinPending`（若睡前存在在途关联则补发 `post_association_result()` 防 `airportd` 挂等）、`gScanning`、`gScanCursor`、`gBoardJoin` 以及 `gLastUnassocAirScanMs`（消除短睡醒来后被 AWDL 后台扫描时间戳节流的风险）；
+  2. [X1EWifi.cpp](../../tools/stage1-kc/native-wifi/X1EWifi.cpp) `X1EWifi::setPowerState(kOn)`：调整唤醒事件顺序为先清 `gWifiSuspended=0` 并触发 `en0` 的 `x1e_a80211_post_wake()`，再调用 `x1e_wifi_awdl_radio_power(1)` 拉起 `awdl0`，避免 `awdl0` 先发 `POWER_CHANGED` 导致 `airportd` 提前命中 `Request exceeds configured throttle interval`。
+- **深度睡眠启动参数固化（[config/unixnu.toml](../../config/unixnu.toml)）**：
+  - 在唯一 `macOS 27` 启动项中固化 `x1e-sleep=1 x1e-gpu-slumber=1`（继续保留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，紧急回退仍可通过 `x1e-sleep=0` 或 `x1e-sleep-pd=0 x1e-sleep-rpmh-mask=0 x1e-sleep-pdc=0` 接管）；
+  - `check-bootargs-len.py` 实测 **`405 / 1023 B`**（远低于 DarwinBoot `1023 B` 硬上限）。
+- **26C60 KC 重编产物与离线校验（`X1E_KC_PROFILE=26C60 KC_ONLY=1`，29 s，PASS）**：
+  - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`kern.uuid=6dc300de-dc82-31de-a948-19b9b5a01f2b`，`verify_26c60.py` 全绿），SHA-256 `3fd40792c4309c3286fe3b6d61360344783212e4ebe09b92ca3c75b382dbed16`；二进制扫描确认 `a80211: post_wake link_down + power_changed posted`（offset `0x369a29`）与 `native pd_mode=4 unavailable/failed -> fallback to retention s2idle`（offset `0x37e058c`）均完整落盘；
+  - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `c6a836a720c32d0bf4894e45449fb580442f09573fcee7d694e3a3dfa5444fd1`；
+  - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+  - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+  - `config/unixnu.toml`：`405 / 1023 B`，SHA-256 `c3aaa207ed290c53a65cbe926675618b35c4559fc3aed589801b7c2e5f40d645`；
+  - 离线与宿主回归全绿：`verify_stage1.py --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt`、`check-bootargs-len.py`（`405/1023 B`）、`test_check_bootargs_len.py`、`tools/macos`（11/11）、ASan+UBSan `test_sleep_board_power`。
+- **ESP 部署验收（2026-12-20 23:27 实测 PASS）**：
+  - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 通过（门禁 `405/1023 bytes`，ESP 需求 `95 MiB` / 空余 `1776 MiB`，备份至 `build/esp-backup/UniXNU-20261220-232736`，`SHA-256 verified`，`BootNext=0003`，`BootOrder=0003,0000,0001` 未改动）。
+- **下一步回 macOS 复测**：
+  1. 重启自动走 `BootNext=0003` 进 macOS，核对 `machdep.x1e_sleep` 冷启默认即 `enable=1 pd=4/... rpmh=0x42 pdc=3`；
+  2. 离电合盖深睡（1–5 分钟）→ 开盖唤醒，确认 `WakeTime ~0.2 s` 且 `debug.x1e_wifi_a80211_log` 出现 `a80211: post_wake link_down + power_changed posted`、Wi-Fi 无需手动点击自动重连；
+  3. （可选）先不插电读取 `ioreg -rn AppleSmartBattery` 记录精确纯离电深睡功耗，验收通过后即可合并 `exp/deep-sleep-pr29` 回 `dev` 闭环 `T06`。
 
 ---
 

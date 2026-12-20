@@ -2061,11 +2061,11 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
         }
         IOSleep(10);
     }
-    x1e_wifi_awdl_radio_power(1);
     __atomic_store_n(&gWifiSuspended, 0u, __ATOMIC_RELEASE);
     if (radioStarted) {
         x1e_a80211_post_wake();
     }
+    x1e_wifi_awdl_radio_power(1);
     __atomic_add_fetch(&gWifiWakeOk, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gWifiLastWakeMs, pNowMs() - t0, __ATOMIC_RELEASE);
     xlog("setPowerState(kOn): done in %llu ms (was_m3=%d radio_on=%d imsi_mask=%#x)\n",

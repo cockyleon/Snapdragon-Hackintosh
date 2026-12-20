@@ -1622,7 +1622,12 @@ extern "C" void x1e_a80211_post_wake(void)
 {
     if (!gPower)
         return;
+    const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastUnassocAirScanMs, 0ULL, __ATOMIC_RELEASE);
+    gScanCursor = 0;
     gLinkSuppressed = false;
+    gBoardJoin = false;
     gAssocResult = kAssocFailed;
     gEnterpriseJoin = false;
     gEnterpriseAssocSent = false;
@@ -1633,6 +1638,8 @@ extern "C" void x1e_a80211_post_wake(void)
     // Notify airportd that the pre-sleep STA link is gone and radio power is back ON,
     // clearing any early-wake WiFiOff abort (reason=82) so Auto-Join runs immediately.
     post_link_down(true, 1);
+    if (pending)
+        post_association_result();
     post_event(kEvPowerChanged, nullptr, 0);
     log("a80211: post_wake link_down + power_changed posted\n");
 }
