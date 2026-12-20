@@ -25,7 +25,7 @@ updated: 2026-12-21
 已本地拉取并逐项与当前 `dev`（`26C60` / KC `3fd40792`）源码及实机状态比对：
 1. **`iicto/X1EAudio-MicNS`**：基于与本仓库逐字节一致的 `X1EAudioAbi.h`（`实测` `diff -u` 无差异），在用户态 `X1EAudio.driver` 内嵌 RNNoise，采用单插件双设备（原设备 `Yoga Slim 7x Audio` + 独立降噪麦 `Yoga Slim 7x Mic (Noise Reduced)`）与分方向引用计数，零内核改动。
 2. **`iicto/X1EControlBar`（v1.5.0）**：纯 SwiftUI + AppKit 菜单栏监控与调控工具（融合 `Kanepan/X1EControlBar`），支持三级功耗源（`debug.x1e_power` PLD / `debug.x1e_cpu_power_mw` / X1E-78-100 物理估算）、30 分钟曲线、PSCI/DDR 诊断、30 列 CSV 录制、PMIC 限充与 EC 协同（仓库内另附 `EC163-v3-port-quiet55-64KiB.bin` 修改版 EC 固件参考，**遵循固件红线严禁自动刷写**）。
-3. **`dumike/yoga-83ed-macos-handoff`（及 `dumike/Snapdragon-Hackintosh` PR #31/#32/#33 分支）**：同款 Yoga Slim 7x 83ED（32 GiB）双机实测与补丁集合。
+3. **`dumike/yoga-83ed-macos-handoff`（及 `dumike/Snapdragon-Hackintosh` PR #31/#32/#33 分支）**：同款 Yoga Slim 7x 83ED（32 GiB）双机实测与补丁集合。完整逐项源码级审阅、diff 拆解与取舍矩阵详见独立专题文档 [../research/dumike-yoga-83ed-handoff-audit.md](../research/dumike-yoga-83ed-handoff-audit.md)。
 
 ---
 

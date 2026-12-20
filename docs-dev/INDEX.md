@@ -61,6 +61,7 @@
 ## 五、通用参考与历史归档
 
 - **[ENV-AND-RULES.md](ENV-AND-RULES.md)**：双端环境备忘、硬性红线（APFS 单卷规则、DarwinBoot 1023 B 限制、SSH 拉上游、macOS UBSan、iSC 日志拉取）
+- **[research/dumike-yoga-83ed-handoff-audit.md](research/dumike-yoga-83ed-handoff-audit.md)**：`dumike/yoga-83ed-macos-handoff` 逐项源码级审阅与取舍指南（一页决策矩阵、A 类可拿补丁源码拆解、B 类工具手册、C 类已领先跳过项与 D 类设计取舍）
 - **[archive/T06-deep-sleep-pr29-iicto-20261220.md](archive/T06-deep-sleep-pr29-iicto-20261220.md)**：已闭环归档 — PR #29 原生深度睡眠移植、GPU Slumber/WSA8845/PAN/GWDT/浅栈保护/CDSP 登录后守卫/Wi-Fi 醒后自动重连与 `3fd40792` 固化实机全过程记录
 - **[archive/T05-upstream-sync-f3b09b6-20261220.md](archive/T05-upstream-sync-f3b09b6-20261220.md)**：已闭环归档 — 上游 `6ba03ad`（6 路 SMMU `0x68` / `SnapI2CHID` / `0045 mockfs`）、`335271f`（35 pt 菜单栏）、PR #26 门禁与 PR #30 `X1ERoundedCorners` 精选合入实机验收记录
 - **[archive/B01-s2idle-stage2-4-sleep-superseded-20261220.md](archive/B01-s2idle-stage2-4-sleep-superseded-20261220.md)**：已取代归档 — 早期 S2Idle 阶段 2–4 调研记录（已被 `T06` PR #29 原生深度睡眠完整取代）
