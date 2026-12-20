@@ -447,7 +447,36 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
     2. 登录后再固定 `sleep 45` 避开解锁后 15–20 s 的桌面自启与 `VPU33` 集中拉起高峰；
     3. 新增 `wait_vpu_quiet 300 10`：要求 `debug.x1e_vpu_status` 满足 `st=20 err=0 ... sysErr=0` **且连续 10 秒整串快照（含 `enc=`/`dec=` 计数）零变化**，并复核 `desktop_ready` 与 `cdsp_pas == 0` 后才下发 `cdsp_pas=2`；`x1e-npud-launch.sh` 同步放宽等待至 600 s。
   - 更新 [tools/cdsp-npu/tests/test_boot.py](../../tools/cdsp-npu/tests/test_boot.py) 覆盖延迟 55 s 登录、登录后 VPU 活跃计数跳动阻塞、未登录/退出登录拒启等用例；`sh -n` 与 `unittest` 6/6 PASS（含 `t03/test_start.py`）。
-  - 同步写入 macOS Data 卷 `/usr/local/libexec/x1e-cdsp-npu-boot.sh` 与 `/usr/local/libexec/x1e-npud-launch.sh`（`0:0 0755`），`a67aca17` KC 与 `/boot` ESP 保持不变。下一步：重启进 macOS，验证解锁后稳定进入桌面并按 `§3.12` 复测 `pd_mode=1..4`。
+  - 同步写入 macOS Data 卷 `/usr/local/libexec/x1e-cdsp-npu-boot.sh` 与 `/usr/local/libexec/x1e-npud-launch.sh`（`0:0 0755`），`a67aca17` KC 与 `/boot` ESP 保持不变。下一步：重启进 macOS，验证解锁后稳定进入桌面并按 `§3.12` 复测 `pd_mode=1..4`（已于 `22:21–22:25` 实测验收，见 `§3.15`）。
+
+### 3.15 `a67aca17` + `boot.sh` 实机验收（`pd_mode=1` PASS）与 `pd_mode=2` 次核栈顶 `dc cvac` 越界保护页修复（2026-12-20 22:21–22:35，实测 + 已重编部署待复测）
+- **实测现场（`a67aca17` KC，iSC 环 `seq=60` 共 3,639 行 + `/private/var/log/x1e-cdsp-npu-boot.log`）**：
+  1. **`8ac4f1c` CDSP 开机守卫实机验收通过（✅ `实测` PASS）**：`22:21:21` 冷启、`22:21:59` 解锁后 `x1e-cdsp-npu-boot.sh` 正常等待登录及 VPU 静默（`x1e-npu: VPU quiet after login, starting CDSP`），拉起 CDSP 耗时 `55 ms`（`*** CDSP BRINGUP COMPLETE: cdsp_up mode=1 readyMs=55 ***` / `*** ROOT PD LISTENER LOOP ACTIVE ***` / `x1e-npu: transport ready`），无任何解锁撞车重启；
+  2. **`pd_mode=1 / rpmh_mask=0x42 / max_s=20`（`suspend 1`）首次实机全通（✅ `实测` PASS）**：
+     - 完整验证 `90d8045`（`msr PAN, #1` + `AMAIR_EL1`）与 `efed29c`（SBSA GWDT 控制/刷新基址对调）双修生效；
+     - `suspend 1 enter -> suspend 1 woke after 20.019 s (reason=timer, polls=100)`，`[x1e-rpmh] suspend 1: flushed mask=0x42 s=11 w=11 wakers=0 disarm=1`，全外设干净恢复（`GDSC restored=0x3ff00 to=0`、`USB restored_mask=0x7`、`GPU ResumeFromSystemSleep wake=1`、`HID`、`Audio rail=0x7`、`BT 0 ms`、`NVMe ASPM 1 ms`、`Wi-Fi 23 ms (was_m3=1 radio_on=1 imsi_mask=0)`），零 Panic、零卡死；
+  3. **`pd_mode=2 / rpmh_mask=0x42 / max_s=20`（`suspend 2`）卡死重启定位（❌ 停测 `pd_mode=2..3` 待新 KC 复测；iSC 100% 捕获 Panic 原文）**：
+     - 进入 `suspend 2 enter (lid=1 kbd=1 tpad=1 max_s=20 poll=200 ms)` 后，次核 CPU 1 立即触发：
+       `panic(cpu 1 caller 0xfffffff00a7aa7e8): Kernel data abort. at pc 0xfffffff00a105164, lr 0xfffffff00a0fe960`
+       `x0=0x40000004 (X1E_PSCI_PD_CORE), sp=0xfffffffa7f058e60, x9=0xfffffffa7f059000, x10=0xfffffffa7f059040, esr=0x96000147 (CM=1, WnR=1, DFSC=0x07 L3 translation fault), far=0xfffffffa7f059000`；
+     - 因 CPU 0 已处于冻结关中断与黑屏态，CPU 1 无法 halt 其余核（`error -5`），等待 `x1e-panic-wait=25` s 后重启（表现即睡眠卡死后自动重启）。
+- **代码根因（[0046-x1e-deep-sleep-psci-rpmh-pdc.patch](../../patches/xnu-x1e/0046-x1e-deep-sleep-psci-rpmh-pdc.patch) 内 `osfmk/arm64/x1e_psci_pd.s`）**：
+  - `_x1e_psci_pd_suspend`（`pc=0xfffffff00a105164` = `_x1e_psci_pd_suspend+0x164`，由 `_x1e_pd_idle_wait` 调用）在 `dc civac` 刷完 `ctx` 后，无条件对 `[sp & ~63, (sp & ~63) + 0x200)` 逐行执行 `dc cvac, x9`；
+  - CPU 0 调用链较深，栈顶剩余空间 > `0x200` 字节因此 `pd_mode=1` 未暴露；而次核停放线程 `x1e-sleep-park`（`x1e_park_main -> x1e_park_here -> x1e_pd_idle_wait -> x1e_psci_pd_suspend`）调用栈极浅，`sp=0xfffffffa7f058e60` 距栈顶页界 `0xfffffffa7f059000` 仅 `0x1a0`（416）字节，`+0x200` 直接踩入未映射栈保护页触发 L3 翻译故障。
+- **修复落盘、26C60 KC 重编验收与 ESP 部署（2026-12-20 22:31–22:35，实测 PASS）**：
+  - **代码修改（`osfmk/arm64/x1e_psci_pd.s` 同步回写 `0046-x1e-deep-sleep-psci-rpmh-pdc.patch`）**：
+    - 在 `_x1e_psci_pd_suspend` 栈 `dc cvac` 循环内，每次刷行前以 `at s1e1r, x9; isb; mrs x11, PAR_EL1; tbnz x11, #0, L_x1e_stack_flush_done` 校验 VA 映射有效性（与 XNU `mmu_kvtop` 同款原语，调用期 `DAIF=0xF` 关中断安全），遇栈顶未映射保护页立即止步，彻底杜绝次核/浅栈 Data Abort，同时保留跨已映射栈页的完整清理。
+  - **重编产物与机器码/离线校验（`X1E_KC_PROFILE=26C60` 完整内核+KC 重编，PASS）**：
+    - `0046` 补丁 `x1e_psci_pd.s` hunk（`486` 行）与构建树源码逐字节一致；
+    - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`kern.uuid=6dc300de-dc82-31de-a948-19b9b5a01f2b`，`verify_26c60.py` 全绿），SHA-256 `c62ed45e26a904dd883c35df59d6cff7576a7a575dc9d0e971935183771062e2`；反汇编 `kernel-x1e-kc.macho`（`0xfffffff00a105164..0x184`）及最终 `kc-x1e.macho` 字节码确认同时包含 `at s1e1r / isb / mrs PAR_EL1 / tbnz / dc cvac`（offset `0x3101164`）、`msr PAN, #0x1`（offset `0x3102398`）及 `native pd_mode=4 unavailable/failed -> fallback to retention s2idle`（offset `0x37e058c`）；
+    - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `299b93b742aa9c873a2e1b71a870f063e7b4f2e8f96e5bb6a3eaddd54a9ab1b1`；
+    - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+    - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+    - `config/unixnu.toml`：`375/1023 B`，SHA-256 `9ffbdea34743758605dc2d9ff8c3ae14b4f030c85dfb8269eb8cf2de2588bbbd`；
+    - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_sleep_board_power`。
+  - **ESP 部署验收（2026-12-20 22:34 实测 PASS）**：
+    - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 通过（备份至 `build/esp-backup/UniXNU-20261220-223422`，`SHA-256 verified`，`BootNext=0003`，`BootOrder=0003,0000,0001` 未改动）。
+  - **下一步回 macOS 复测**：直接按阶梯开盖复测 `pd_mode=2`（`rpmh_mask=0x42, max_s=20`）→ `pd_mode=3` → `pd_mode=4`（原生 `PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND`）。
 
 ---
 

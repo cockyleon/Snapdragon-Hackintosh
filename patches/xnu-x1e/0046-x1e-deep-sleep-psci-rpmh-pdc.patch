@@ -1709,7 +1709,7 @@
 +#endif /* _ARM64_X1E_PSCI_PD_H_ */
 --- /dev/null
 +++ b/osfmk/arm64/x1e_psci_pd.s
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,486 @@
 +/*
 + * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
 + * SPDX-License-Identifier: APSL-2.0
@@ -1836,7 +1836,7 @@
 +	mov	x9, #X1E_PD_STAGE_SAVE_DONE
 +	stp	xzr, x9, [x1, #X1E_CTX_DID_POWERDOWN]
 +
-+	/* 7. 将整个 512 字节上下文与当前栈顶 512 字节刷到 PoC (dc civac/cvac)，防断电醒来旧缓存行覆盖 */
++	/* 7. 将整个 512 字节上下文与当前栈顶（最多 512 字节，遇未映射保护页止步）刷到 PoC (dc civac/cvac) */
 +	mov	x9, x1
 +	add	x10, x1, #X1E_CTX_SIZE
 +3:
@@ -1848,10 +1848,15 @@
 +	bic	x9, x9, #63
 +	add	x10, x9, #0x200
 +31:
++	at	s1e1r, x9
++	isb
++	mrs	x11, PAR_EL1
++	tbnz	x11, #0, L_x1e_stack_flush_done
 +	dc	cvac, x9
 +	add	x9, x9, #64
 +	cmp	x9, x10
 +	b.lo	31b
++L_x1e_stack_flush_done:
 +	dsb	sy
 +	isb
 +
