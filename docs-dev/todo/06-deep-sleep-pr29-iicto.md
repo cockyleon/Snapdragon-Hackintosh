@@ -93,14 +93,21 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
    - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 执行通过（自动触发 PR #26 门禁：`OK: unixnu.toml: 1 entries checked, max 340/1023 bytes`）；
    - 原 ESP 完整备份至 `build/esp-backup/UniXNU-20261220-143704`；
    - `/boot/EFI/UniXNU/` 全部载荷与 `unixnu.toml`（`83b2d855...`）SHA-256 逐字节一致；`BootNext=0003` 已武装，`BootOrder`（`0003,0000,0001`）未改动。
-2. **第一步（当前已部署：默认 `x1e-sleep=0` 零回归验收，待重启进 macOS 实测）**：
-   - 冷启直达桌面（零卡 `X1EBacklight`）；
-   - 目视复核原版灵动岛 + `335271f` 35 pt 紧凑菜单栏（85% 灵动岛）效果；
-   - 运行 `lsvfs` 复核 `0045 mockfs` 类型号修复（`vfs.generic.maxtypenum` 降至 ~29）；
-   - 复核 6 路 SMMU（音频/摄像头/CDSP/FastRPC/USB/VPU）、触控板/键盘、GPU Slumber（`pmset displaysleepnow` `fail=0`）、Wi-Fi 自动秒连、NVRAM 完整、CDSP NPU + 实况文本；
-   - 按需执行 `bash tools/macos/rounded-corners/install.sh` 编译试用 PR #30 OLED 圆角遮罩。
-3. **第二步（开启 `x1e-sleep=1 x1e-gpu-slumber=1` 实测深睡，待第一步通过后执行）**：
-   - 确认 BIOS `Flip to Boot = Disabled` 后追加启动参数并重跑部署；先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；
+2. **第一步（默认 `x1e-sleep=0` 零回归验收，2026-12-20 实测 PASS）**：
+   - **冷启与内核身份**：冷启直达桌面（零卡 `X1EBacklight`），`kern.bootargs` 340 B 未含 `x1e-sleep=1`；`vfs.generic.maxtypenum=29`、`lsvfs` 耗时 `0.006 s`；
+   - **`0046` 深睡底座与板级硬件探测就绪（实测）**：
+     - `machdep.x1e_sleep`：`enable=0 psci=1/0x10001 feat=0x3 st=0x200c354 pd=4/0/0/0/0(0) err=0(0) rpmh=0x42/flushed(0/0) pdc=3/0x30000(0:0) lid=1 kbd=1 tpad=1`（PSCI 1.1 `SYSTEM_SUSPEND`、RPMh DRV2 `0x42` TCS 与 PDC mode 3 全部硬件探通且 `err=0`）；
+     - `debug.x1e_sleep_quiesce`：`sleeping=0 mask=0x00 (disp=0 gpu=0 wifi=0 bt=0 usb=0 nvme=0 audio=0 hid=0)`；
+     - 各外设睡眠模式均已就绪待命：`board_gdsc_mode=3`、`dpu_sleep_mode=1`、`edp_d3_mode=2`（`live ok=1 bw=0x14/5400M x4`）、`wifi_sleep_mode=2`（`ready=1`、`wifi_aspm_sleep=2`）、`nvme_sleep_mode=2`（`npss=4 sleep_ps=4`、`nvme_aspm_sleep=2`）、`usb_sleep_mode=2`、`bt_sleep_mode=1`（`irq_att=1`）、`audio_sleep_mode=1`；
+   - **全栈零回归复核（实测）**：
+     - 显示 / UI：90 Hz（`2944x1840` / `1472x920 @ 90.00Hz`），`NSScreen.main` 实测顶部菜单栏 `35.0 pt`（`335271f` 紧凑菜单栏生效），原版 `MenuBarAgent` 运行正常；
+     - GPU / Slumber：`preempt=1`、`xring_sync=1`、`slumber=1`、`fail=0`（`pmset -g` 当前 `displaysleep=0`，冷启至桌面 `entries=0` 证实 `9a8a522` `hasUserActivity` 门控生效；未主动触发黑屏息屏，可按需补测 `pmset displaysleepnow`）；
+     - Wi-Fi / 蓝牙：5 GHz 自动连网（`5745 MHz`、`RSSI -42`、`866.7 Mbps`、`err=0`、`awdl_dp_mode=0`）；蓝牙 `BCM_4355` 正常开启（`v252 c0`）；
+     - 存储 / NVRAM / iCloud：`debug.x1e_nvram_status` `ready=1 banks=2 bank=1 errs=0 lastGen=84`（`nvram -p` 跨重启保留 `x1e-persist-test`），`debug.x1e_ean_status` `rw=1 loaded=2 slot=1 entries=2 fails=0`（480 KiB klog + 双 Bank NVRAM 零退化）；
+     - 温控 / 电源 / 6 路 SMMU / CDSP NPU：`cpufreq_gov=4`、EC 风扇与温度正常（`3802–4186 RPM / 45–55 °C`、`tsens valid=1`）、电池 `Condition: Normal / 94%`、`batt_limit=10095`；Audio/FastRPC/CDSP/VPU33/Camera/USB 6 路 SMMU 全部无错；`x1e-npud` + `x1e-aned` 自启在线（`calls=69 err=0`），`x1e_npu_bench --w8a8-small` `rc=0 max_err=0.000756`；
+     - macOS 侧 UBSan 宿主单测全绿：`test_sleep_board_power`、`test_hid_lock_order`、`test_trackpad`、`test_tlmm_hid_irq`、`test_gpu_slumber`、`test_yoga_ec`、`test_nvram_chrp`，以及 `test_check_bootargs_len.py`、`tools/macos`（修复 macOS `/var -> /private/var` 后 11/11）、`rounded-corners`（`test_geometry.swift` 15/15 + `build.sh` 签名通过）。
+3. **第二步（开启 `x1e-sleep=1 x1e-gpu-slumber=1` 实测深睡，待用户确认进入）**：
+   - 确认 BIOS `Flip to Boot = Disabled` 后在 Linux 侧追加 `x1e-sleep=1 x1e-gpu-slumber=1` 并重跑 `deploy-esp.sh`（或按需先在当前环境补测 `pmset displaysleepnow` 复核 GPU Slumber 热唤醒）；先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；
    - 若发生黑屏/卡死，按红线第一时间强关机进 Omarchy Linux 拉取 `/dev/nvme0n1p8` iSC 日志，并从 `build/esp-backup/UniXNU-20261220-143704` 一键回滚 ESP。
 
 ---

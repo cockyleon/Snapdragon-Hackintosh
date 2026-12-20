@@ -110,7 +110,7 @@ class CompactMenubarTests(unittest.TestCase):
 
     def test_prepare_writes_only_build_output(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             core = root / 'System/Library/CoreServices'
             (root / cm.CATALOG).parent.mkdir(parents=True)
             (root / cm.CATALOG).write_bytes(self.car)

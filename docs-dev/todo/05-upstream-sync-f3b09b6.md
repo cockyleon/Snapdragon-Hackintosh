@@ -74,4 +74,17 @@ updated: 2026-12-20
      - 已将 `335271f`（`compact_menubar.py` + 单测）、`6ba03ad`（6 路 SMMU `0x68`、`SnapI2CHID` O(1) `ReportQueue` + PTP、顺延 `0045-x1e-mockfs-small-typenum.patch`）与 PR #26（`check-bootargs-len.py` + `deploy-esp.sh` 门禁，适配单启动项 `count >= 1`）合入 `dev`；
      - 宿主机单测全绿：`check-bootargs-len.py` (`1 entries, max 340/1023 B`)、`test_check_bootargs_len.py`、`tools/macos` (11/11)、`test_hid_lock_order` (ASan+UBSan & TSan)、`test_trackpad` (ASan+UBSan)、`test_tlmm_hid_irq` (ASan+UBSan)；
      - 已在 `vol=0` 离线还原原版 `MenuBarAgent` 并部署 `335271f` 紧凑菜单栏 `Assets.car`（只读回读逐字节一致）；
-     - `0045-x1e-mockfs-small-typenum.patch` 与全部驱动改动已随 `T06`（`exp/deep-sleep-pr29`）一并完成全量 XNU `27.3.0` + `26C60` KC 编译验证，待部署上机复核 6 路 SMMU、触控板/键盘、`lsvfs` 耗时与 35 pt 紧凑菜单栏 + 85% 灵动岛。
+     - `0045-x1e-mockfs-small-typenum.patch` 与全部驱动改动已随 `T06`（`exp/deep-sleep-pr29`）一并完成全量 XNU `27.3.0` + `26C60` KC 编译验证。
+4. **macOS 实机验收（2026-12-20 实测 PASS，基于已部署 `fe9d493c` `26C60` KC）**：
+   - **`0045 mockfs`**：`sysctl vfs.generic.maxtypenum` 降至 **`29`**（原 `1836016492`），`lsvfs` 耗时 **`0.006 s`**，同时含 `nullfs` 与 `mockfs`；
+   - **6 路 SMMU（`0x68 TLBIALLNSNH`）全通零报错**：
+     - Audio：`debug.x1e_audio_status` `st=70 err=0 smmu=0x3(cb=70) spk(ok=1) mic(ok=1) gpr(rx=13798)`；
+     - FastRPC / 传感器：`debug.x1e_fastrpc_status` `st=5 run=1 smmu=1 cb=71 tx=3215 rx=3214 err=0`，`als_status` `up=1 src=tcs3701_hw reports=2266`；
+     - CDSP NPU：`debug.x1e_cdsp_stats` `stage=11 glinkUp=1 invOk=99 invErr=0 cbMask=0x7 coherent=1 irqEn=1`，`x1e-npud` 在线（`calls=69 err=0`），`x1e_npu_bench --w8a8-small` `rc=0 max_err=0.000756`；
+     - VPU33：`debug.x1e_vpu_status` `st=20 err=0 cb=69 mvs0=481MHz sysErr=0 enc=4 dec=2 [READY (SW_ON)]`；
+     - Camera：`debug.x1e_camera_status` `allowed=3 result=1`，`com.x1e.camera.sysext.Extension [activated enabled]`，`x1e-cam-tool` 检出 `CMIO count=1` / `AVCaptureDevice count=1 (OV02C10)`；
+     - USB xHCI：3 路控制器（`X1EUsbXhci@01000000/@02000000/@03000000`）全部注册就绪，`backoff=1`（`cur=50ms`、`halted_mask=0`）；
+   - **`SnapI2CHID`（队列并发与 PTP）**：3 路 `SnapI2CHIDBus` 下键盘、触控板（`SnapI2CHIDMultitouch` / `Pointer`）与触屏均正常注册打开；macOS 侧 UBSan 单测 `test_hid_lock_order`、`test_trackpad`、`test_tlmm_hid_irq` 全 PASS；
+   - **35 pt 紧凑菜单栏（`335271f`）与原版灵动岛**：`NSScreen.main` 实测 `screen=(1472.0, 920.0)`、`visible=(0.0, 76.0, 1472.0, 809.0)`、顶部菜单栏高度精确为 **`topInset=35.0 pt`**（原 `45 pt`）；`MenuBarAgent`（`PID 622`，SHA-256 `b0e2bce2...`）与已补丁 `Assets.car`（`84b77ba3...`，`compact_menubar.py --system / --check` 确认已打补丁）运行正常；
+   - **PR #26 门禁与 macOS 侧工具单测**：`check-bootargs-len.py`（`1 entries, max 340/1023 bytes`）与 `test_check_bootargs_len.py` PASS；实测发现 `test_compact_menubar.py` 在 macOS 下因 `tempfile.TemporaryDirectory()` 落在 `/var/folders`（`/var -> /private/var` 软链）触发 symlink 检查失败，已将测试目录改为 `Path(tmp).resolve()` 后 `tools/macos` 11/11 全 PASS；
+   - **PR #30 `X1ERoundedCorners`**：在 macOS 27.3（Swift `6.4.2`）下实测 `test_geometry.swift` 15/15 PASS、`build.sh` 编译与 `codesign --verify --strict` 通过（暂未执行 `install.sh` 写入登录项，留待按需启用）。
