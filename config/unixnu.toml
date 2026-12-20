@@ -30,7 +30,7 @@ id = "macos"
 title = "macOS 27"
 type = "xnu"
 path = "Payloads/kc-x1e.macho"
-args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2051 droidvm-display-hz=90 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 x1e-camera=3 bt_pcie_srs=1 bt-transport-override=1 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/PerfPowerServices"
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2051 droidvm-display-hz=90 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 x1e-camera=3 bt_pcie_srs=1 bt-transport-override=1 x1e-cpuidle=0 x1e-sleep-psci-osi=0 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/PerfPowerServices"
 enabled = true
 
 [[entry]]

@@ -362,6 +362,9 @@ struct EngineState {
     uint32_t ampState[4] = {};
     uint32_t ampDiag[4] = {}; // packed (otp<<24)|(err0<<16)|(err1<<8)|paStatus0
     uint8_t  ampOtpId[4] = {};
+    uint8_t  ampSupplyCfg[4] = {}; // VPHX_SYS_EN_STATUS (0x3501): 1=1S, 2=2S, 3=3S
+    volatile uint32_t paRecoveries = 0;
+    volatile uint32_t paRecoveryFails = 0;
     bool     speakersActive = false;
     thread_call_t doutWatchdog = nullptr;
     int32_t doutState = 0;
@@ -942,16 +945,73 @@ static void initVaMacro()
     IOLog("X1EAudio: VA Macro configured (FS_BROADCAST_EN + DMIC0/1 shift4 + DMIC_SEL bit7 + HPF ungated)\n");
 }
 
-static void initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
+static void resetWsa884xPaFsm(SwrMaster &swr, uint8_t dev)
+{
+    // Qualcomm downstream PA FSM reset pulse: PA_FSM_CTL0 (0x3431) bit 4 (0 -> 1 -> 0)
+    swr.updateReg(dev, 0x3431u, 0x10u, 0x00u);
+    swr.updateReg(dev, 0x3431u, 0x10u, 0x10u);
+    swr.updateReg(dev, 0x3431u, 0x10u, 0x00u);
+}
+
+static bool recoverWsa884xPa(SwrMaster &swr, uint8_t dev, bool reenable, unsigned ampIdx)
+{
+    uint8_t sta0 = 0, sta1 = 0, err0 = 0, err1 = 0;
+    swr.updateReg(dev, 0x3430u, 0x01u, 0x00u); // PA_FSM_EN = 0
+    (void)swr.readReg(dev, 0x3435u, &sta0);
+    (void)swr.readReg(dev, 0x3436u, &sta1);
+    (void)swr.readReg(dev, 0x3438u, &err0);
+    (void)swr.readReg(dev, 0x3439u, &err1);
+    IOLog("X1EAudio: WSA[%u] PA fault sta0=0x%02x sta1=0x%02x err0=0x%02x err1=0x%02x -> reset FSM (reenable=%d)\n",
+          ampIdx, sta0, sta1, err0, err1, reenable ? 1 : 0);
+
+    resetWsa884xPaFsm(swr, dev);
+    swr.writeReg(dev, 0x3586u, 0x02u); // WSA884X_INTR_CLEAR1 BIT(1)
+    if (!reenable) {
+        __atomic_add_fetch(&gEng.paRecoveries, 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+
+    for (unsigned retry = 0; retry < 3u; ++retry) {
+        swr.updateReg(dev, 0x3430u, 0x01u, 0x01u); // PA_FSM_EN = 1
+        IODelay(1500);
+        sta1 = 0;
+        err0 = 0;
+        const bool ok1 = swr.readReg(dev, 0x3436u, &sta1);
+        const bool ok2 = swr.readReg(dev, 0x3438u, &err0);
+        if (ok1 && ok2 && (sta1 & 0x1Fu) == 0u && err0 == 0u) {
+            swr.writeReg(dev, 0x3586u, 0x02u);
+            __atomic_add_fetch(&gEng.paRecoveries, 1u, __ATOMIC_RELAXED);
+            IOLog("X1EAudio: WSA[%u] PA FSM recovered after %u attempt(s)\n", ampIdx, retry + 1u);
+            return true;
+        }
+        swr.updateReg(dev, 0x3430u, 0x01u, 0x00u);
+        resetWsa884xPaFsm(swr, dev);
+    }
+
+    (void)swr.readReg(dev, 0x3438u, &err0);
+    (void)swr.readReg(dev, 0x3439u, &err1);
+    __atomic_add_fetch(&gEng.paRecoveryFails, 1u, __ATOMIC_RELAXED);
+    IOLog("X1EAudio: WSA[%u] PA recovery FAILED sta1=0x%02x err0=0x%02x err1=0x%02x\n",
+          ampIdx, sta1, err0, err1);
+    return false;
+}
+
+static void initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId, uint8_t &outSupplyCfg)
 {
     uint8_t otp0 = 0;
     (void)swr.readReg(dev, 0x3880u, &otp0);
     const uint8_t variant = otp0 & 0x0Fu; // 0xC = WSA8845H, 0x5 = WSA8845, 0x0 = WSA8840
     outOtpId = variant;
 
-    // Ensure PA & PDM watchdog are OFF during full chip register initialization
+    uint8_t supplyCfg = 0;
+    (void)swr.readReg(dev, 0x3501u, &supplyCfg); // WSA884X_VPHX_SYS_EN_STATUS (1=1S, 2=2S, 3=3S)
+    outSupplyCfg = supplyCfg;
+
+    // Ensure PA & PDM watchdog are OFF and clear any latched PA FSM fault before init
     swr.updateReg(dev, 0x3430u, 0x01u, 0x00u); // PA_FSM_EN = 0
     swr.updateReg(dev, 0x348Bu, 0x01u, 0x00u); // PDM_WD_CTL = 0
+    resetWsa884xPaFsm(swr, dev);
+    swr.writeReg(dev, 0x3586u, 0x02u); // WSA884X_INTR_CLEAR1 BIT(1)
 
     // Complete WSA884x speaker-mode hardware register table (BOP/REF/Boost/CKWD/DSM/Class-H/OTP)
     static const struct { uint16_t reg; uint8_t val; } kInitTable[] = {
@@ -986,8 +1046,28 @@ static void initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
     for (unsigned i = 0; i < sizeof(kInitTable) / sizeof(kInitTable[0]); ++i)
         swr.writeReg(dev, kInitTable[i].reg, kInitTable[i].val);
 
-    // Mandatory Write-Only ANA_WO_CTL_0 (0x3504): DAC_CM_CLAMP_EN=1 | 0x0C | PA_AUX_GAIN
-    const uint8_t anaWo0 = (variant == 0x0Cu) ? 0x2Du : 0x1Du;
+    // 2S battery supply electrical overrides (Qualcomm downstream CONFIG_2S):
+    // Prevents low-VBAT UVLO/OCP latching PA_FSM_ERR_COND0=0x02 on 2S laptops (e.g. Yoga Slim 7x).
+    if (supplyCfg == 2u) {
+        swr.updateReg(dev, 0x34D1u, 0xF0u, 0x20u); // CLSH_CTL_1 SLR_MAX = 0x2
+        swr.updateReg(dev, 0x34D2u, 0x1Fu, 0x13u); // CLSH_V_HD_PA = 0x13
+        swr.writeReg(dev, 0x3045u, 0x06u);         // DAC_VCM_CTRL_REG2
+        swr.writeReg(dev, 0x3046u, 0x14u);         // DAC_VCM_CTRL_REG3
+        swr.writeReg(dev, 0x3047u, 0x19u);         // DAC_VCM_CTRL_REG4
+        swr.writeReg(dev, 0x3048u, 0x1Bu);         // DAC_VCM_CTRL_REG5
+        swr.writeReg(dev, 0x3049u, 0x1Cu);         // DAC_VCM_CTRL_REG6
+        swr.updateReg(dev, 0x306Au, 0x02u, 0x02u); // DAC_VCM_CTRL_REG7 FINAL_OVERRIDE=1
+        swr.writeReg(dev, 0x3005u, 0x77u);         // UVLO_PROG
+        swr.writeReg(dev, 0x3433u, 0xC0u);         // PA_FSM_TIMER0
+        swr.writeReg(dev, 0x3460u, 0x1Du);         // UVLO_DEGLITCH_CTL
+        swr.writeReg(dev, 0x3006u, 0x40u);         // UVLO_PROG1
+        swr.updateReg(dev, 0x3040u, 0x01u, 0x00u); // TOP_CTRL1: clear OCP_LOWVBAT_ITH_EN
+    }
+
+    // Mandatory Write-Only ANA_WO_CTL_0 (0x3504): [VPHX_SYS_EN(0xC0) if 2S] | DAC_CM_CLAMP_EN=1 | 0x0C | PA_AUX_GAIN
+    uint8_t anaWo0 = (variant == 0x0Cu) ? 0x2Du : 0x1Du;
+    if (supplyCfg == 2u)
+        anaWo0 |= 0xC0u;
     swr.writeReg(dev, 0x3504u, anaWo0);
 
     // Speaker mode gain & sense parameters
@@ -1052,12 +1132,18 @@ static void enableSpeakersHardware()
     setSwrPortsForPlayback(gEng.swr2, true);
     IOSleep(5); // let 2.4 MHz PDM stream settle before enabling PDM watchdog & PA FSM
 
-    // 2. WSA884x post_pmu -> PDM_WD_EN -> conservative static PA gain -> PA_FSM_EN
+    // 2. WSA884x post_pmu -> clear any latched PA fault -> PDM_WD_EN -> static PA gain -> PA_FSM_EN
     for (unsigned master = 0; master < 2; ++master) {
         SwrMaster &swr = master ? gEng.swr2 : gEng.swr0;
         if (!swr.mmio.va) continue;
         for (uint8_t dev = 1; dev <= 2; ++dev) {
             if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+            const unsigned idx = 2u * master + (dev - 1u);
+            uint8_t sta1 = 0, err0 = 0;
+            if ((swr.readReg(dev, 0x3436u, &sta1) && (sta1 & 0x1Fu) != 0u) ||
+                (swr.readReg(dev, 0x3438u, &err0) && err0 != 0u)) {
+                (void)recoverWsa884xPa(swr, dev, false, idx);
+            }
             swr.updateReg(dev, 0x341Au, 0x02u, 0x00u); // Speaker RXD mode
             swr.updateReg(dev, 0x34B0u, 0xF0u, 0xF0u); // DRE_CTL_0 PROG_DELAY = 0xF
             // CURRENT_LIMIT: OVRD_EN=1 + limit=0x15 (0xD4) guarantees Boost current limit even if PBR is idle
@@ -1069,6 +1155,20 @@ static void enableSpeakersHardware()
         }
     }
     IOSleep(5);
+    // 3. Verify PA FSM entered healthy active state; recover latched PA_ON_ERR if tripped on enable
+    for (unsigned master = 0; master < 2; ++master) {
+        SwrMaster &swr = master ? gEng.swr2 : gEng.swr0;
+        if (!swr.mmio.va) continue;
+        for (uint8_t dev = 1; dev <= 2; ++dev) {
+            if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+            const unsigned idx = 2u * master + (dev - 1u);
+            uint8_t sta1 = 0, err0 = 0;
+            if ((swr.readReg(dev, 0x3436u, &sta1) && (sta1 & 0x1Fu) != 0u) ||
+                (swr.readReg(dev, 0x3438u, &err0) && err0 != 0u)) {
+                (void)recoverWsa884xPa(swr, dev, true, idx);
+            }
+        }
+    }
     gEng.speakersActive = true;
     sampleAmplifiers();
 }
@@ -1154,7 +1254,7 @@ static void initWsaAndSwr()
         if (!swr.bringUp(phys)) return;
         for (uint8_t dev = 1; dev <= 2; ++dev) {
             if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
-            initWsa884xChip(swr, dev, gEng.ampOtpId[baseIdx + (dev - 1u)]);
+            initWsa884xChip(swr, dev, gEng.ampOtpId[baseIdx + (dev - 1u)], gEng.ampSupplyCfg[baseIdx + (dev - 1u)]);
         }
         // Leave SoundWire data ports & PA FSM OFF until startOutputPath() begins valid PDM stream
     };
@@ -1162,10 +1262,11 @@ static void initWsaAndSwr()
     initWsaSwr(gEng.swr2, kWsa2SwrPhys, 2u);
     sampleAmplifiers();
     gEng.stage = 50;
-    IOLog("X1EAudio: SWR0 ver=0x%x lnk=0x%x devs=0x%x n=%u | SWR2 ver=0x%x lnk=0x%x devs=0x%x n=%u otp=%x/%x/%x/%x\n",
+    IOLog("X1EAudio: SWR0 ver=0x%x lnk=0x%x devs=0x%x n=%u | SWR2 ver=0x%x lnk=0x%x devs=0x%x n=%u otp=%x/%x/%x/%x vphx=%x/%x/%x/%x\n",
           gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
           gEng.swr2.version, gEng.swr2.linkStatus, gEng.swr2.devStatus, gEng.swr2.slaveCount,
-          gEng.ampOtpId[0], gEng.ampOtpId[1], gEng.ampOtpId[2], gEng.ampOtpId[3]);
+          gEng.ampOtpId[0], gEng.ampOtpId[1], gEng.ampOtpId[2], gEng.ampOtpId[3],
+          gEng.ampSupplyCfg[0], gEng.ampSupplyCfg[1], gEng.ampSupplyCfg[2], gEng.ampSupplyCfg[3]);
 }
 
 static void bringUpLpassHardware()
@@ -1684,7 +1785,7 @@ static inline void formatStatus(char *buf, size_t cap)
         "swr2(v=0x%x,l=0x%x,d=0x%x,n=%u,id0=0x%llx,id1=0x%llx) "
         "mh=0x%x gs=0x%x spk(ok=%u,run=%u,wr=%u/%u) mic(ok=%u,run=%u,rd=%u/%u,pk=%d,mn=%d,nz=%u) "
         "gpr(rx=%u,op=0x%x,st=0x%x) hal=%u dout=%d periodErr=%u pcmNZ=%u doutFail=%u/0x%x/0x%x/0x%x "
-        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x",
+        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x vphx=%x/%x/%x/%x paRec=%u/%u",
         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
@@ -1704,7 +1805,10 @@ static inline void formatStatus(char *buf, size_t cap)
         __atomic_load_n(&gEng.ampState[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[1], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampState[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[3], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE));
+        __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE),
+        gEng.ampSupplyCfg[0], gEng.ampSupplyCfg[1], gEng.ampSupplyCfg[2], gEng.ampSupplyCfg[3],
+        __atomic_load_n(&gEng.paRecoveries, __ATOMIC_RELAXED),
+        __atomic_load_n(&gEng.paRecoveryFails, __ATOMIC_RELAXED));
 }
 
 static inline void prepareForSystemSleep()

@@ -187,6 +187,36 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
     1. `X1EAdrenoGmu.cpp:1134` 的 `ensureGxMmioReady()` 以 `rbbm != 0u && rbbm != 0xFFFFFFFFu` 判断 GX MMIO 就绪，但在 GX 刚上电、尚未执行 `programA740HwAndRingLocked()` 启动 CP/SQE 前，完全空闲的 A740 `RBBM_STATUS (0x0210)` 可能合法读为 `0x0`，或需通过可读恒非零寄存器（如 `RBBM_CHIP_ID` / `RBBM_HW_VERSION` 或 `AHB_FENCE_STATUS == 0`）判定，避免假超时误判触发无谓回滚；
     2. 本分支相对 `c67cd04` 新增了息屏期 DPU 暂停 + eDP D3 与早启 `PSCI OSI=1`，且 `16:01:38` 息屏瞬间后台仍有多次短促 GPU 唤醒（`entries=7`）；后续可在 Linux 侧先核查 `ensureGxMmioReady()` 判据（改用恒非零寄存器判 GX MMIO 可达），并复测对比 `pmset displaysleepnow` 是否恢复 `fail=0 / ~5 ms`。
 
+### 3.6 合盖 4.5 分钟开盖卡死 iSC 取证与四项专项修复（2026-12-20 16:28–16:58，实测 + 修复已编译）
+- **合盖再开卡死实机取证（Boot #55 `16:14:51–16:19:45`，`实测`，iSC 480 KiB 环完整保留）**：
+  - 强关机后直进 Linux 拉取 `/dev/nvme0n1p8` 日志环（`seq=242`, 2,491 行，未覆盖），对照 `x1e-lidd.log`、`powermanagement/2026.12.20.asl` 与 `launchd.log` 还原完整现场：
+    - `16:08` 已手动关闭运行态 CPUIdle（`[x1e-cpuidle] level -> 0 (psci=1 osi=1)`）；
+    - `16:14:51` 合盖触发 `XnuDisplay: display off` → `DPU INTF@0x39000 timing engine paused` → `eDP D3 enter rc=0` 并锁屏；
+    - `~16:19:20` 开盖触发 `X1E Lid Open` → `XnuDisplay: display on` → `DPU INTF resumed` → `eDP D0+Retrain rc=0 (ls=77.77.81 rdy=0x401)` → `OLED brightness pct=41 raw=845/2047`；
+    - **关键实锤**：开盖后整整 **25 秒**（至 `16:19:45.184`）内核与外设全部存活（Wi-Fi 收包、NVMe/APFS 刷盘、`launchd` 调度、7 次键盘事件、触控板与触屏 40 份报告均正常），但 **`WindowServer` 彻底无响应**：`powermanagement` 停在 `TurnedOn` 始终未出现 `Display is turned on`、25 秒内 `0` 条 `[x1e-gpu]` 日志与 `0` 次 `XnuDisplay: swap`，连 `16:19:44` 再次合盖触发的 `pmset[2320] displaysleepnow` 都无法送达 `request_power_change powerstate 0`。
+- **扬声器无声跨 OS 实锤（`实测`）**：
+  - 同机 36% / `7.454 V` 离电切入 Omarchy Linux，Linux 主线 `snd-soc-wsa884x` 同样无声（且读取 regmap 证实 `BOP2_PROG (0x3004)=0x66`、`BOP_DEGLITCH_CTL (0x3461)=0x11` 与 macOS 一致），**100% 排除 `T05`/`T06` 回归**；对照社区 ARM64 Linux 补丁（`2154-ASoC-wsa884x-recover-PA-faults-and-apply-SP11-2S-4-o.patch`）定位根因：驱动硬编码 QRD8550 1S 默认表（缺少 2S `VPHX_SYS_EN_STATUS (0x3501)==2` 对应的 `ANA_WO_CTL_0 (0x3504)` `0xC0` / 2S UVLO / `TOP_CTRL1 (0x3040)` 低电 OCP 屏蔽），且 `PA_FSM_ERR_COND0 (0x3438)=0x02` 触发后锁存至 `PA_FSM_STA1 (0x3436)`，必须对 `PA_FSM_CTL0 (0x3431)` bit 4 打 `0→1→0` 脉冲才能解除。
+- **本轮四项修复落盘（Linux `exp/deep-sleep-pr29` 已编译验收）**：
+  1. **GPU Slumber HFI 环防死循环 + GX MMIO 判活修正**（`X1EAdrenoGmu.cpp`、`X1EAdrenoCp.cpp`）：
+     - `hfiSendAndWaitAck()` 的响应环解析增加索引合法性校验、未读距离 `avail` 与最大迭代上界，防止错位/畸形包在持 `hfiLock`/`gCp.lock` 下静默死循环；
+     - `ensureGxMmioReady()` 与 `wakeFromSlumberLocked()` 原地复位判据改用 `RBBM_STATUS != 0xFFFFFFFF && (RBBM_STATUS != 0 || CP_ALWAYS_ON_COUNTER 有效非零)`，消除刚上电空闲 `RBBM_STATUS == 0` 触发 10 ms 假超时；长睡（`>= 5 s`）或冷重载唤醒增加单行诊断日志；
+  2. **WSA8845 2S 供电 UVLO/VPHX 与 PA FSM 自愈复位**（`X1EAudioEngine.h`）：
+     - `initWsa884xChip()` 读取 `VPHX_SYS_EN_STATUS (0x3501)`，检测到 2S（`== 2`）时应用 Qualcomm 下游 `CONFIG_2S` 供电/UVLO/DAC VCM/低电 OCP 屏蔽与 `ANA_WO_CTL_0 |= 0xC0`（保留 Yoga 安全增益）；
+     - 新增 `resetWsa884xPaFsm()`（`0x3431` bit 4 `0→1→0` + `0x3586=0x02`）与 `recoverWsa884xPa()`，在 `initWsa884xChip()` 与 `enableSpeakersHardware()` 开启前后自动检测/解除锁存故障，并在 `debug.x1e_audio_status` 暴露 `vphx=... paRec=...`；
+  3. **`XnuDisplay` 亮屏交接退出打点**（`X1EGopDisplay.cpp`）：`do_power_state_change_gated()` 在 `powerstate_notify` 返回后输出 `XnuDisplay: display on/off done`，便于后续一锤定音区分 `XnuDisplay` vs `WindowServer`/GPU；
+  4. **彻底隔离亮屏 CPUIdle / 早启 PSCI OSI**（`config/unixnu.toml`）：追加 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`（门禁校验 `375/1023 B`）。
+- **重编产物与离线验证（2026-12-20 `KC_ONLY=1` `26C60` PASS）**：
+  - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`verify_26c60.py` 全绿），SHA-256 `9a11f8171d42517a2e0dfa190918ba2241a727edf62624b806309560ca75dff5`；
+  - `kc-x1e.macho.adt`：SHA-256 `172268063b18cd6a0f931e68ab81500426863cf34d8f437d17617873f3f49d47`；
+  - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+  - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+  - `config/unixnu.toml`：`375/1023 B`，SHA-256 `9ffbdea34743758605dc2d9ff8c3ae14b4f030c85dfb8269eb8cf2de2588bbbd`；
+  - 宿主机回归全绿：`test_check_bootargs_len.py`、`tools/macos`（11/11）、`test_gpu_slumber`、`test_gpu_dcvs`、`test_sleep_board_power`（ASan+UBSan）。
+- **下一轮 macOS 实机待验项**：
+  1. 确认 `kern.bootargs` 生效（`machdep.x1e_cpuidle` 显示 `level=0 osi=0`）；
+  2. 离电下检查 `debug.x1e_audio_status`（`vphx`、`paRec`、`diag=5000000`）并复跑 `audio_route_check.py` 确认扬声器发声恢复；
+  3. 复跑 `pmset displaysleepnow`（~15–30 s）与**合盖 3–5 分钟开盖**，复核 `debug.x1e_gpu_slumber_stats` 是否回到 `fail=0 / ~5 ms` 且无 `WindowServer` 卡死。
+
 ---
 
 ## 4. 关联生态小工具（待补充仓库地址）

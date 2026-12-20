@@ -1453,7 +1453,12 @@ static bool wakeFromSlumberLocked(bool countAsWake = true)
         // If GX is powered and responding, attempt an in-place RBBM_SW_RESET before collapsing GMU.
         if (x1eGmuIsGxPowered()) {
             const uint32_t rbbmBeforeReset = gpuRd(gpu, kRegRbbmStatus);
-            if (rbbmBeforeReset != 0u && rbbmBeforeReset != 0xFFFFFFFFu) {
+            const uint32_t aoLoBefore = gpuRd(gpu, kRegCpAlwaysOnCounter);
+            const uint32_t aoHiBefore = gpuRd(gpu, kRegCpAlwaysOnCounter + 1u);
+            const bool gxResponding = (rbbmBeforeReset != 0xFFFFFFFFu) &&
+                ((rbbmBeforeReset != 0u) || (((aoLoBefore | aoHiBefore) != 0u) &&
+                                             (aoLoBefore != 0xFFFFFFFFu) && (aoHiBefore != 0xFFFFFFFFu)));
+            if (gxResponding) {
                 gpuWr(gpu, kRegRbbmInt0Mask, 0u);
                 gpuWr(gpu, kRegCpSqeCntl, 0u);
                 gpuWr(gpu, kRegRbbmSwResetCmd, 1u);
@@ -1553,6 +1558,12 @@ static bool wakeFromSlumberLocked(bool countAsWake = true)
         __atomic_store_n(&gCp.slumberLastWakeUs, wakeUs, __ATOMIC_RELAXED);
         if (wakeUs > __atomic_load_n(&gCp.slumberMaxWakeUs, __ATOMIC_RELAXED))
             __atomic_store_n(&gCp.slumberMaxWakeUs, wakeUs, __ATOMIC_RELAXED);
+        if (sleepMs >= 5000ULL || coldFallback) {
+            IOLog("[x1e-gpu] Slumber woke (sleep=%llu ms wake=%llu us cold=%d)\n",
+                  static_cast<unsigned long long>(sleepMs),
+                  static_cast<unsigned long long>(wakeUs),
+                  coldFallback ? 1 : 0);
+        }
     }
 
     return true;

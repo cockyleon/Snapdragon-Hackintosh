@@ -7063,6 +7063,7 @@ IOReturn XnuDisplay::do_power_state_change_gated()
             requestCopy(fShown, true, 0ULL);
     }
     powerstate_notify(true, on);
+    IOLog("XnuDisplay: display %s done\n", on ? "on" : "off");
     return kIOReturnSuccess;
 }
 

@@ -66,8 +66,9 @@ static constexpr uint32_t kGccMemnocGfxOff    = 0x010u;
 static constexpr uint32_t kGccDdrssGpuAxiOff  = 0x15Cu;
 
 // GPU register dword offsets (relative to 0x03d00000)
-static constexpr uint32_t kRegRbbmStatus   = 0x0210u;
-static constexpr uint32_t kRegGbifQsbSide0 = 0x3C03u;
+static constexpr uint32_t kRegRbbmStatus        = 0x0210u;
+static constexpr uint32_t kRegCpAlwaysOnCounter = 0x0980u;
+static constexpr uint32_t kRegGbifQsbSide0      = 0x3C03u;
 
 // GMU core register dword offsets (relative to GPU base; subtract kGmuGpuDelta after << 2)
 static constexpr uint32_t kGmuCm3ItcmStart        = 0x1B400u;
@@ -588,6 +589,9 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
 
     uint32_t widx = qCmd->write_index;
     uint32_t qsz = qCmd->size;
+    if (qsz == 0u || qsz > 1024u) qsz = 1024u;
+    uint32_t rsz = qRsp->size;
+    if (rsz == 0u || rsz > 1024u) rsz = 1024u;
     for (uint32_t i = 0; i < dwords; i++) {
         uint32_t word = (i == 0) ? hdrWord : src[i];
         cmdRing[(widx + i) % qsz] = word;
@@ -605,14 +609,28 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
         drainDbg();
         uint32_t ridx = qRsp->read_index;
         uint32_t rwidx = qRsp->write_index;
-        while (ridx != rwidx) {
+        if (ridx >= rsz || rwidx >= rsz) {
+            IOLog("[x1e-gpu] HFI[%s] invalid rsp indices (r=%u w=%u sz=%u)\n", label, ridx, rwidx, rsz);
+            qRsp->read_index = rwidx % rsz;
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
+            return false;
+        }
+        for (unsigned msgs = 0u; ridx != rwidx && msgs < rsz; ++msgs) {
+            const uint32_t avail = (rwidx >= ridx) ? (rwidx - ridx) : (rsz - ridx + rwidx);
             uint32_t rh = rspRing[ridx];
             uint32_t rId = rh & 0xFFu;
             uint32_t rDwords = (rh >> 8) & 0xFFu;
-            if (rDwords == 0) rDwords = 1;
-            uint32_t retHdr = rspRing[(ridx + 1u) % qsz];
-            uint32_t errCode = rspRing[(ridx + 2u) % qsz];
-            ridx = (ridx + rDwords) % qsz;
+            if (rDwords == 0u || rDwords > avail) {
+                IOLog("[x1e-gpu] HFI[%s] corrupt rsp hdr=%#x (r=%u w=%u rDwords=%u avail=%u) -> resync\n",
+                      label, rh, ridx, rwidx, rDwords, avail);
+                qRsp->read_index = rwidx;
+                __asm__ volatile("dsb sy" ::: "memory");
+                break;
+            }
+            uint32_t retHdr = (rDwords >= 2u) ? rspRing[(ridx + 1u) % rsz] : 0u;
+            uint32_t errCode = (rDwords >= 3u) ? rspRing[(ridx + 2u) % rsz] : 0u;
+            ridx = (ridx + rDwords) % rsz;
             qRsp->read_index = ridx;
             __asm__ volatile("dsb sy" ::: "memory");
 
@@ -1120,6 +1138,8 @@ static bool ensureGxMmioReady(bool verbose)
     }
 
     uint32_t rbbm = 0u;
+    uint32_t aoLo = 0u;
+    uint32_t aoHi = 0u;
     uint32_t fenceAfter = fenceBefore;
     bool ready = false;
     unsigned elapsedUs = 0u;
@@ -1131,7 +1151,13 @@ static bool ensureGxMmioReady(bool verbose)
             fenceAfter = gmuRd(gGmu.gmuCore.va, kGmuAhbFenceCtrl);
         }
         rbbm = rd32(gGmu.gpu.va, kRegRbbmStatus * 4u);
-        if (fenceAfter == 0u && rbbm != 0u && rbbm != 0xFFFFFFFFu) {
+        aoLo = rd32(gGmu.gpu.va, kRegCpAlwaysOnCounter * 4u);
+        aoHi = rd32(gGmu.gpu.va, (kRegCpAlwaysOnCounter + 1u) * 4u);
+        // Idle A740/X1-85 GX legitimately reads RBBM_STATUS == 0x0 before CP/SQE start;
+        // verify GX MMIO reachability using CP_ALWAYS_ON_COUNTER (19.2 MHz non-zero) as well.
+        const bool aoValid = ((aoLo | aoHi) != 0u) && (aoLo != 0xFFFFFFFFu) && (aoHi != 0xFFFFFFFFu);
+        const bool gxAlive = (rbbm != 0xFFFFFFFFu) && ((rbbm != 0u) || aoValid);
+        if (fenceAfter == 0u && gxAlive) {
             ready = true;
             break;
         }
@@ -1140,8 +1166,8 @@ static bool ensureGxMmioReady(bool verbose)
     }
 
     if (!ready || (verbose && (fenceBefore != 0u || elapsedUs > 0u))) {
-        IOLog("[x1e-gpu] GX MMIO %s (%u us): RBBM=%#x fenceCtrl=%#x->%#x fenceStat=%#x GX_GDSCR=%#x\n",
-              ready ? "ready" : "NOT READY", elapsedUs, rbbm, fenceBefore, fenceAfter,
+        IOLog("[x1e-gpu] GX MMIO %s (%u us): RBBM=%#x AO=%#x:%#x fenceCtrl=%#x->%#x fenceStat=%#x GX_GDSCR=%#x\n",
+              ready ? "ready" : "NOT READY", elapsedUs, rbbm, aoHi, aoLo, fenceBefore, fenceAfter,
               gmuRd(gGmu.gmuCore.va, kGmuAhbFenceStatus), rd32(gGmu.gpuccVa, kCcGxGdscr));
     }
     return ready;
