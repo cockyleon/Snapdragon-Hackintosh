@@ -43,7 +43,7 @@ updated: 2026-12-20
 ### C. 同期社区公开 PR 附带盘点（`refs/pull/25..30/head`，SSH 已拉取）
 - **PR #29（`iicto` 原生深度睡眠，`5828986`）**：高价值大特性，已单独拆为 **[T06](06-deep-sleep-pr29-iicto.md)**；
 - **PR #26（`dumike`，`74ed690`）**：`tools/check-bootargs-len.py`（部署前强制校验启动参数 `<= 1023 B`），零冲突低风险，可在合并 `6ba03ad` 时顺手带入；
-- **PR #30（`PrestarLin`，`a614f51`）**：`tools/macos/rounded-corners`（`X1ERoundedCorners`，纯 Swift OLED 圆角屏幕遮罩，免改系统文件/内核、截屏自动隐藏），可随时在 macOS 独立编译试用；
+- **PR #30（`PrestarLin`，`a614f51`）**：`tools/macos/rounded-corners`（`X1ERoundedCorners`，纯 Swift OLED 圆角屏幕遮罩，免改系统文件/内核、截屏自动隐藏），**已于 2026-12-20 合入 `dev` 及 `exp/deep-sleep-pr29`**，进 macOS 后运行 `tools/macos/rounded-corners/build.sh` / `install.sh` 即可编译启用；
 - **PR #27 / #28（`Dr_Black`）**：`X1ESoftwareAES` ECB/CTR + `X1EHubResume` + `X1EEAN` SysCfg 与 `NativeMetal` 回移/跨环同步 opt-in（与本机 `dev` `X1EEAN`/`USB`/`xring_sync` 有重叠，待上游评审合入 `main` 后再按需比对）。
 
 ---

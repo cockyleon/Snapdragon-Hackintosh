@@ -31,7 +31,7 @@
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
 | **P1** | `T06` | 上游 PR #29（`iicto` 原生深度睡眠 `PSCI_SYSTEM_SUSPEND` + RPMh + PDC）移植评估 | Linux → macOS | ✅ 需重编 XNU + KC | 已拉取 `refs/pull/29/head` (`5828986`)：同机型上游实测纯深睡 `0.53–0.62 W`、整晚 9h06m 0 误醒、开盖 `0.225 s`；待在 Linux 独立分支核对与 `dev`（`9a8a522` GPU / Wi-Fi / 480 KiB NVMe / CDSP）冲突后合入实测（另待用户提供 `iicto` 监控小工具仓库地址） | [06-deep-sleep-pr29-iicto.md](todo/06-deep-sleep-pr29-iicto.md) |
-| **P2** | `T05` | 上游 `sqlsec/main` 新提交（`5057ceb..f3b09b6`）及社区 PR 精选合入 | Linux → macOS | ✅ 已含于 `T06` 统一重编 | 离线合入通过（`dev` `be43233`）：已合 `335271f`、`6ba03ad`（6 路 SMMU `0x68` / `SnapI2CHID` 队列与 PTP / `0045 mockfs`）与 PR #26 门禁，单测全绿；`vol=0` 已还原原版灵动岛并写入 `335271f` 紧凑菜单栏 `Assets.car`（只读校验一致），待进 macOS 实测 | [05-upstream-sync-f3b09b6.md](todo/05-upstream-sync-f3b09b6.md) |
+| **P2** | `T05` | 上游 `sqlsec/main` 新提交（`5057ceb..f3b09b6`）及社区 PR 精选合入 | Linux → macOS | ✅ 已含于 `T06` 统一重编 | 离线合入通过（`dev`）：已合 `335271f`、`6ba03ad`（6 路 SMMU `0x68` / `SnapI2CHID` 队列与 PTP / `0045 mockfs`）、PR #26 门禁与 PR #30 `X1ERoundedCorners` 圆角工具，单测全绿；`vol=0` 已还原原版灵动岛并写入 `335271f` 紧凑菜单栏 `Assets.car`（只读校验一致），待进 macOS 实测 | [05-upstream-sync-f3b09b6.md](todo/05-upstream-sync-f3b09b6.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---
