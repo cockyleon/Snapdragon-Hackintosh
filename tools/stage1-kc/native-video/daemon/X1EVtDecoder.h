@@ -896,12 +896,16 @@ private:
     std::thread workerThread;
 
     DecStreamConfig cfg{};
+    X1EVtVpuDecOpenReq openReq{};
     uint32_t vpuSlot = UINT32_MAX;
     bool     started = false;
     bool     workerRunning = false;
     bool     stopping = false;
     bool     faulted = false;
     bool     firstAuSubmitted = false;
+
+    static constexpr uint32_t kVpuStallTimeoutMs = 2500u;
+    static constexpr uint32_t kVpuIdleCloseMs    = 10000u;
 
     uint64_t nextHostReq = 1;
     bool     finishWanted = false;
@@ -1017,22 +1021,31 @@ private:
 
     void workerLoop() {
         bool vpuDrainedForFin = false;
+        bool waitingOutput = false;
+        bool idleClockArmed = false;
+        auto waitStartTs = std::chrono::steady_clock::now();
+        auto idleStartTs = std::chrono::steady_clock::now();
+
         while (true) {
-            uint32_t submitSlot = UINT32_MAX;
+            uint32_t curSlot = UINT32_MAX;
+            bool needSubmit = false;
+            bool needReopen = false;
+            X1EVtVpuDecOpenReq reopenReq{};
             std::vector<uint8_t> submitAu;
             uint64_t submitToken = 0;
             bool needDrainForFin = false;
             bool haveSubmitted = false;
+            uint32_t hibSlot = UINT32_MAX;
 
             {
-                std::lock_guard<std::mutex> lk(mu);
+                std::unique_lock<std::mutex> lk(mu);
                 if (stopping || faulted) break;
                 releaseHeldAsyncRepliesLocked();
 
                 /* 查找尚未提交给 VPU 的最老帧 */
                 for (auto &f : frames) {
                     if (!f.submitted && !f.emitted) {
-                        submitSlot = vpuSlot;
+                        needSubmit = true;
                         submitAu = f.annexB;
                         submitToken = f.token;
                         break;
@@ -1041,24 +1054,83 @@ private:
                 for (const auto &f : frames) {
                     if (f.submitted && !f.emitted) { haveSubmitted = true; break; }
                 }
-                if (finishWanted && submitSlot == UINT32_MAX && !haveSubmitted && frames.empty()) {
+                if (finishWanted && !needSubmit && !haveSubmitted && frames.empty()) {
                     const uint64_t req = finishReq;
                     finishWanted = false;
                     finishReq = 0;
                     vpuDrainedForFin = false;
                     sendStatusReply(cc("dfin"), req, 0);
-                } else if (finishWanted && submitSlot == UINT32_MAX && haveSubmitted && !vpuDrainedForFin) {
+                } else if (finishWanted && !needSubmit && haveSubmitted && !vpuDrainedForFin && vpuSlot != UINT32_MAX) {
                     needDrainForFin = true;
+                }
+
+                /* 完全空闲：严禁轮询内核 VPU；超过 kVpuIdleCloseMs 自动释放 vpuSlot 解锁 DDR 带宽并纯阻塞休眠 */
+                if (!needSubmit && !haveSubmitted && !needDrainForFin) {
+                    waitingOutput = false;
+                    if (vpuSlot == UINT32_MAX) {
+                        idleClockArmed = false;
+                        cv.wait(lk, [&] {
+                            return stopping || faulted || !frames.empty() || finishWanted;
+                        });
+                        continue;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!idleClockArmed) {
+                        idleStartTs = now;
+                        idleClockArmed = true;
+                    }
+                    const auto idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - idleStartTs).count();
+                    if (idleMs >= kVpuIdleCloseMs) {
+                        hibSlot = vpuSlot;
+                        vpuSlot = UINT32_MAX;
+                        firstAuSubmitted = false;
+                        idleClockArmed = false;
+                        vpuDrainedForFin = false;
+                    } else {
+                        const uint32_t remMs = static_cast<uint32_t>(kVpuIdleCloseMs - idleMs);
+                        cv.wait_for(lk, std::chrono::milliseconds(remMs < 500u ? remMs : 500u));
+                        continue;
+                    }
+                } else {
+                    idleClockArmed = false;
+                    curSlot = vpuSlot;
+                    if (curSlot == UINT32_MAX && needSubmit) {
+                        needReopen = true;
+                        reopenReq = openReq;
+                    }
                 }
             }
 
-            if (submitSlot != UINT32_MAX && !submitAu.empty()) {
-                const int subRc = bridge.decSubmit(submitSlot, submitAu.data(), uint32_t(submitAu.size()), submitToken);
+            if (hibSlot != UINT32_MAX) {
+                bridge.decClose(hibSlot);
+                logSessionErr("idle hibernate released VPU33 slot=%u cid=%u pid=%d", hibSlot, clientId, pid);
+                continue;
+            }
+
+            if (needReopen) {
+                uint32_t newSlot = UINT32_MAX;
+                if (!bridge.decOpen(reopenReq, newSlot)) {
+                    logSessionErr("idle resume decOpen failed cid=%u pid=%d", clientId, pid);
+                    std::lock_guard<std::mutex> lk(mu);
+                    faulted = true;
+                    break;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    vpuSlot = newSlot;
+                    curSlot = newSlot;
+                }
+                logSessionErr("idle resume reopened VPU33 slot=%u cid=%u pid=%d", newSlot, clientId, pid);
+            }
+
+            if (needSubmit && curSlot != UINT32_MAX && !submitAu.empty()) {
+                const int subRc = bridge.decSubmit(curSlot, submitAu.data(), uint32_t(submitAu.size()), submitToken);
                 if (subRc > 0) {
                     std::lock_guard<std::mutex> lk(mu);
                     for (auto &f : frames) {
                         if (f.token == submitToken) { f.submitted = true; break; }
                     }
+                    haveSubmitted = true;
                     ++totalSubmitted;
                     vpuDrainedForFin = false;
                 } else if (subRc < 0) {
@@ -1066,17 +1138,25 @@ private:
                     faulted = true;
                     break;
                 }
-            } else if (needDrainForFin) {
-                if (vpuSlot != UINT32_MAX) {
-                    bridge.decDrain(vpuSlot, true);
-                    vpuDrainedForFin = true;
-                }
+            } else if (needDrainForFin && curSlot != UINT32_MAX) {
+                bridge.decDrain(curSlot, true);
+                vpuDrainedForFin = true;
             }
 
-            /* 轮询 VPU 输出事件（仅 1ms，避免阻塞编码会话） */
+            if (haveSubmitted || needSubmit) {
+                if (!waitingOutput) {
+                    waitingOutput = true;
+                    waitStartTs = std::chrono::steady_clock::now();
+                }
+            } else {
+                waitingOutput = false;
+            }
+
+            /* 仅在有在途解码帧时轮询 VPU 输出事件 */
             X1EVtVpuDecPollResp ev{};
-            const int pr = (vpuSlot != UINT32_MAX) ? bridge.decPoll(vpuSlot, ev, haveSubmitted ? 1u : 0u) : -1;
+            const int pr = (curSlot != UINT32_MAX) ? bridge.decPoll(curSlot, ev, haveSubmitted ? 2u : 0u) : -1;
             if (pr > 0) {
+                waitStartTs = std::chrono::steady_clock::now();
                 uint32_t dfl = 1u;
                 bool matched = false;
                 uint64_t syncReq = 0;
@@ -1095,7 +1175,7 @@ private:
                 const bool doNotOutput = (dfl & 2u) != 0u;
                 if (!matched || ev.status != 0 || dropped || doNotOutput) {
                     if (ev.raw_idx != 0xFFFFFFFFu) {
-                        bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
+                        bridge.decEmit(clientId, 0u, curSlot, ev.raw_idx);
                     }
                     if (matched) {
                         sendDemtAndWaitAck(ev.token, dfl, ev.status ? ev.status : 0, false, nullptr);
@@ -1120,19 +1200,19 @@ private:
                         uint32_t sid = 0;
                         const bool gotDbuf = waitForGuestReply(cc("Dbuf"), dbufReq, 1500u, dbErr, sid, dstUuid);
                         if (gotDbuf && dbErr == 0 && sid != 0u) {
-                            emittedOk = bridge.decEmit(clientId, sid, vpuSlot, ev.raw_idx);
+                            emittedOk = bridge.decEmit(clientId, sid, curSlot, ev.raw_idx);
                             if (!emittedOk) {
                                 logSessionErr("decEmit failed cid=%u sid=%u slot=%u raw=%u (%ux%u str=%u uvOff=%u)",
-                                              clientId, sid, vpuSlot, ev.raw_idx, ev.width, ev.height, ev.stride, ev.uv_offset);
+                                              clientId, sid, curSlot, ev.raw_idx, ev.width, ev.height, ev.stride, ev.uv_offset);
                             }
                             emitErr = emittedOk ? 0 : -12912;
                         } else {
                             logSessionErr("Dbuf failed got=%d dbErr=%d sid=%u", gotDbuf ? 1 : 0, dbErr, sid);
-                            bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
+                            bridge.decEmit(clientId, 0u, curSlot, ev.raw_idx);
                             emitErr = dbErr ? dbErr : -12912;
                         }
                     } else {
-                        bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
+                        bridge.decEmit(clientId, 0u, curSlot, ev.raw_idx);
                     }
                     sendDemtAndWaitAck(ev.token, dfl, emitErr, emittedOk, dstUuid);
                 }
@@ -1158,11 +1238,21 @@ private:
                 std::lock_guard<std::mutex> lk(mu);
                 faulted = true;
                 break;
+            } else if (waitingOutput) {
+                const auto stallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - waitStartTs).count();
+                if (stallMs >= kVpuStallTimeoutMs) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    logSessionErr("VPU stall timeout (%lldms, cid=%u pid=%d slot=%u q=%zu sub=%u emit=%u) -> faulting session",
+                                  (long long)stallMs, clientId, pid, curSlot, frames.size(), totalSubmitted, totalEmitted);
+                    faulted = true;
+                    break;
+                }
             }
 
             std::unique_lock<std::mutex> lk(mu);
             if (!stopping && !faulted) {
-                cv.wait_for(lk, std::chrono::milliseconds((!frames.empty() || haveSubmitted) ? 1 : 5));
+                cv.wait_for(lk, std::chrono::milliseconds(1));
             }
         }
 
@@ -1276,6 +1366,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mu);
                 cfg = std::move(parsed);
+                openReq = req;
                 vpuSlot = slot;
                 started = true;
                 workerRunning = true;
