@@ -285,14 +285,24 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      - `gpuIrqHandler()` 拦截 `status == 0xFFFFFFFFu` 坏读入风暴断路器；
      - 新增无锁诊断字段 `lock=%u`（暴露于 `debug.x1e_gpu_slumber_stats`：`1`=submit、`13`=submit-wake、`2`=enterSlumber、`3`=wakeSlumber、`4`=readTs、`5`=recover、`6`=preempt、`7`=misc、`8`=sysSleep），若再遇持锁卡死可免 `sudo` 一秒锁定持锁函数。
    - **macOS 侧回归（2026-12-20 实测 PASS）**：UBSan 下 `test_gpu_slumber`、`test_gpu_dcvs`、`test_sleep_board_power` 与 `check-bootargs-len.py`（`375/1023 B`）全绿。
-   - **下一步（切 Linux 重编并部署）**：
-     ```bash
-     cd ~/Snapdragon-Hackintosh && git pull --ff-only origin exp/deep-sleep-pr29
-     X1E_KC_PROFILE=26C60 X1E_MACOS_BUILD=custom KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
-     python3 tools/stage1-kernel/verify_stage1.py
-     sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60
-     ```
-     部署后回 macOS 复验：① 离电扬声器 `diag=5000000` + `audio_route_check.py` 通过；② 默认 `debug.x1e_gpu_slumber=1` 下 `pmset displaysleepnow` 回到 `fail=0 / ~5 ms` 且连续多次息屏/合盖不挂死 `WindowServer`；③ 二者全绿后立即进入 `x1e-sleep=1` 热测深睡。
+4. **Linux 侧 iSC 复核、编译修复、KC 重编与 ESP 部署（2026-12-20 18:08–18:16，实测 PASS）**：
+   - **iSC 现场印证**：只读拉取 `/dev/nvme0n1p8` 日志环（`seq=15`, 3,126 行），清晰复现 `8cc560d` 中 `HFI[DCVS_VOTE] corrupt rsp hdr=0 (r=51 w=56 rDwords=0 avail=5) -> resync` 随后紧接 `HFI[DCVS_VOTE] TIMEOUT (seq=7)`，直接坐实 `rh==0` 填充字误吞有效 ACK 的缺陷。
+   - **交叉编译作用域修复**：修复 `f368745` 在 [X1EAdrenoGmu.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp) 中 `powerDownToSlumberImpl()` 前向声明位于匿名 `namespace` 内而定义在 `namespace` 外导致的 `call is ambiguous` 编译错误（将其定义移入匿名 `namespace` 内）。
+   - **重编产物与离线校验（`26C60` `KC_ONLY=1`，PASS）**：
+     - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`verify_26c60.py` 全绿），SHA-256 `36a5cd541692f2990a3a5c99368e9efd3ab50f658be1a2309d5bf87eca7955b5`（已确认内含 `readAlwaysOnRawLocked unstable`、`lock=%u`、`PA FSM recovered after %u attempt(s) (sta0=0x%02x)`）；
+     - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `54db9fb0ec4fb31e2874ab4d672f82d012ddc62c08e4aad21f57fb1c2ac1be86`；
+     - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+     - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+     - `config/unixnu.toml`：`375/1023 B`，SHA-256 `9ffbdea34743758605dc2d9ff8c3ae14b4f030c85dfb8269eb8cf2de2588bbbd`；
+     - 离线与宿主回归全绿：`verify_stage1.py --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt`、`test_check_bootargs_len.py`、`tools/macos`（11/11）、ASan+UBSan（`test_gpu_slumber`、`test_gpu_dcvs`、`test_adreno_abi`、`test_sleep_board_power`）。
+   - **ESP 部署验收（2026-12-20 18:16 实测 PASS）**：
+     - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 执行通过（门禁 `375/1023 bytes`、ESP 需求 `95 MiB` / 空余 `1776 MiB`）；
+     - 原 ESP 已完整备份至 `build/esp-backup/UniXNU-20261220-181639`；
+     - 全部载荷写入 `/boot/EFI/UniXNU/` 并通过 `SHA-256 verified`；`BootNext=0003` 已武装，`BootOrder`（`0003,0000,0001`）未改动。
+   - **下一轮 macOS 实机待验项**：
+     1. 离电下确认 4 颗 WSA8845 `debug.x1e_audio_status` 保持 `diag=5000000`、`vphx=3/3/3/3` 且 `audio_route_check.py` 通过；
+     2. 默认 `debug.x1e_gpu_slumber=1` 下 `pmset displaysleepnow` 回到 `fail=0 / ~5 ms` 且连续多次息屏/合盖不挂死 `WindowServer`（如异常则立刻读 `debug.x1e_gpu_slumber_stats` 的 `lock=%u`）；
+     3. 二者全绿后立即进入 `x1e-sleep=1` 热测深睡。
 
 ---
 

@@ -716,7 +716,7 @@ static bool loadGmuFirmwareImages()
     return true;
 }
 
-static bool powerDownToSlumberImpl(uint32_t *outFailCode, bool hfiAliveOverride);
+bool powerDownToSlumberImpl(uint32_t *outFailCode, bool hfiAliveOverride);
 
 static bool bootGmuCm3AndHfi(bool reloadFirmware, bool verbose)
 {
@@ -1692,52 +1692,7 @@ static void gpuDcvsThread(void *, wait_result_t)
     }
 }
 
-} // namespace
-
-volatile int32_t gX1EGpuOppLock = 0;
-volatile int32_t gX1EGpuDcvsTarget = 35;
-volatile int32_t gX1EGpuDcvsSwapOpp = 5;
-volatile int32_t gX1EGpuAnimOpp = 7;
-volatile int32_t gX1EGpuComputeBoost = 0;
-volatile int32_t gX1EDdrBwFloor = 1;
-volatile int32_t gX1EGpuSlumberMode = 1;
-volatile int32_t gX1EGpuSlumberMs = 3000;
-volatile int32_t gX1EGpuSleepClkGate = 1;
-volatile int32_t gX1EGpuOcMaxOpp = 0;
-
-uint32_t x1eGmuGetMaxAllowedOpp()
-{
-    return computeMaxAllowedOpp();
-}
-
-uint32_t x1eGmuGetCmdDbMaxOpp()
-{
-    return __atomic_load_n(&gGmu.cmdDbMaxOpp, __ATOMIC_ACQUIRE);
-}
-
-void x1eGmuGetFuseInfo(X1EGpuFuseInfo *out)
-{
-    if (!out) return;
-    *out = gGmu.fuseInfo;
-    out->ocMaxOpp  = static_cast<uint32_t>(__atomic_load_n(&gX1EGpuOcMaxOpp, __ATOMIC_ACQUIRE));
-    out->effMaxOpp = computeMaxAllowedOpp();
-}
-
-bool x1eAdrenoGmuBringup(volatile uint32_t *gpuccVa)
-{
-    IOLog("[x1e-gpu] === Stage 4.3a GMU Bring-up starting (fw=%u bytes) ===\n", x1e_gmu_fw_size);
-    if (x1e_gmu_fw_size < 1024u) {
-        IOLog("[x1e-gpu] GMU fw not embedded, aborting Stage 4.3a\n");
-        return false;
-    }
-    if (!setupGmuSmmu())
-        return false;
-    if (!coldStartGmu())
-        return false;
-    return sendHfiStartupAndPowerGx(gpuccVa);
-}
-
-static bool powerDownToSlumberImpl(uint32_t *outFailCode, bool hfiAliveOverride)
+bool powerDownToSlumberImpl(uint32_t *outFailCode, bool hfiAliveOverride)
 {
     if (outFailCode)
         *outFailCode = kSlumberFailNone;
@@ -1827,6 +1782,51 @@ static bool powerDownToSlumberImpl(uint32_t *outFailCode, bool hfiAliveOverride)
     __atomic_store_n(&gGmu.curOpp, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGmu.curBwIdx, 0u, __ATOMIC_RELEASE);
     return true;
+}
+
+} // namespace
+
+volatile int32_t gX1EGpuOppLock = 0;
+volatile int32_t gX1EGpuDcvsTarget = 35;
+volatile int32_t gX1EGpuDcvsSwapOpp = 5;
+volatile int32_t gX1EGpuAnimOpp = 7;
+volatile int32_t gX1EGpuComputeBoost = 0;
+volatile int32_t gX1EDdrBwFloor = 1;
+volatile int32_t gX1EGpuSlumberMode = 1;
+volatile int32_t gX1EGpuSlumberMs = 3000;
+volatile int32_t gX1EGpuSleepClkGate = 1;
+volatile int32_t gX1EGpuOcMaxOpp = 0;
+
+uint32_t x1eGmuGetMaxAllowedOpp()
+{
+    return computeMaxAllowedOpp();
+}
+
+uint32_t x1eGmuGetCmdDbMaxOpp()
+{
+    return __atomic_load_n(&gGmu.cmdDbMaxOpp, __ATOMIC_ACQUIRE);
+}
+
+void x1eGmuGetFuseInfo(X1EGpuFuseInfo *out)
+{
+    if (!out) return;
+    *out = gGmu.fuseInfo;
+    out->ocMaxOpp  = static_cast<uint32_t>(__atomic_load_n(&gX1EGpuOcMaxOpp, __ATOMIC_ACQUIRE));
+    out->effMaxOpp = computeMaxAllowedOpp();
+}
+
+bool x1eAdrenoGmuBringup(volatile uint32_t *gpuccVa)
+{
+    IOLog("[x1e-gpu] === Stage 4.3a GMU Bring-up starting (fw=%u bytes) ===\n", x1e_gmu_fw_size);
+    if (x1e_gmu_fw_size < 1024u) {
+        IOLog("[x1e-gpu] GMU fw not embedded, aborting Stage 4.3a\n");
+        return false;
+    }
+    if (!setupGmuSmmu())
+        return false;
+    if (!coldStartGmu())
+        return false;
+    return sendHfiStartupAndPowerGx(gpuccVa);
 }
 
 bool x1eGmuPowerDownToSlumber(uint32_t *outFailCode)
