@@ -1,7 +1,7 @@
 # 已毕业（主链路）：Hexagon CDSP 45 TOPS NPU 拉起、`apps_mem` 与核心算子首通
 
 > **覆盖模块**：`X1ECdspNpu` / `H11ANEIn` / `ANEDriver`、`X1EFastRpcCore`（`apps_mem`）、`libcdsprpc.dylib`、`libx1e_npu_skel.so`  
-> **未完缺陷**：无阻塞缺陷（`SIGKILL` `?E+`、`HMX_GEMM_W8A8`、Method 8 长度校验与 `GEMM_FP16 1024³` 4 MiB VTCM 跨页故障均已于 2026-12-20 验收闭环，过程详录见 `../todo/02-cdsp-npu-sigkill-hang-and-w8a8.md`）；Live Text / Metal NPU 协同与统一 `dev` 26C60 收尾见 `../todo/03-upstream-sync-5057ceb.md`。
+> **未完缺陷**：无阻塞缺陷（`SIGKILL` `?E+`、`HMX_GEMM_W8A8`、Method 8 长度校验、`GEMM_FP16 1024³` 4 MiB VTCM 跨页故障、Live Text 6/6 与 Metal 24 层分流均已于 2026-12-20 验收闭环，过程归档见 `../archive/T02-cdsp-npu-sigkill-w8a8-fp16-20261220.md` 与 `../archive/T03-upstream-sync-5057ceb-20261220.md`）；后续上游 `6ba03ad` SMMU `0x68` 修正见 `../todo/05-upstream-sync-f3b09b6.md`。
 
 ---
 

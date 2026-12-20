@@ -272,13 +272,13 @@ sudo bash start.sh
 - **Live Text**　使用第 11 节完整六行样张与参考转录。3 次预热、30 次热态、5 次新进程合计 38/38 逐字节一致。热态中位 1126.27 ms、p95 1208.19 ms，新进程中位 1366.06 ms。增加 152 次 graph、20 次 prepack，仍有 CPU 回退。已恢复 Apple aned、aneuserd 和 mediaanalysisd，临时 plist 已移除，未设置自启。
 - **Metal 原版**　仅在测试进程启用 NM_V2_NPU_OFFLOAD。默认和 4× MSAA 两组开关对照各 21/21 像素零差异，未使用独立 M1 参考图。32×32×64 六层 1×1 卷积在 GPU 上同步运行 8/8 通过，启用卸载后同步首轮卡住，npud 的 graph 计数未增加。直接调用异步接口并等待完成可运行，32×32×256 二十四层用例可选中 NPU。GPU reset=0。
 - **定位**　原版插件 446/446 采样及隔离原版 445/445 采样均显示同步 hook 调用系统实现，系统在同一线程进入异步 hook 并阻塞于 mutex::lock。对照 5057ceb 的 X1EMpsGraphNpuCompiler.hpp，try_run_mpsgraph_npu 持有 rec->mu 时调用 origCall，重入后再次请求同一把锁。终止卡住的测试客户端后缓冲已回收。
-- **隔离验证**　[补丁](03-metal-npu-reentry.patch)仅针对 5057ceb 的 X1ENpuOffload.hpp，用线程局部作用域保存同步图。相同线程、相同图重入异步入口时直接调用原始异步实现。隔离进程内关闭已安装插件的卸载，使用独立类名和开关加载测试代码。六层同步 8/8，验证后自动选 GPU。二十四层同步和异步各 3 个新进程，每进程 8 轮，共 48/48，每轮 262144 个元素与 CPU 期望逐一相等，全部六个进程自动选中 NPU。合计 56 轮，44 次 NPU graph。用例仅覆盖通道置换卷积及等待完成的异步调用。
+- **隔离验证**　[补丁](T03-metal-npu-reentry.patch)仅针对 5057ceb 的 X1ENpuOffload.hpp，用线程局部作用域保存同步图。相同线程、相同图重入异步入口时直接调用原始异步实现。隔离进程内关闭已安装插件的卸载，使用独立类名和开关加载测试代码。六层同步 8/8，验证后自动选 GPU。二十四层同步和异步各 3 个新进程，每进程 8 轮，共 48/48，每轮 262144 个元素与 CPU 期望逐一相等，全部六个进程自动选中 NPU。合计 56 轮，44 次 NPU graph。用例仅覆盖通道置换卷积及等待完成的异步调用。
 
 ### 下一步（macOS）
 
 对独立 5057ceb 源码执行 git apply --check 已通过。复用同版 Rust 与 Mesa 静态库，本机已重建 arm64e 插件并通过 codesign --verify --strict。候选在 build/upstream-npu-5057ceb/metal-reentry/NativeAdrenoMetalV2.bundle，主程序 SHA-256 为 55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb。系统仍使用原版。完整候选尚待实际装载验证，暂不全局启用卸载。
 
-[回归程序](03-metal-npu-regression.m)使用 clang -O2 -fobjc-arc 并链接 Foundation、Metal、MetalPerformanceShadersGraph。候选装载后，在 npud 已就绪时，仅对测试进程设置 X1E_NPU_DAEMON=1、NM_V2_NPU_OFFLOAD=1、NM_V2_NPU_VERIFY=1、X1E_NPU_OFFLOAD_STATS=1。同步设 TEST_SYNC=1，异步须取消该变量。分别传入参数 32 64 6 和 32 256 24，限制单进程运行时间，核对每轮 errors=0、路由日志、实际 graph 增量和缓冲回收。T02 强制终止及 W8A8 仍未验证。
+[回归程序](T03-metal-npu-regression.m)使用 clang -O2 -fobjc-arc 并链接 Foundation、Metal、MetalPerformanceShadersGraph。候选装载后，在 npud 已就绪时，仅对测试进程设置 X1E_NPU_DAEMON=1、NM_V2_NPU_OFFLOAD=1、NM_V2_NPU_VERIFY=1、X1E_NPU_OFFLOAD_STATS=1。同步设 TEST_SYNC=1，异步须取消该变量。分别传入参数 32 64 6 和 32 256 24，限制单进程运行时间，核对每轮 errors=0、路由日志、实际 graph 增量和缓冲回收。T02 强制终止及 W8A8 仍未验证。
 
 ## 13. 2026-12-20 完整候选 Metal 插件真机回归（`55652b94` / 未替换系统文件）
 
@@ -321,7 +321,7 @@ sudo bash start.sh
        - **Wi-Fi / AWDL / 802.1X**：`34df2c3`（开机 `ENETDOWN (50)` 竞态修复：推迟首次 `nw_wifi_power(1)` 至 `st.channels > 0` 后 + `nw_mainline.c:ready()` 尊重 `radio.enabled` + `Ath12kWifi-control-toplevel.patch`）、`66c2676`（定向频点快连与 32×16 持久缓存）、`6d4cf84`（醒后幂等 `kPower` 与 W16 非阻塞通道表更新）、`4f9a05c`（默认 `awdl_dp_mode=0` 与 `wifip2pd` 开机竞态）、`85e6406`/`ba78bc0`/`217223b`（802.1X 企业网）；
        - **GPU / CPU 零闪烁与调频（2026-12-20 用户确认必须恢复）**：保留 `dev` 的 GPU 零闪烁默认配置与驱动实现（`preempt=1` 淘汰导致 Electron/Antigravity 闪烁的 `preempt=3`、`debug.x1e_gpu_xring_sync` 跨环同步、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`、4 档平滑 DCVS + GMU Slumber 修复 `c2f02f6`/`f8bad14`/`6b61047`/`c8a446a`/`b785c48`）、CPU `schedutil+TSENS (gov=4)`，使菜单栏 `X1EHud` 5 档重新正常匹配而非显示「自定」；
        - **其余已毕业模块**：`docs-dev/`、`X1EHud`、`dynamic_island.py`、`X1EEAN`/双 Bank NVRAM/iCloud、蓝牙 `X1EBtH4`、EC 风扇/电池/合盖、Audio/Camera 与 `91d38c1` 等；
-    2. 将 [03-metal-npu-reentry.patch](03-metal-npu-reentry.patch) 正式合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；
+    2. 将 [T03-metal-npu-reentry.patch](T03-metal-npu-reentry.patch) 正式合入 `tools/stage4-native-metal/X1ENpuOffload.hpp`；
     3. 同步合入 `dev` v10j 的 Method 8 长度校验（修复 `5057ceb` `npu_skel.c` `case 8u` 缺少 `pra[1..n_in].buf.nLen` 校验导致的越界读 `0x8000040d`）与 W8A8 修复（并按需评估叠加 `THREAD_ABORTSAFE` 毫秒级 SIGKILL 回收）；
     4. 在 Linux 跑通全套 ASan/UBSan 宿主单测、Hexagon QEMU DWConv3 及 `verify_26c60.py`，并基于合并后的 `dev` 重链一套统一 KC（同时兼具 NPU 全栈与 `dev` Wi-Fi 开机自动秒连等已毕业修复），**部署 ESP 时同步恢复 `dev` 的 `config/unixnu.toml` 启动项**（放行 `/usr/libexec/dasd`、恢复 `k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/PerfPowerServices`、`x1e-camera=3`、`bt_pcie_srs=1 bt-transport-override=1` 等）后推回 `origin/dev`。
 

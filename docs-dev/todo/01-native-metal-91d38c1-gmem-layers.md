@@ -1,8 +1,8 @@
 ---
 id: T01
 title: NativeMetal 91d38c1 分层渲染 GMEM 路由缺陷修复
-status: probes-passed
-priority: P1
+status: probes-passed-optional-upgrade
+priority: P2
 env: linux -> macos
 needs_kc_rebuild: false
 needs_esp_update: false
@@ -10,7 +10,7 @@ apfs_volumes: [vol=1]
 files_touched:
   - build/stage4-native-metal-next/src/cpp/pm4-a740/src/emitter.cpp
   - tools/stage4-native-metal/patches/NativeMetal-91d38c1-x1e.patch
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
 # T01：NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷
@@ -112,3 +112,4 @@ for i in 1 2 3; do /tmp/layers; /tmp/surface_order --require-visible; /tmp/submi
 - **实测：21 项像素输出重复性通过**。`pixel_regression` 两次均正常生成 21 个 `.rgba8`，逐像素比较零差异。当前本机未找到历史 Apple M1 Max golden，因此尚未完成与 golden 的 21/21 正确性比对。
 - **实测：普通单层微基准**。三次 `BENCH_BLUR3K_6PASS` p50 为 `1.22/1.24/1.19 ms`（中位数 `1.22 ms`），`BENCH_BW_VEC4` 为 `70.13/67.15/80.30 GB/s`（中位数 `70.13 GB/s`），`BENCH_SGEMM_1024` 中位数 `88.29 GFLOPS`。WindowServer 同一进程持续运行，GPU Slumber `fail=0`。此轮没有在相同条件下重新部署旧版，故无法给出严格的性能 A/B 结论。
 - **结论**　T01 默认分层路由修复的专项验收通过，原问题已消失。正式完成全部通用 GPU 验收仍需 golden 与同条件性能对照；无需为专项问题回退新版 GPU。
+- **2026-12-20 状态更新**：在 T03 合入上游 NPU 全栈后，当前系统已切换运行 **`v59`（`f884d7e`）+ Metal NPU 分流 + 重入死锁修复版** `NativeAdrenoMetalV2.bundle`（SHA-256 `55652b94a8f0fd171aa0c118982756e5465c456db5f3953e8b88c414809d8dcb`），该版本同样通过三探针（`layers` 0/32768、`surface_order` 90/90、`submission_wait` 8/8）与 21/21 像素重复性，且原生支持 24 层 MPSGraph NPU 分流（1.69×–1.72×）。故本任务降级为 **P2 可选升级项**：后续若计划将日用 Metal 插件从 `v59` 前迁至 `91d38c1`，需先将 `X1ENpuOffload` 移植到 `91d38c1` 前端，再补做 Apple M1 golden 与同条件性能 A/B 对比。

@@ -1,0 +1,48 @@
+---
+id: T05
+title: 上游 sqlsec/main 新提交（5057ceb..f3b09b6）精选合入与评估
+status: todo
+priority: P2
+env: linux -> macos
+needs_kc_rebuild: true
+needs_esp_update: true
+apfs_volumes: []
+files_touched:
+  - patches/xnu-x1e/series
+  - patches/xnu-x1e/0045-x1e-mockfs-small-typenum.patch
+  - tools/stage1-kc/native-audio/X1EAudioEngine.h
+  - tools/stage1-kc/native-camera/X1ECamera.cpp
+  - tools/stage1-kc/native-cdsp/X1ECdspSmmu.h
+  - tools/stage1-kc/native-display/X1EFastRpcStd.h
+  - tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+  - tools/stage1-kc/native-video/X1EVpu33Engine.h
+  - tools/stage1-kc/native-input/SnapI2CHID*
+  - tools/stage1-kc/native-input/hid-ptp/layout.c
+updated: 2026-12-20
+---
+
+# T05：上游 `sqlsec/main`（`5057ceb..f3b09b6`）精选合入评估
+
+> **前置背景**：截至 `2026-12-20`，`5057ceb` 及之前的核心功能（统一 `26C60` KC、NPU 全栈、实况文本、Metal NPU 分流等）已全部合入 `dev` 并完成实机闭环（详录见 [T03 归档](../archive/T03-upstream-sync-5057ceb-20261220.md)）。此后上游新增 **3 个提交**（`335271f`、`6ba03ad`、`f3b09b6`）。
+
+---
+
+## 1. 上游新增提交分级清单（实测 `git log 5057ceb..upstream/main`）
+
+### A. 推荐合入（`6ba03ad`：社区缺陷修复 #21 / #22 / #23 / #24，低冲突高收益）
+1. **#22（SMMU 全局 TLB 失效寄存器偏移修正）**：将 `audio`、`camera`、`CDSP`、`FastRPC`、`USB xHCI`、`VPU33` 共 6 处驱动的 GR0 全局 TLB 失效偏移由 `0x78`（`TLBIVAH`）修正为 `0x68`（`TLBIALLNSNH`），属于明确硬件寄存器缺陷修复。
+2. **#21（`SnapI2CHID` 队列并发安全）**：新增 O(1) `SnapHIDReportQueue` 并由 `gGeniBusLock` 保护，补齐重入/唤醒竞态单测与 `fPendingReports` 空指针防护。
+3. **#23（`SnapI2CHID` PTP 厂商特性报告兼容）**：提高 `MAX_FEATURE_BITS` 至 `4096*8` 并限定 `U_BLOB` 仅在 `touchpad_depth != 0` 时匹配，附带单测。
+4. **#24（`mockfs` 文件系统类型号过大）**：将 `FT_MOCKFS` 由 `0x6D6F636B` 降至 `24`，把 `vfs.generic.maxtypenum` 由 `1836016492` 降至 `29`，加速 `lsvfs` / `getvfsbyname()`。
+   - **编号注意**：本地 `patches/xnu-x1e/` 已占用 `0043-x1e-enable-nullfs.patch` 与 `0044-x1e-dev-no-assertions.patch`，合入时须将上游 `0044-x1e-mockfs-small-typenum.patch` 顺延编号为 **`0045-x1e-mockfs-small-typenum.patch`**（需重编 XNU 内核本体，不急时可先只合 1–3 项走 `KC_ONLY=1`）。
+
+### B. 按需评估（不影响当前稳态日用）
+5. **`f3b09b6`（Photos XR 零平面 554 缩略图修复 + NEON 554 编解码）**：面向 `v59` 前端且默认关闭（`X1E_PHOTOS_XR=1` 手动开启，仅针对 Color LCD 模式下「照片」App 所有照片/按月/按年缩略图）。若日常使用「照片」App 存在 Color LCD 缩略图异常再合入并重编 `NativeAdrenoMetalV2.bundle`。
+6. **`335271f`（`tools/macos/compact_menubar.py`）**：将 26C60 菜单栏从 `45 pt` 缩至 `35 pt` 并保留 85% 缩小版灵动岛（改 `Assets.car`，无需重签可执行文件）。本机已启用 `dynamic_island.py` 彻底隐藏空闲黑胶囊，按个人审美决定是否引入。
+
+---
+
+## 2. 建议执行顺序（下次 Linux 构建窗口）
+1. 在 Linux 侧精选合入 `6ba03ad`（#21 / #22 / #23 + 单测；若一并重编 XNU 本体则同步加 `0045-x1e-mockfs-small-typenum.patch`）；
+2. 跑通 `test_hid_lock_order`、`test_trackpad`（ASan/UBSan）与 `verify_26c60.py`；
+3. 部署 `/boot` 后在 macOS 回归 6 路 SMMU（音频/摄像头/CDSP/FastRPC/USB/VPU）、触控板/键盘及 `lsvfs` 耗时。

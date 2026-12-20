@@ -2,7 +2,7 @@
 
 > **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `27.3.0`）  
 > **当前分支**：`cockyleon/Snapdragon-Hackintosh` `dev`  
-> **上游参考**：`sqlsec/Snapdragon-Hackintosh` `main`（全量基线 `b7eb8dd`，截至 2026-12-19 上游最新 `5057ceb`）  
+> **上游参考**：`sqlsec/Snapdragon-Hackintosh` `main`（已合入至 `5057ceb` 全量闭环；上游最新 `f3b09b6`，增量 3 提交见 `T05`）  
 > **最后更新**：2026-12-20
 
 本目录将所有**待办、长线暂缓、已完成模块与历史归档**按“一任务一文件”拆分，便于多 Agent 并行读取、独立认领和按任务回写，无需加载数百 KB 的单文件历史日志。
@@ -26,12 +26,13 @@
 
 ## 二、活跃待办（`docs-dev/todo/`）
 
+> **当前无 P0 / P1 阻塞项**：原 P1 任务 `T02`（NPU `SIGKILL`/W8A8/`GEMM_FP16 1024³`）与 `T03`（上游 `5057ceb` 统一 `26C60` KC / GPU Slumber / NPU 全栈）已于 2026-12-20 全部实机闭环并归档至 `docs-dev/archive/`。
+
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P1** | `T01` | NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | macOS 专项 9/9 + 扩展 5/5 通过，待 golden / 同条件性能比对 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
-| **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ❌ 仅 Data 卷 | **已全项验收闭环**（汇总入 `done/cdsp-npu-bringup-and-apps-mem.md`）：ABI `0x00010019` 实测 `GEMM_FP16 1024³` `2.057/1.396 TFLOPS`、`8LAYER_VTCM` `2.221 TFLOPS`、`W8A8` `142.7 GOPS`、`STRESS_HMX_500x` `fail=0`、15 s 空闲 & `SIGKILL` 回收、实况文本 6/6 与 Metal 24 层 1.69–1.72× 全通；加固版 `/usr/local/bin/x1e-npud`（`4a7f35c7...`）已正式安装并上线验通 | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
-| **P1** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | ❌ 已部署验通 | **已全项验收闭环**：`9a8a522`（GPU Slumber 开机门控/GX 保护）冷启直达桌面零卡 `X1EBacklight` 且 `pmset displaysleepnow` 实测 `entries=3 wakes=3 warm=3 cold=0 fail=0`（`4.86 ms` 热唤醒）；`60fe3e8`（`boot.sh` 300 s/420 s + ABI `0x00010019` + 加固 `x1e-npud`）冷启全自动拉起 NPU，Wi-Fi/GPU/`dasd`/实况文本/Metal 24 层全通，已推送 `origin/dev` | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
-| **P2** | `T04` | 802.1X 企业网定向快切耗时补测与杂项清理 | macOS | ❌ 无 | 待企业网环境实测 | [04-wifi-8021x-fast-switch-retest.md](todo/04-wifi-8021x-fast-switch-retest.md) |
+| **P2** | `T05` | 上游 `sqlsec/main` 新提交（`5057ceb..f3b09b6`）精选合入 | Linux → macOS | ✅ 推荐合 `6ba03ad` | 待排期：`6ba03ad` 含 SMMU 6 驱 `TLBIALLNSNH (0x68)`、SnapI2CHID 并发队列/PTP、`mockfs` 类型号修复；`f3b09b6`（Photos XR）/ `335271f`（紧凑菜单栏）按需评估 | [05-upstream-sync-f3b09b6.md](todo/05-upstream-sync-f3b09b6.md) |
+| **P2** | `T04` | 802.1X 企业网定向快切耗时补测与杂项清理 | macOS | ❌ 无 | 待企业网现场实测一次快切耗时，另清理根目录 2 个旧 `S2Idle-*` 临时文件 & 决定是否对齐 `main` | [04-wifi-8021x-fast-switch-retest.md](todo/04-wifi-8021x-fast-switch-retest.md) |
+| **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---
 
@@ -52,12 +53,14 @@
 - **[cpu-thermal-ec-power.md](done/cpu-thermal-ec-power.md)**：CPU `schedutil (gov=4)`、EC 风扇 I2C5 自愈、自动亮度/原彩、合盖息屏防误触、电池健康 / 充电上限 / `AppleSMC type-0/1`
 - **[wifi-bt-airdrop.md](done/wifi-bt-airdrop.md)**：Wi-Fi 开机自动连 / 802.1X 企业网 / 定向快连 / 醒后保活、AWDL、蓝牙 `BCM_4355` + BT 5.0 扩展广播 / `0xFDD0`
 - **[usb-camera-storage-nvram-icloud.md](done/usb-camera-storage-nvram-icloud.md)**：USB 扩展坞 / `RTL8153` 千兆有线网卡、内置摄像头 `X1ECamera` + `'usb '` CMIO、双 Bank NVMe NVRAM 跨重启持久化、iCloud / `FairPlayIOKit` / `X1EEAN`、`nullfs`、`test_x1e_s2idle.sh` macOS 兼容
-- **[cdsp-npu-bringup-and-apps-mem.md](done/cdsp-npu-bringup-and-apps-mem.md)**：Hexagon CDSP PAS 56 ms 拉起、同源固件对齐、`apps_mem` 反向 RPC 与 FP16/HMX/HVX 1.448 TFLOPS 首通
+- **[cdsp-npu-bringup-and-apps-mem.md](done/cdsp-npu-bringup-and-apps-mem.md)**：Hexagon CDSP 全栈（冷启自动拉起、`irq=1/coherent=1`、`apps_mem` ABI v2、ABI `0x00010019` `2.057 TFLOPS` FP16 / `2.221 TFLOPS` 8 层 VTCM / `142.7 GOPS` W8A8、实况文本 6/6 与 Metal 24 层 1.69–1.72× 分流、`SIGKILL` & 15 s 空闲）
 
 ---
 
 ## 五、通用参考与历史归档
 
 - **[ENV-AND-RULES.md](ENV-AND-RULES.md)**：双端环境备忘、硬性红线（APFS 单卷规则、DarwinBoot 1023 B 限制、SSH 拉上游、macOS UBSan、iSC 日志拉取）
+- **[archive/T02-cdsp-npu-sigkill-w8a8-fp16-20261220.md](archive/T02-cdsp-npu-sigkill-w8a8-fp16-20261220.md)**：已闭环归档 — NPU `SIGKILL` `?E+`、W8A8、Method 8 校验与 `GEMM_FP16 1024³` 4 MiB VTCM 跨页修复全过程记录
+- **[archive/T03-upstream-sync-5057ceb-20261220.md](archive/T03-upstream-sync-5057ceb-20261220.md)**：已闭环归档 — 上游 `5057ceb` 统一 `26C60` KC 合并、Metal 重入死锁修复（含 [补丁](archive/T03-metal-npu-reentry.patch) 与 [回归程序](archive/T03-metal-npu-regression.m)）、GPU Slumber 唤醒死锁根治全过程记录
 - **[archive/VERIFY-DEV-20261215-1219.md](archive/VERIFY-DEV-20261215-1219.md)**：2026-12-15 至 2026-12-19 完整 36 章原始验收日志归档（只读历史参考）
 - **[archive/NOTES-legacy.md](archive/NOTES-legacy.md)**：旧版 Fork 开发记录与 commit 明细归档（只读历史参考）
