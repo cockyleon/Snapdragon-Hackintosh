@@ -65,7 +65,7 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
 3. **CDSP NPU 睡醒联动核查**：
    - 保留 `dev` 的 CDSP `apps_mem` ABI v2 + IPCC IRQ + `coherent=1`；PR #29 未改 `native-cdsp/`，上机实测须重点验证“合盖深睡 → 开盖唤醒 → `x1e-ane-stat` / `x1e_npu_bench --w8a8-small`”是否仍正常（不丢 GLINK/User PD）。
 4. **BIOS 与启动参数检查**：
-   - 上游注明测试时 BIOS 设为 `Flip to Boot = Disabled`；
+   - 上游注明测试时 BIOS 设为 `Flip to Boot = Disabled`（中文 BIOS 译作「开盖开机」/「翻盖开机」；**2026-12-20 已实机确认为 `Disabled` / `false`**）；
    - `config/unixnu.toml` 新增 `x1e-sleep=1 x1e-gpu-slumber=1` 后须确保总长度仍远低于 **1023 字节**上限（当前 ~340 B，裕量充足）。
 
 ---
@@ -106,9 +106,25 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      - 存储 / NVRAM / iCloud：`debug.x1e_nvram_status` `ready=1 banks=2 bank=1 errs=0 lastGen=84`（`nvram -p` 跨重启保留 `x1e-persist-test`），`debug.x1e_ean_status` `rw=1 loaded=2 slot=1 entries=2 fails=0`（480 KiB klog + 双 Bank NVRAM 零退化）；
      - 温控 / 电源 / 6 路 SMMU / CDSP NPU：`cpufreq_gov=4`、EC 风扇与温度正常（`3802–4186 RPM / 45–55 °C`、`tsens valid=1`）、电池 `Condition: Normal / 94%`、`batt_limit=10095`；Audio/FastRPC/CDSP/VPU33/Camera/USB 6 路 SMMU 全部无错；`x1e-npud` + `x1e-aned` 自启在线（`calls=69 err=0`），`x1e_npu_bench --w8a8-small` `rc=0 max_err=0.000756`；
      - macOS 侧 UBSan 宿主单测全绿：`test_sleep_board_power`、`test_hid_lock_order`、`test_trackpad`、`test_tlmm_hid_irq`、`test_gpu_slumber`、`test_yoga_ec`、`test_nvram_chrp`，以及 `test_check_bootargs_len.py`、`tools/macos`（修复 macOS `/var -> /private/var` 后 11/11）、`rounded-corners`（`test_geometry.swift` 15/15 + `build.sh` 签名通过）。
-3. **第二步（开启 `x1e-sleep=1 x1e-gpu-slumber=1` 实测深睡，待用户确认进入）**：
-   - 确认 BIOS `Flip to Boot = Disabled` 后在 Linux 侧追加 `x1e-sleep=1 x1e-gpu-slumber=1` 并重跑 `deploy-esp.sh`（或按需先在当前环境补测 `pmset displaysleepnow` 复核 GPU Slumber 热唤醒）；先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；
-   - 若发生黑屏/卡死，按红线第一时间强关机进 Omarchy Linux 拉取 `/dev/nvme0n1p8` iSC 日志，并从 `build/esp-backup/UniXNU-20261220-143704` 一键回滚 ESP。
+3. **第二步（BIOS `Flip to Boot = Disabled` 已确认，可免改 ESP 先热测深睡，通过后再固化至 `/boot`）**：
+   - **前置确认（2026-12-20 实测）**：BIOS `Flip to Boot`（「开盖开机」）已确认为 `Disabled`（`false`）；当前 `fe9d493c` KC 启动后 `debug.x1e_gpu_slumber=1`、`machdep.x1e_sleep` 硬件探通完毕且 `debug.x1e_sleep_enable` 为 `CTLFLAG_RW | CTLFLAG_ANYBODY`。
+   - **免改 ESP / 免重启安全热测流程**（优势：不改 `/boot`，若卡死强重启自动回到安全的 `x1e-sleep=0`）：
+     1. 热开启深睡并记录睡前基线（建议拔电，可附加 `sysctl -w debug.x1e_sleep_max=180` 做 3 分钟兜底自动唤醒）：
+        ```bash
+        sysctl -w debug.x1e_sleep_enable=1
+        sysctl machdep.x1e_sleep debug.x1e_batt debug.x1e_gpu_slumber_stats
+        ```
+     2. 合盖深睡 2–3 分钟后开盖唤醒；
+     3. 醒后立刻复核全驱动睡眠统计、电池压降与 CDSP NPU：
+        ```bash
+        sysctl machdep.x1e_sleep debug.x1e_sleep_quiesce debug.x1e_batt \
+               debug.x1e_board_gdsc_stats debug.x1e_dpu_sleep_stats debug.x1e_edp_d3_stats \
+               debug.x1e_gpu_slumber_stats debug.x1e_wifi_sleep_stats debug.x1e_nvme_sleep_stats \
+               debug.x1e_usb_sleep_stats debug.x1e_bt_sleep_stats debug.x1e_audio_sleep_stats
+        x1e-ane-stat && x1e_npu_bench --w8a8-small
+        ```
+   - **Linux 侧固化说明**：待上述热测短睡唤醒（及结合下方 `3.3` 亮屏稳定性观察）全部稳定后，再在 Linux 侧往 `config/unixnu.toml` 追加 `x1e-sleep=1 x1e-gpu-slumber=1` 并重跑 `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60`（注意如排查 `3.3` 需屏蔽亮屏 CPUIdle，可同步评估追加 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`）。
+   - **红线回退**：若发生黑屏/卡死，强关机后**下一次开机务必直接选 Omarchy Linux（不要先进 macOS 覆盖 iSC 日志环）**拉取 `/dev/nvme0n1p8` iSC 日志，并可从 `build/esp-backup/UniXNU-20261220-143704` 一键回滚 ESP。
 
 ### 3.3 第一步首测期间硬卡死排查记录（2026-12-20 15:07，实测 + 代码审计）
 - **实测时间线（默认 `x1e-sleep=0`，未触发任何睡眠）**：
