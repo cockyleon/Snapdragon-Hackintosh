@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: fp16-1024-vtcm-page-fix-deployed-awaiting-macos
+status: verified-all-passed
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -244,3 +244,33 @@ bash tools/cdsp-npu/verify-w8a8.sh
 - **待 macOS 实机验证**：
   1. 复跑 `x1e_npu_bench --no-leak-test` 验证 `GEMM_FP16 1024³(f=0/1)` 返回 `rc=0`、无 `0x8000040d` 且无异常重启（若复现异常重启须第一时间切 Linux 拉取 `/dev/nvme0n1p8` iSC 日志）；
   2. 复核 W8A8 / Live Text / Metal 24 层 NPU 性能无回退；在 macOS 侧按需通过 `bash tools/cdsp-npu/build.sh` 重编安装 `x1e-npud`。
+
+### 2026-12-20 macOS ABI `0x00010019`（`60fe3e8`）实机复验：全算子、W8A8、SIGKILL/空闲、实况文本与 Metal 分流全部通过
+
+**结论（实测）**：在 `11:59:34` 冷启自动拉起的 CDSP + `x1e-npud`（`pid=274`、`hmx=1`、`vtcm=8192KB`、`1401 MHz`、`irq=1`、`coherent=1`）及两处 ABI `0x00010019` `libx1e_npu_skel.so`（SHA-256 均核对为 `b26156694c5ae9770f41f71e0acd42301067a034adccb44699a78ea7c1aae835`）上，**`GEMM_FP16 1024³(f=0/1)` 跨 4 MiB VTCM 页故障已彻底根治，完整 `/usr/local/bin/x1e_npu_bench --no-leak-test` 全部算子与 500× 压力测试以 `rc=0` 零错误通过，系统全程稳定无异常重启**；T02 全部目标（子任务 A/B + `1024³` 修复）均已实机闭环。
+
+| 实测项（`ABI 0x00010019`） | 实测结果 | 对比前轮 | 状态 |
+| --- | --- | --- | :---: |
+| `ECHO 1000x` | `avg_rtt=0.195 ms (194.8 us/call)`, `hvx_units=1024` | 同量级 | ✅ |
+| `GEMM_FP16 256×256×256` | `rc=0`, `avg=0.24 ms (137.29 GFLOPS)`, `max_err=0.00777` | 提速（前 `93.39 GFLOPS`） | ✅ |
+| **`GEMM_FP16 1024×1024×1024(f=0)`** | **`rc=0`, `time=1.04 ms (2056.98 GFLOPS)`, `sample_err=0.000030`** | 前报 `0x8000040d` 崩会话 | ✅ |
+| **`GEMM_FP16 1024×1024×1024(f=1)`** | **`rc=0`, `time=1.54 ms (1396.28 GFLOPS)`, `sample_err=0.000030`** | 前报 `0x8000040d` 崩会话 | ✅ |
+| `GEMM_Q4_0`（`4×256×512` / `1×1024×2048` / `64×1024×2048`） | `rc=0`, `0.37 / 2.63 / 31.76 ms` (`8.45 GOPS`), `err <= 0.000007` | 全通 | ✅ |
+| `PACK_Q4_F16` / `GEMM_FP16 1|64×1024×2048(f=1)` | `rc=0`, `2.36 / 0.82 / 1.29 ms (207.77 GFLOPS)`, `diff_vs_q4 <= 0.000724` | 全通 | ✅ |
+| `HMX_GEMM_FP16_PREPACK 1024³` | `rc=0`, `prepack=0.72 ms`, `avg=1.78 ms (1.207 TFLOPS)`, `max_err=0.000002` | 较旧版 `0.534 TFLOPS` 提速 2.26× | ✅ |
+| `HMX_GEMM_UNALIGNED_BIAS_SILU 77×95×65` | `rc=0`, `max_err=0.000229` | 一致 | ✅ |
+| `HMX_GEMM_W8A8_VERIFY 64×32×32`（HVX） | `rc=0`, `max_err=0.000756 C[0..2]=[-0.055 -0.061 0.145]`，后置 ECHO `rc=0` | 一致 | ✅ |
+| `HMX_GEMM_W8A8_1024`（HVX） | `rc=0`, `avg=15.05 ms (142.7 GOPS)`, `sample_err=0.014000`，后置 ECHO `rc=0` | 一致无回退 | ✅ |
+| `HMX_CONV3X3_NHWC 56×56×64→64` | `rc=0`, `avg=1.02 ms (226.86 GFLOPS)`, `sample_err=0.000061` | 较旧版 `158 GFLOPS` 提速 | ✅ |
+| `HVX_DWCONV3_NHWC 112×112×64` | `rc=0`, `avg=3.00 ms (4.82 GFLOPS)` | 全通 | ✅ |
+| `EXEC_GRAPH_6LAYER_CNN` / `8LAYER_VTCM 512³` | `rc=0`, `3.16 ms (max_err=0.000005)` / **`0.97 ms (2.221 TFLOPS, row0_err=0.000384)`** | 较旧版 `1.448 TFLOPS` 提速 1.53× | ✅ |
+| `STRESS_HMX_500x 256³` | `total=151.37 ms (0.303 ms/iter)`, **`fail=0`** | 全通 | ✅ |
+| 直连 User PD 15 s 空闲（`--idle-only`） | `open 25.09 ms`，15 s 后二次 ECHO `rc=0 (0x486e444d)`，`idle_rc=0` | 保持通过 | ✅ |
+| 直连 User PD `SIGKILL`（`--kill-only`） | `SIGKILL reaped in 2048.49 ms`，`kill_rc=0`，`invErr=0`，`cbMask` 恢复 `0x7` | 保持通过 | ✅ |
+| 实况文本 6 轮（`e7d28782` vs `d2771338`） | **6/6 逐字节一致**（首轮 `2178.89 ms`，热态 `1328.34 / 1363.23 / 1088.66 / 1064.54 / 1055.05 ms`），`exec_graph +25`，`errs=0` | 无回退 | ✅ |
+| Metal 24 层同步/异步 NPU 分流（正式插件） | 同步 `ROUTE -> NPU (1.69×, 5.82→3.44 ms)`、异步 `ROUTE -> NPU (1.72×, 5.98→3.48 ms)`，均 `cos=1.000000 max_abs=0`、`8/8 errors=0` | 无回退 | ✅ |
+
+- **资源与宿主机单测（实测）**：
+  - 完整基准共经 `x1e-npud` 执行 `1620` 次调用，`errs=0`、`invErr=0`、`invTo` 零新增，`activeBufs=0`，基准结束与直连测试后均回落 `activeNpu=0 cbMask=0x7`，`ioreg -r -c X1ECdspUserClient -l` 仅保留常驻 `x1e-aned` 与 `x1e-npud`，无泄漏客户端；
+  - macOS Clang UBSan 复跑 `test_w8a8_tiles.c` 4/4 全通过；
+  - 已在 macOS 本地编译并 ad-hoc 签名含 `0x8000040d` 失效退出保护的新版 `build/cdsp-npu/x1e-npud`（SHA-256 `4a7f35c7e2e691a89b490285f4a375b86f9a779684f8087b8ea67ba50e05a6de`，`codesign --verify --strict` 通过）；因 `/usr/local/bin/x1e-npud`（`8e5c9cfa...`）属 `root:wheel` 需管理员口令，当前保留在 `build/cdsp-npu/x1e-npud`，后续可按需一行 `sudo install -m 755 build/cdsp-npu/x1e-npud /usr/local/bin/x1e-npud` 覆盖安装。

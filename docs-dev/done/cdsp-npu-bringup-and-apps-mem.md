@@ -1,7 +1,7 @@
 # 已毕业（主链路）：Hexagon CDSP 45 TOPS NPU 拉起、`apps_mem` 与核心算子首通
 
 > **覆盖模块**：`X1ECdspNpu` / `H11ANEIn` / `ANEDriver`、`X1EFastRpcCore`（`apps_mem`）、`libcdsprpc.dylib`、`libx1e_npu_skel.so`  
-> **未完缺陷**：`SIGKILL` `?E+` 死锁修复与 `HMX_GEMM_W8A8` 排查见 `../todo/02-cdsp-npu-sigkill-hang-and-w8a8.md`；上游 `5ccaedf..5057ceb` Live Text / Metal 分流评估见 `../todo/03-upstream-sync-5057ceb.md`。
+> **未完缺陷**：无阻塞缺陷（`SIGKILL` `?E+`、`HMX_GEMM_W8A8`、Method 8 长度校验与 `GEMM_FP16 1024³` 4 MiB VTCM 跨页故障均已于 2026-12-20 验收闭环，过程详录见 `../todo/02-cdsp-npu-sigkill-hang-and-w8a8.md`）；Live Text / Metal NPU 协同与统一 `dev` 26C60 收尾见 `../todo/03-upstream-sync-5057ceb.md`。
 
 ---
 
@@ -10,20 +10,23 @@
 - `85e6406`：从本机 Windows `DriverStore` 提取同源 4 个 Hexagon ELF 运行库，并将 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf,cdspr.jsn}` 对齐为与 `fastrpc_shell_unsigned_3` 同源的 **`CDSP.HT.2.9.c2-00033-HAMOA-1`**（消除 QuRT `0x8000054f` 版本错配，旧 `c1-00075` 保留 `.00075.bak`）。
 - `74a2e60`：在 `X1EFastRpcCore.{h,c}` 与 `X1ECdspService.{h,cpp}` / `libcdsprpc.c` 补齐反向 RPC `remotectl_open("apps_mem")` 与 `X1ECdspMethodMemMap (10)` / `MemUnmap (11)`，`libx1e_npu_skel.so` 增加 `-Wl,-z,max-page-size=0x1000`，彻底打通 `module_open(libx1e_npu_skel.so)`。
 - `a1625f6`：加固 `fSmmu` 并发锁保护、零拷贝 `outBufs` 调用前清缓存、`INIT_MMAP vaddrin=0`、`x1e_cdsp_pt_unmap_range()` 越界修复，并交叉部署新版 macOS 用户态库。
+- `909cf98` / `60fe3e8`（2026-12-20 统一 `dev` `26C60` + ABI `0x00010019`）：合入上游 `5057ceb` IPCC IRQ / `coherent=1` / `x1e-npud` / `x1e-aned` / `boot.sh`（300 s/420 s 冷启守卫）与 Metal 重入死锁修复；补齐 `apps_mem` ABI v2（`MemMap=11`/`MemUnmap=12`）、Method 8 长度校验、`W8A8` `:cm` 64×32 分块与 `x1e_vstoreu_bytes` 越界防护，以及 `GEMM_FP16 1024³` 4 MiB VTCM 页边界拆分（`hmx_mpy_deep_f16_paged`）。
 
 ---
 
-## 2. 实机基准成绩（2026-12-18 & 2026-12-19 实测）
-- **拉起耗时**：`sysctl -w debug.x1e_cdsp_pas=2`（免 `sudo`）**56 ms**（`st=11, glinkUp=1, rootPdStage=5`）；`x1e_npu_open(unsigned=1)` `30.66–45.73 ms`；`module_open` `rc=0`。
-- **硬件规格回读**：Hexagon v73 (`arch=0x73`)、`hvx_units=1024`、`vtcm_kb=8192`、`hmx_flags=0x3`、`hmx_lock_rc=0`、`dsp_mhz=1401–1402`。
-- **核心算子成绩（`invOk=1651, invErr=0, invTo=0`）**：
-  - `ECHO 1000x`：`0.155–0.169 ms`
-  - `GEMM_FP16 1024×1024×1024`：`4.15–4.48 ms`（**`479–517 GFLOPS`**, `sample_err=0.000030`）
-  - `HMX_GEMM_FP16_PREPACK 1024³`：`3.85–4.41 ms`（**`0.487–0.558 TFLOPS`**, `max_err=0.000002`）
+## 2. 实机基准成绩（2026-12-20 统一 `dev` `26C60` + ABI `0x00010019` 实测）
+- **冷启全自动拉起**：`org.x1e.cdsp-npu` + `com.x1e.npud` + `com.x1e.aned` 随 VPU 就绪自动上线（`cdsp_pas=2` 52–53 ms，`irq=1, coherent=1`）；直连 `x1e_npu_open` `25.09 ms`，经 `x1e-npud` `0.65 ms`。
+- **硬件规格回读**：Hexagon v73 (`arch=0x73`)、`hvx_units=1024`、`vtcm_kb=8192`、`hmx_flags=0x3`、`hmx_lock_rc=0`、`dsp_mhz=1401`。
+- **完整 `/usr/local/bin/x1e_npu_bench --no-leak-test` 成绩（`rc=0`, `1620` 次调用 `invErr=0, invTo` 零新增）**：
+  - `ECHO 1000x`：`0.195 ms (194.8 us/call)`
+  - `GEMM_FP16 1024×1024×1024(f=0 / f=1)`：`1.04 ms`（**`2.057 TFLOPS`**）/ `1.54 ms`（**`1.396 TFLOPS`**），`sample_err=0.000030`
+  - `HMX_GEMM_FP16_PREPACK 1024³`：`prepack=0.72 ms`, `avg=1.78 ms`（**`1.207 TFLOPS`**, `max_err=0.000002`）
   - `HMX_GEMM_UNALIGNED_BIAS_SILU 77×95×65`：`rc=0`（`max_err=0.000229`）
-  - `HMX_CONV3X3_NHWC 56×56×64→64`：`1.46–1.47 ms`（**`158 GFLOPS`**, `sample_err=0.000061`）
-  - `EXEC_GRAPH_6LAYER_CNN`：`2.83–2.87 ms`（`max_err=0.000005`）
-  - `EXEC_GRAPH_8LAYER_VTCM 512³`：`1.48–1.55 ms`（**`1.388–1.448 TFLOPS`**, `row0_err=0.000384`）
-  - `STRESS_HMX_500x 256³`：`224.6–264.0 ms`（`0.449–0.528 ms/iter`, **`fail=0`**）
-
-> **当前单测备忘**：在 `T02` 修复 `SIGKILL` `?E+` 死锁前，若仅需复测主算子请运行 `/usr/local/bin/x1e_npu_bench --no-leak-test`。
+  - `HMX_GEMM_W8A8_VERIFY 64×32×32`：`rc=0`（`max_err=0.000756`）；`HMX_GEMM_W8A8_1024`：`15.05 ms`（**`142.7 GOPS`**, `sample_err=0.014000`）
+  - `HMX_CONV3X3_NHWC 56×56×64→64`：`1.02 ms`（**`226.86 GFLOPS`**, `sample_err=0.000061`）
+  - `EXEC_GRAPH_6LAYER_CNN`：`3.16 ms`（`max_err=0.000005`）
+  - `EXEC_GRAPH_8LAYER_VTCM 512³`：`0.97 ms`（**`2.221 TFLOPS`**, `row0_err=0.000384`）
+  - `STRESS_HMX_500x 256³`：`151.37 ms`（`0.303 ms/iter`, **`fail=0`**）
+- **稳定性与真实负载**：
+  - 直连 15 s 空闲（`--idle-only`）`rc=0`；直连 `SIGKILL`（`--kill-only`）`2048.49 ms` 干净回收，无 `?E+` 或 `X1ECdspUserClient` 泄漏；Method 8 短缓冲 3/3 返回 `-3` 不崩会话；
+  - 全局 `com.x1e.aned` 实况文本 6/6 逐字节一致（热态 `1.05–1.36 s`）；正式 Metal 插件 24 层同步/异步 NPU 分流 `1.69×–1.72×`（`cos=1.000000`、`8/8 errors=0`）。

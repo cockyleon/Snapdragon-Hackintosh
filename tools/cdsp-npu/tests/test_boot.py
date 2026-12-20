@@ -44,7 +44,7 @@ class BootTest(unittest.TestCase):
         program = SCRIPT.replace('exec /usr/local/bin/x1e-npud', 'echo launched; exit 0')
         result = subprocess.run(['/bin/sh', '-c', MOCK + program, job],
                                 env={k: str(v) for k, v in env.items()},
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode == 0, success, result.stderr)
         self.assertEqual('launched' in result.stdout, success and job == NPUD)
         return [line for line in result.stderr.splitlines() if line.startswith('write ')]

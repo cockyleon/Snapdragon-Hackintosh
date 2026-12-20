@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: unified-dev-26c60-macos-verified-awaiting-linux-code-push
+status: slumber-and-npu-1024-verified-awaiting-idle-soak
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -432,3 +432,20 @@ sudo bash start.sh
 - **待 macOS 实机复验**：
   1. 多次冷启直达登录界面与桌面，不再卡 `X1EBacklight`；开机后检查 `sysctl debug.x1e_gpu_slumber_stats`（首次进入桌面前 `entries=0`，空载 >3 s 后正常 `entries>=1, wakes>=1, fail=0`）；
   2. 同步复验 `60fe3e8` 项：`boot.sh` 冷启自动拉起 CDSP + `x1e-npud` 与 `GEMM_FP16 1024³`（ABI `0x00010019`）。
+
+## 20. 2026-12-20 `9a8a522` + `60fe3e8` 冷启实机复验（GPU Slumber 开机门控、自动拉起 NPU 与 `GEMM_FP16 1024³` 全通）
+
+**结论（实测）**：部署 `9a8a522`（`26C60` 增量重链 KC `379e8e04...` + ADT `6213aea3...`）与 `60fe3e8`（`boot.sh` 300 s/420 s 超时 + ABI `0x00010019` DSP `b2615669...`）后，于 `11:59:34 CST` **一次冷启直达登录界面与桌面，未复现卡 `X1EBacklight`**；开机守卫无人工干预自动拉起 CDSP + `x1e-npud` + `x1e-aned`；完整 NPU 基准（含 `GEMM_FP16 1024³`）、实况文本 6/6、Metal 24 层同步/异步分流、Wi-Fi 自动连网、`dasd` 及 GPU/CPU 零闪烁配置全部通过。
+
+| 验收项 | 实测结果 | 状态 |
+| --- | --- | :---: |
+| 冷启直达桌面与 GPU Slumber 门控 | `kern.boottime=2026-12-20 11:59:34 CST`，未卡 `X1EBacklight`；进入桌面后 `debug.x1e_gpu_slumber_stats` 为 `mode=1 slumber=0 gx=1 entries=0 wakes=0 warm=0 cold=0 fail=0(pd=0,pu=0,ring=0,err=0)`，证实开机 `hasUserActivity` 门控有效阻断开机期提前进 Slumber（注：本轮全程有前台 GUI 动画刷新，尚未观察到桌面纯空载 >3 s 触发 `entries>=1, wakes>=1, fail=0`，待静置桌面与多次冷启补充观察） | ✅（首启通过，待静置/多次冷启观察） |
+| GPU 零闪烁 / CPU `gov=4` / Wi-Fi / `dasd` | `preempt=1`、`xring_sync=1`、`slumber=1`、`target=35`、`anim_opp=7`、`swap_opp=5`、`opp_lock=0`、`cpufreq_gov=4`、`awdl_dp_mode=0`；Wi-Fi `en0` 免开关自动连接 5 GHz（`5765 MHz`, `RSSI -63`, `576.4 Mbps`）；`PID 149 /usr/libexec/dasd` 正常运行 | ✅ |
+| `boot.sh` 冷启全自动拉起 NPU | 已安装脚本 `/usr/local/libexec/{x1e-cdsp-npu-boot.sh,x1e-npud-launch.sh}` 均核对为 `aa03ad43...`（`video_ready 300` / `npud_ready 420`）；开机 2 分钟内全自动完成 VPU `st=20 err=0 sysErr=0` → CDSP `stage=11 glinkUp=1 rootPdStage=5`、`irq=1`、`coherent=1` → `x1e-npud`（`pid=274`、`hmx=1`、`1401 MHz`、`vtcm=8192KB`）与 `x1e-aned` 上线（自启即已有 `calls=53 err=0`） | ✅ |
+| ABI `0x00010019` 与 `GEMM_FP16 1024³` | 两处 `libx1e_npu_skel.so` 均核对为 `b2615669...`；完整 `/usr/local/bin/x1e_npu_bench --no-leak-test` `rc=0`（`1620` 次调用 `errs=0`）：**`GEMM_FP16 1024³(f=0)=1.04 ms (2056.98 GFLOPS)`、`(f=1)=1.54 ms (1396.28 GFLOPS)`**、`W8A8 1024³=15.05 ms (142.7 GOPS)`、`EXEC_GRAPH_8LAYER_VTCM=0.97 ms (2.221 TFLOPS)`、`STRESS_HMX_500x fail=0`；直连 `--idle-only` `rc=0`、`--kill-only` `2048.49 ms` `rc=0`（详见 T02） | ✅ |
+| 实况文本 & Metal 24 层 NPU 分流 | 实况文本 6 行样张（`e7d28782` vs `d2771338`）**6/6 逐字节一致**（首轮 `2178.89 ms`，热态 `1055–1363 ms`，`exec_graph +25`）；原生 Metal 插件（`55652b94`）同步 24 层 `ROUTE -> NPU (1.69×)`、异步 24 层 `ROUTE -> NPU (1.72×)`，均 `cos=1.000000`、`8/8 errors=0` | ✅ |
+| macOS 侧宿主机单测与 `x1e-npud` 构建 | UBSan 下 `test_gpu_slumber`（含新增第 6、7 组）与 `test_w8a8_tiles` 全通过；实测 `tools/cdsp-npu/tests/test_boot.py` 原 `timeout=5` 在 macOS `/bin/sh` 跑 `wait_for npud_ready 420` 时超时，已放宽至 `timeout=20` 后 4/4 全通过；本地已重编并 ad-hoc 签名 `build/cdsp-npu/x1e-npud`（`4a7f35c7...`），待按需 `sudo install` 替换 `/usr/local/bin/x1e-npud` | ✅ |
+
+- **剩余收尾观测项**：
+  1. 静置桌面 > 3 s 后查 `sysctl debug.x1e_gpu_slumber_stats` 确认正常 `entries>=1, wakes>=1, fail=0`，以及再经 1–2 次冷启确认零卡 `X1EBacklight` 后即可将 T03 正式闭环归档；
+  2. 按需在终端执行 `sudo install -m 755 build/cdsp-npu/x1e-npud /usr/local/bin/x1e-npud` 部署 `0x8000040d` 失效退出加固版守护进程。
