@@ -450,12 +450,15 @@ struct CpState {
     volatile uint32_t irqSeenMask = 0;
     volatile uint64_t irqTotal = 0;
     volatile uint64_t irqFence = 0;
+    volatile uint64_t irqHang = 0;
+    volatile uint32_t lastFaultIrqStatus = 0;
     volatile uint64_t irqWaitSleeps = 0;
     volatile uint64_t irqWaitWakes = 0;
     volatile uint64_t irqWaitTimeouts = 0;
 
     // G2: Hang recovery & RO 'STAT' shared status page (M4.9 R2-1)
     bool              recoverEnabled = true;
+    uint32_t          hangStallMs = 10000u;
     volatile bool     poisoned = false;
     volatile uint32_t recoveryEpoch = 0;
     volatile uint64_t recoveries = 0;
@@ -651,6 +654,12 @@ static void gpuIrqHandler(void *)
     if (status & kIrqBitCpFence) {
         __atomic_add_fetch(&gCp.irqFence, 1ULL, __ATOMIC_RELAXED);
         updateSharedStatus();
+    }
+    if (status & kIrqBitHang) {
+        __atomic_add_fetch(&gCp.irqHang, 1ULL, __ATOMIC_RELAXED);
+    }
+    if (status & ~(kIrqBitCpFence | kIrqBitCpSw)) {
+        __atomic_store_n(&gCp.lastFaultIrqStatus, status, __ATOMIC_RELAXED);
     }
     if (status & (kIrqBitCpFence | kIrqBitHang)) {
         __atomic_add_fetch(&gCp.irqEpoch, 1u, __ATOMIC_RELEASE);
@@ -1393,6 +1402,11 @@ static bool recoverHungGpuLocked(const char *reason)
                 gCp.dualRing->reset(curSeq);
                 IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
             }
+        } else if (gCp.memptrs[0].cpu) {
+            const uint32_t curSeq = static_cast<uint32_t>(gCp.seqno);
+            gCp.memptrs[0].cpu[1] = curSeq;
+            gCp.memptrs[0].cpu[3] = curSeq;
+            __asm__ volatile("dsb sy" ::: "memory");
         }
         __atomic_add_fetch(&gCp.recoveries, 1ULL, __ATOMIC_RELAXED);
         __atomic_add_fetch(&gCp.suspends, 1ULL, __ATOMIC_RELAXED);
@@ -2156,6 +2170,12 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
         uint32_t wantRecover = 1u;
         PE_parse_boot_argn("x1e-gpu-recover", &wantRecover, sizeof(wantRecover));
         gCp.recoverEnabled = (wantRecover != 0u);
+        uint32_t hangMs = 10000u;
+        if (PE_parse_boot_argn("x1e-gpu-hang-ms", &hangMs, sizeof(hangMs))) {
+            if (hangMs > 0u && hangMs < 1000u) hangMs = 1000u;
+            if (hangMs > 30000u) hangMs = 30000u;
+        }
+        gCp.hangStallMs = hangMs;
 
         initSharedStatusPage();
         attachGpuIrq(gpuVa);
@@ -2668,11 +2688,25 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
             IODelay(5);
         }
 
+        const uint32_t startEpoch = __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE);
+        const uint64_t hangIrqBase = __atomic_load_n(&gCp.irqHang, __ATOMIC_RELAXED);
+        uint64_t lastProgFenceIrq = __atomic_load_n(&gCp.irqFence, __ATOMIC_RELAXED);
+        uint32_t lastProgDone0 = gCp.memptrs[0].cpu[1];
+        uint32_t lastProgRptr0 = gCp.memptrs[0].cpu[0];
+        uint32_t lastProgDone1 = gCp.preemptAllocated ? gCp.memptrs[1].cpu[1] : 0u;
+        uint32_t lastProgRptr1 = gCp.preemptAllocated ? gCp.memptrs[1].cpu[0] : 0u;
+        uint64_t lastProgAbs = mach_absolute_time();
+
         while (__atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE)) {
             done = readDoneForFence(target, &ringIdx);
             if (static_cast<int32_t>(done - target) >= 0)
                 return kIOReturnSuccess;
-            if (mach_absolute_time() >= deadline) {
+            if (__atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) != startEpoch) {
+                done = readDoneForFence(target, &ringIdx);
+                return (static_cast<int32_t>(done - target) >= 0) ? kIOReturnSuccess : kIOReturnTimeout;
+            }
+            const uint64_t nowAbs = mach_absolute_time();
+            if (nowAbs >= deadline) {
                 if (timeoutNs >= 100000000ULL) {
                     __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);
                     uint32_t fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
@@ -2691,7 +2725,8 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                           asleep ? 1 : 0);
                     if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                         cpLockAcquire(5u);
-                        if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
+                        if (__atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) == startEpoch &&
+                            static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
                             const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
                             const bool recOk = recoverHungGpuLocked("fence-timeout-irq");
                             if (curFsr != 0u || !recOk) {
@@ -2703,6 +2738,63 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                     }
                 }
                 return kIOReturnTimeout;
+            }
+
+            // Fast hang-recovery guard: Metal defaults to 30-60 s fence waits, which would leave
+            // WindowServer frozen on screen for half a minute when CP wedges. Reset once all rings
+            // show zero progress past the hang threshold (or earlier on SMMU fault / RBBM_HANG_DETECT).
+            const uint64_t curFenceIrq = __atomic_load_n(&gCp.irqFence, __ATOMIC_RELAXED);
+            const uint32_t curDone0 = gCp.memptrs[0].cpu[1];
+            const uint32_t curRptr0 = gCp.memptrs[0].cpu[0];
+            const uint32_t curDone1 = gCp.preemptAllocated ? gCp.memptrs[1].cpu[1] : 0u;
+            const uint32_t curRptr1 = gCp.preemptAllocated ? gCp.memptrs[1].cpu[0] : 0u;
+            if (curFenceIrq != lastProgFenceIrq || curDone0 != lastProgDone0 || curRptr0 != lastProgRptr0 ||
+                curDone1 != lastProgDone1 || curRptr1 != lastProgRptr1) {
+                lastProgFenceIrq = curFenceIrq;
+                lastProgDone0 = curDone0;
+                lastProgRptr0 = curRptr0;
+                lastProgDone1 = curDone1;
+                lastProgRptr1 = curRptr1;
+                lastProgAbs = nowAbs;
+            } else if (gCp.recoverEnabled && gCp.hangStallMs > 0u && timeoutNs >= 2000000000ULL &&
+                       !__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) &&
+                       !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE)) {
+                uint64_t stallNs = 0ULL;
+                absolutetime_to_nanoseconds(nowAbs - lastProgAbs, &stallNs);
+                const uint64_t hangIrqNow = __atomic_load_n(&gCp.irqHang, __ATOMIC_RELAXED);
+                const bool sawHangIrq = (hangIrqNow > hangIrqBase);
+                const uint32_t curFsr = (stallNs >= 500000000ULL) ? rd32(gCp.smmu, gCp.cb0Off + 0x58u) : 0u;
+                const char *fastReason = nullptr;
+                if (curFsr != 0u && stallNs >= 500000000ULL) {
+                    fastReason = "fast-smmu-fault";
+                } else if (sawHangIrq && stallNs >= 2000000000ULL) {
+                    fastReason = "fast-rbbm-hang-irq";
+                } else if (stallNs >= static_cast<uint64_t>(gCp.hangStallMs) * 1000000ULL) {
+                    fastReason = "fast-fence-stall";
+                }
+                if (fastReason) {
+                    const uint32_t faultSt = __atomic_load_n(&gCp.lastFaultIrqStatus, __ATOMIC_RELAXED);
+                    IOLog("[x1e-gpu] WaitFence(IRQ) FAST HANG (%s) stall=%llums r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x hangIrq=%llu faultIrq=%#x irq=%llu/%llu\n",
+                          fastReason, static_cast<unsigned long long>(stallNs / 1000000ULL),
+                          ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
+                          gpuRd(gCp.gpu, kRegRbbmStatus), gpuRd(gCp.gpu, kRegCpHwFault),
+                          curFsr, static_cast<unsigned long long>(hangIrqNow), faultSt,
+                          static_cast<unsigned long long>(gCp.irqTotal),
+                          static_cast<unsigned long long>(gCp.irqFence));
+                    cpLockAcquire(5u);
+                    if (__atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) == startEpoch &&
+                        static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
+                        const uint32_t lockedFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                        const bool recOk = recoverHungGpuLocked(fastReason);
+                        if (lockedFsr != 0u || !recOk) {
+                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                            updateSharedStatus();
+                        }
+                    }
+                    cpLockRelease();
+                    done = readDoneForFence(target, &ringIdx);
+                    return (static_cast<int32_t>(done - target) >= 0) ? kIOReturnSuccess : kIOReturnTimeout;
+                }
             }
 
             // Safety net against missed IRQs (50 ms). Preemption timing is now driven precisely by

@@ -30,7 +30,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | ✅ 内核项需重编 KC；音频/控制栏无需 | `X1EControlBar` 已完成 `gov=4`/CLT 适配编译并安装运行；`X1EAudio-MicNS` 与 `x1e-battery-set` 已编好待 `sudo` 一键装入；`dumike` 内核补丁（`platform-name`/`IORTC`/Wi-Fi #33/FastRPC/`0020`）待用户决定后合入 | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
+| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | 🔧 `168470ce` KC 已部署 `/boot` ESP 待复测 | 已完成 00:54 冻屏 iSC 根因定位（GPU CP 卡死+30s 超时窗口，与 `platform-name` 无关）；已合入 A1–A4（`platform-name`/`IORTC`/Wi-Fi #33/FastRPC 收口）与 GPU 抓现场/快速自愈（10s 兜底），完成 `26C60` KC (`168470ce`) 重编、`/boot` ESP 部署与双端仓库对齐，待进 macOS 实机验收 | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---

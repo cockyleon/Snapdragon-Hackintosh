@@ -852,8 +852,9 @@ static int opsOpenDir(void *, const char *path)
                 }
                 IOFree(buf, static_cast<size_t>(sz) + 1u);
             }
-            x1e_adsp_fw_close(vh);
         }
+        // Also release a successfully opened but empty or oversized registry index.
+        if (vh) x1e_adsp_fw_close(vh);
         gFrpc.opensOk++;
         return dd;
     }
@@ -1188,6 +1189,21 @@ static void reverseLoopThreadEntry(void *, wait_result_t)
     __atomic_store_n(&gFrpc.reverseThreadRunning, false, __ATOMIC_RELEASE);
 }
 
+// Release any remaining virtual descriptors (kind=1 VFS handles and kind=4
+// roMem snapshots) and dir slots when the reverse RPC loop leaves.
+static void closeSessionFiles()
+{
+    if (!gFrpc.fds) return;
+    if (gFrpc.lock) IOLockLock(gFrpc.lock);
+    for (uint32_t i = 1u; i < kMaxFds; ++i) {
+        if (gFrpc.fds[i].used) (void)opsCloseFile(nullptr, static_cast<int>(i));
+    }
+    if (gFrpc.dirs) {
+        for (uint32_t i = 1u; i < kMaxDirs; ++i) gFrpc.dirs[i].used = false;
+    }
+    if (gFrpc.lock) IOLockUnlock(gFrpc.lock);
+}
+
 static void listenerThreadEntry(void *, wait_result_t)
 {
     IOLog("[x1e-fastrpc] listener thread started\n");
@@ -1355,6 +1371,7 @@ static void listenerThreadEntry(void *, wait_result_t)
         IOSleep(10);
     }
 
+    closeSessionFiles();
     gFrpc.running = false;
     gFrpc.threadStarted = false;
     IOLog("[x1e-fastrpc] listener thread exited (reg=%d calls=%u ok=%u miss=%u wr=%u)\n",

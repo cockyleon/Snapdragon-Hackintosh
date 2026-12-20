@@ -1,0 +1,26 @@
+--- a/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -192,6 +192,23 @@
+   if (!IODTPlatformExpert::configure (provider)) {
+     return false;
+   }
++  // Board-specific DT fallback. MobileGestalt reads this root OSData for
++  // HardwarePlatform; SiriTTS compares its result without a null check.
++  // Keep any firmware-provided value, the board identity and /arm-io intact.
++  if (provider->getProperty ("platform-name") == nullptr) {
++    char boardPlatform[] = "x1e80100";
++    if (!provider->setProperty ("platform-name", boardPlatform, sizeof (boardPlatform))) {
++      IOLog ("ArmDTPlatform: platform-name unavailable\n");
++    }
++  }
++  // Backport UniXNU/ArmDTPlatform 6efa85bb: XNU IOKitInitializeTime waits up to
++  // 30 s for the "IORTC" resource when /arm-io/rtc is absent from the device tree.
++  IORegistryEntry *rtc = provider->childFromPath ("arm-io/rtc", gIODTPlane);
++  if (rtc != nullptr) {
++    rtc->release ();
++  } else {
++    publishResource ("IORTC");
++  }
+   if (platformStage == 2) {
+     platformStageReset ();
+   }

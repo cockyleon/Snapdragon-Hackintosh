@@ -1,21 +1,19 @@
 ---
 id: T02
 title: 社区精选借鉴（dumike/yoga-83ed-macos-handoff + iicto/X1EAudio-MicNS & X1EControlBar）
-status: audited-ready-to-cherry-pick
+status: deployed-pending-macos-verify
 priority: P2
 env: macos + linux
 needs_kc_rebuild: true
 needs_esp_update: true
 apfs_volumes: []
 files_touched:
-  - patches/drivers/ArmDTPlatform-z-nvram-options.patch
-  - tools/stage1-kernel/build_x1e_adt.py
+  - patches/drivers/ArmDTPlatform-zz-platform-name-iortc.patch
   - tools/stage1-kc/native-wifi/X1EWifi.cpp
   - tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp
   - tools/stage1-kc/native-wifi/X1EApple80211.cpp
   - tools/stage1-kc/native-display/X1EFastRpcStd.h
-  - patches/xnu-x1e/0020-x1e-reboot-trace-and-watchdog.patch
-  - tools/stage5-wifi/build-ath12k-objs.py
+  - tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
 updated: 2026-12-21
 ---
 
@@ -93,6 +91,36 @@ updated: 2026-12-21
 
 ---
 
-## 5. 下一步执行计划（待确认后推进）
-1. **macOS 侧即时体验（零内核改动）**：按需安装 `X1EAudio-MicNS` 到 `/Library/Audio/Plug-Ins/HAL/X1EAudio.driver` 并用 `tests/x1e_audio_probe.c` 实机验收；按需安装 `X1EControlBar`（及可选 `gov=4` 适配补丁 + `/usr/local/bin/x1e-battery-set`）。
-2. **下一次进 Linux 重编 KC 时打包合入**：`3.1`（`platform-name`）+ `3.2`（`IORTC`）+ `3.3`（Wi-Fi #33）+ `3.4`（FastRPC `opsOpenDir` + `0020` 关机诊断），一次 `build-kc-x1e.sh` 闭环验收（验收标准：`sirittsd`/`axassetsd` 零新增崩溃、`IOResourceMatched` 含 `IORTC`、`X1EWifi` 角色匹配冷启/唤醒联网正常）。
+## 5. 执行进展与 2026-12-21 00:54 冻屏取证及合入编译记录
+
+### 5.1 2026-12-21 00:54 冻屏强关机 iSC 内核日志取证（`实测` — 与 `platform-name` 缺失无关）
+- **取证日志**：Linux 侧读取 iSC 环 `build/xnu-crash-20261221-latest.log`（`seq=1218`，`2937` 行）。
+- **结论（排除 `platform-name` 嫌疑）**：
+  - `platform-name` 缺失仅导致用户态 `SiriPreferenceExtension`（最近一次 `00:44:27`，早于死机 10 分钟）/ `sirittsd` / `axassetsd` 在 `CFStringCompare(NULL)` 崩溃，不会冻死内核或桌面。
+  - **真实根因是 Adreno GPU CP 卡死 + 30 秒超时窗口过长**：
+    1. 整段数小时运行日志（`745,484` 次 GPU IRQ）中，唯独第 `2891` 行（约 `00:54:09`）发生跳变：`tot-fence` 由常年恒定的 `2` 突增至 `4`（+2 次非 fence GPU 中断，含 `RBBM_HANG_DETECT` / 故障或抢占中断）、GPU `busy` 飙至 `99%`（`OPP 11 / 1250 MHz / BW 8`）、`slp-wake` 由恒定的 `14` 骤增至 `124`（+110 次 50 ms 未完成等待切片）；
+    2. 其后 **24.02 秒**（tick `116547075362 -> 117123603610`）内，内核未 panic，CPU、Wi-Fi、蓝牙、NVMe/APFS、`git`/`zsh`/`seputil`/`scutil` 全部正常存活，但 `[x1e-gpu] perf(5s)` 与 `XnuDisplay: swap_wait` 完全停摆（桌面彻底冻屏）；
+    3. **未能及时自愈的源码根因**：`NativeAdrenoMetalV2` 传入 `kNMV2FenceWaitTimeoutNs = 30 s`（`91d38c1` 更长至 `60 s`），`X1EAdrenoCp.cpp` 仅截断至 `60 s`，且 `gpuIrqHandler()` 捕获 `kIrqBitHang (RBBM_HANG_DETECT)` 后仅清中断并唤醒等待者（等待者随即继续 50 ms 切片睡满 30 秒），用户在约 `24 s`（距触发 `recoverHungGpuLocked()` 差 ~6 s）时强行重启。
+
+### 5.2 本轮已合入代码与 `26C60` KC 重编部署记录（2026-12-21 01:18，`实测` 离线校验 + ESP 部署 PASS，待 macOS 实测）
+1. **A1 + A2（`patches/drivers/ArmDTPlatform-zz-platform-name-iortc.patch`）**：
+   - 在 `ArmDTPlatform::configure()` 根设备树补齐 `platform-name = "x1e80100"`（保留已有值不覆盖）并当无 `arm-io/rtc` 时 `publishResource("IORTC")`。已验证基于 `$DVM` 干净源码顺序打齐 4 份 `ArmDTPlatform-*.patch` 零冲突。
+2. **A3（`X1EWifi.cpp` / `X1EWifiAwdl.cpp` / `X1EApple80211.cpp`）**：
+   - 改按 `IO80211InterfaceRole="Infrastructure"` / `IO80211VirtualInterfaceRole="AirLink"` + `metaCast("X1EEthernet")` 匹配，消除插 USB 网卡致接口名漂移风险；`kScanTypeCached` 空缓存时直接返回，避免冷启退化为阻塞全信道扫描。
+3. **A4（`X1EFastRpcStd.h`）**：
+   - `opsOpenDir()` 将 `if (vh) x1e_adsp_fw_close(vh)` 移出尺寸判断块，修复空/超大 `json.lst` 泄漏 Data 卷 vnode；新增 `closeSessionFiles()` 于 `listenerThreadEntry()` 退出收尾释放未显式关闭的 `kind=1` VFS / `kind=4` `roMem` 与 `dirs[]`。
+4. **GPU 快速卡死检测与自愈（`X1EAdrenoCp.cpp`）**：
+   - `gpuIrqHandler()` 原子统计 `irqHang`（`kIrqBitHang`）与 `lastFaultIrqStatus`；
+   - `x1eGpuWaitFence()` 监测双环 `done`/`rptr` 与 `irqFence` 进展，全环零进展时按梯度快速触发 `recoverHungGpuLocked()`（SMMU CB0 fault `>= 0.5 s`、`RBBM_HANG_DETECT` IRQ `>= 2.0 s`、无硬件报错兜底默认 `10.0 s`，可用 `x1e-gpu-hang-ms=<ms>` 调整或 `0` 关闭），并加 `recoveryEpoch` 校验防多线程并发重复复位，单环分支亦补齐 `memptrs[0].cpu[1] = curSeq` 推进。
+5. **重编产物与离线校验（`X1E_KC_PROFILE=26C60`，全绿，`config/unixnu.toml` 保持 `405/1023 B` 不动）**：
+   - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`kern.uuid=e8697a6e-f0db-3b5b-8404-59e58bfa82b4`，`verify_26c60.py` 全绿），SHA-256 `168470ceb03562f9c6c239ee98effe2050b39bb856dc930ea5c9980a5d4ef27d`；
+   - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `4c85758e9dd27f140fab487771d03593acf60162908fd65b15e39a1102c26688`；
+   - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+   - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+   - 二进制特征串全命中：`ArmDTPlatform: platform-name unavailable`、`IORTC`、`IO80211InterfaceRole`、`IO80211VirtualInterfaceRole`、`WaitFence(IRQ) FAST HANG`、`fast-rbbm-hang-irq`、`fast-fence-stall`、`x1e-gpu-hang-ms`；
+   - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`405/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_gpu_slumber` & `test_sleep_board_power`。
+
+### 5.3 进 macOS 后验收清单
+1. **平台与 Siri（A1 + A2）**：核对 `ioreg -p IODeviceTree -d 1 -l | grep platform-name`（应为 `"x1e80100"`）、`ioreg -l -w0 -p IOService -n IOResources | grep IOResourceMatched` 含 `"IORTC"`；打开「系统设置 → Siri」不闪退，观察 `~/Library/Logs/DiagnosticReports/` 无新增 `sirittsd` / `axassetsd` / `SiriPreferenceExtension` 崩溃；
+2. **Wi-Fi 与 FastRPC（A3 + A4）**：验证冷启自动连网、深睡唤醒自动重连与 AWDL 正常挂载，传感器 `debug.x1e_fastrpc_status` 保持 `st=5 run=1 err=0`；
+3. **GPU 与用户态项**：正常日用观察 GPU 稳定性（若偶发卡死，确认 0.5–10 s 内自动软复位恢复并记录 `WaitFence(IRQ) FAST HANG` 故障寄存器）；按需在 macOS 终端安装已编好的 `X1EAudio-MicNS` / `x1e-battery-set` / `x1e-vt-encoderd`。
