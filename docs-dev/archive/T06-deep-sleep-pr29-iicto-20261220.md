@@ -571,6 +571,20 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   - **全外设与 NPU 醒后全绿**：DPU/eDP D3 `1/1`、Board GDSC `1/1 (coll=0x3ff03 rest=0x3ff00 to=0)`、NVMe/USB/BT/Audio 全部 `1/1`（USB `c0(gctl=0x101005,p2=0x102400,p3=0xb081402)` 正常恢复）、GPU Slumber `2/2`、`x1e_npu_bench --w8a8-small` `HMX_GEMM_W8A8_VERIFY 64x32x32 rc=0 max_err=0.000756`。
 - **闭环结论**：`T06`（PR #29 原生深度睡眠移植 + 固化 ESP + 醒后 Wi-Fi 秒级自动重连）**功能验收已全部达标**，随时可合并 `exp/deep-sleep-pr29` 回 `dev` 并归档闭环。
 
+### 3.20 `3fd40792` 固化版 18 分 14 秒纯离电合盖深睡实测（2026-12-20 23:54 – 2026-12-21 00:14，实测 PASS）
+- **睡前基线（`23:54:47`，拔掉 65W 快充后约 20 s 采样，`实测`）**：
+  - `Battery Power`、`79%`、`AppleRawCurrentCapacity=6046 / 7626 mAh`、`Voltage=8143 mV`（换算真实 EC 电量 `6046 × 8.143 ≈ 49,233 mWh` / `49.23 Wh`，按 `DesignCapacity × V = 70.00 Wh` 标定）、电池温度 `30.83 °C`、`apss(c=1, ms=19998)`、`pdc(wakes lid=0 / qtmr=1, slices=1)`。
+- **真实深睡与开盖唤醒（`23:55:28 -> 00:13:44`，`实测` PASS）**：
+  - `pmset -g log`：`Clamshell Sleep Using Batt (Charge:79%) 1096 secs` → `Wake due to x1e.lid/User Using BATT (Charge:77%)`，**`WakeTime: 0.203 sec`**（203 ms 开盖瞬亮）；
+  - `machdep.x1e_sleep`：`count=2 aborts=0 last_reason=lid(3) last_ms=1093554 (18m13.55s) ok=38 pd=4/38/0/0/0(0) err=0(0) rpmh=0x42/flushed(11/11)`；
+  - **`smem_now`**：`apss` 由 `(c=1, ms=19998)` 增至 **`(c=38, ms=1112357)`**（增量 `Δc=37` 次、`Δms=1,092,359 ms`），**APSS 整簇硬件真实断电占比 = `99.89%`**；
+  - **`pdc`**：`wakes(lid=1, spmi=0, qtmr=37)`、`qtmr(slices=37)`（36 轮完整 30 s QTMR 切片 + Lid PDC 138 唤醒，零误醒零报错）；
+  - **醒后 Wi-Fi 免手点自动重连**：`21 ms` 退 MHI M3，`debug.x1e_wifi_a80211_log` 显示 `1321.392 post_wake -> 1322.875 join request -> 1323.164 en0 link UP`（**`1.772 s` 全自动连回 `648.5 Mbps`**）；
+  - **跨长睡时钟精度与热力学**：`sntp time.apple.com` 偏差仅 **`-0.004808 s`**（**-4.8 ms**）；机身冷却至 **`41 °C / 0 RPM`**（风扇停转），电池降温 **`30.83 °C -> 30.42 °C`（`-0.41 °C`）**；CDSP NPU（`W8A8 rc=0`）与全部外设零回归。
+- **纯离电电量读数与分析（`实测` + `推断`）**：
+  - `00:14:05` 未插电采样：`77%`、`5967 / 7776 mAh`、`Voltage=7986 mV`（真实 EC 电量 `5967 × 7.986 ≈ 47,652 mWh` / `47.65 Wh`），全程 `19m18s`（含睡前 41 s + 醒后 21 s 约 `62 s` 亮屏）表观掉电 **`79 mAh` / `1,580 mWh`（`-2%`）**；
+  - 表观均值高于上游 `~0.6–0.8 W`，主要两项混杂因素（`推断`）：① 睡前采样仅在拔掉 65W 快充 **20 s 后**抓取，表面虚电压（`8143 mV -> 7986 mV`，降 `-157 mV`）回落会导致 EC 电量计在静置前 10–15 分钟自校准扣减约 `1–1.5%`（佐证：电池反而降温 `-0.41 °C`、SoC 降至 `41 °C / 0 RPM`）；② 本机常驻 `x1e-npud` 使 `cdsp(c=10, ms=1234)` 睡眠期间未递增，若后续整晚/≥2 小时离电长睡（拔电静置 ≥10 分钟后再合盖）功耗仍偏高，可重点对比停用/睡眠 CDSP 前后的纯深睡瓦数。
+
 ---
 
 ## 4. 关联生态小工具（待补充仓库地址）
