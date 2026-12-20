@@ -52,23 +52,32 @@ updated: 2026-12-20
 
 PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严禁直接整文件覆盖**（建议先在 Linux 独立分支/worktree 合并验证，完整备份 `/boot/EFI/UniXNU` 后再上机）：
 
-1. **XNU 补丁序列冲突**：
-   - `dev` 已有早期 `0038-x1e-s2idle-system-sleep.patch`、`0043-x1e-enable-nullfs.patch`、`0044-x1e-dev-no-assertions.patch`；
-   - PR #29 引入 `0045-x1e-deep-sleep-psci-rpmh-pdc.patch`（7,134 行），须先确认其与 `0038` 是替代关系还是增量关系，避免与 `0038` / `T05` 的 `mockfs` 补丁撞号或重复打补丁（需完整重编 XNU 内核）。
-2. **GPU GMU Slumber（`X1EAdrenoCp.cpp` / `X1EAdrenoGmu.cpp`）**：
-   - 必须完整保留 `dev` `9a8a522` 的开机 `hasUserActivity` 门控、`ensureGxMmioReady()` 与“严禁 GX 带电复位 CM3”修复，防止回归 11:41 卡 `X1EBacklight` 死锁；同时保留 `preempt=1` / `xring_sync=1` 零闪烁配置。
-3. **Wi-Fi（`X1EWifi.cpp` + `Ath12kWifi-x1e-m3-sleep.patch`）**：
-   - 必须保留 `dev` 已毕业的开机 `ENETDOWN` 修复（`34df2c3`）、定向快连（`66c2676`）、802.1X 企业网（`85e6406`/`217223b`）与 `awdl_dp_mode=0`（`4f9a05c`）。
-4. **NVMe（`X1ENVMeBlock.cpp`）**：
-   - 必须严守 **480 KiB klog 日志环** + 双 Bank NVMe NVRAM（`+960..+1023`）边界，防止 PR #29 恢复上游 512 KiB 日志环覆盖本机 NVRAM。
-5. **EC / 电池 / 音频 / 蓝牙 / USB / 摄像头 / CDSP NPU**：
-   - 保留 `dev` 的 `X1EBattery` 充电上限、EC 风扇 I2C5 自愈、GPIO 71 合盖防误触、`X1EBluetooth` BT 5.0 扩展广播、CDSP `apps_mem` ABI v2 + IPCC IRQ + `coherent=1`；
-   - 额外留意 PR #29 在睡眠前/醒后是否影响 CDSP PAS / `x1e-npud` 会话（需实机测一次“合盖深睡 → 开盖唤醒 → `x1e-ane-stat` / `x1e_npu_bench`”回归）。
-6. **BIOS 与启动参数检查**：
+1. **XNU 补丁序列冲突（已精确比对）**：
+   - PR #29 的 `0045-x1e-deep-sleep-psci-rpmh-pdc.patch`（7,134 行）建立在**上游版** `0038-x1e-s2idle-system-sleep.patch` + `0044-x1e-mockfs-small-typenum.patch` 之上；
+   - 本地 `dev` 的 `0038` 含早期 S2Idle `stage/flags` 调试改动（与上游不同）；合入 PR #29 时须**先将 `0038` 恢复为上游 `f3b09b6` 版本**，并将 PR #29 补丁顺延编号为 **`0046-x1e-deep-sleep-psci-rpmh-pdc.patch`**（排在 `0043 nullfs`、`0044 dev-no-assertions`、`0045 mockfs` 之后），完整重编 XNU 内核。
+2. **精确 17 个双端重叠文件清单（`upstream/main..dev` ∩ `f3b09b6..5828986`，须逐文件人工/三方合并，严禁覆盖）**：
+   - 配置与补丁表：`config/unixnu.toml`、`patches/xnu-x1e/series`
+   - GPU（**保 `9a8a522` 开机 `hasUserActivity` 门控 / `ensureGxMmioReady()` / 严禁 GX 带电复位 CM3 + `preempt=1`/`xring_sync=1`**）：`X1EAdrenoCp.cpp`、`X1EAdrenoGmu.cpp`、`X1EAdrenoGmu.h`、`X1EAdrenoService.cpp`
+   - Wi-Fi（**保开机 `ENETDOWN` 修复 / 定向快连 / 802.1X / `awdl_dp_mode=0`**，并核查新增 `patches/drivers/Ath12kWifi-x1e-m3-sleep.patch` 与本地 `Ath12kWifi-*.patch` 的字母序打补丁兼容性）：`X1EWifi.cpp`
+   - NVMe（**死守 480 KiB klog + 双 Bank NVRAM `+960..+1023`，严禁退回 512 KiB**）：`X1ENVMeBlock.cpp`
+   - 显示 / EC / 电池 / 共享：`X1EFastRpcStd.h`、`X1EGopDisplay.cpp`、`X1EPlatformShared.h`、`X1EYogaEC.h`（保 EC 风扇 I2C5 自愈、GPIO 71 合盖、电池上限）
+   - 其余外设：`X1EAudioEngine.h`、`X1EBluetooth.cpp`（保 BT 5.0 扩展广播）、`SnapI2CHID.cpp`、`SnapI2CHID/bus.cpp`、`X1EUsbXhci.cpp`（保 Hub 唤醒）
+3. **CDSP NPU 睡醒联动核查**：
+   - 保留 `dev` 的 CDSP `apps_mem` ABI v2 + IPCC IRQ + `coherent=1`；PR #29 未改 `native-cdsp/`，上机实测须重点验证“合盖深睡 → 开盖唤醒 → `x1e-ane-stat` / `x1e_npu_bench --w8a8-small`”是否仍正常（不丢 GLINK/User PD）。
+4. **BIOS 与启动参数检查**：
    - 上游注明测试时 BIOS 设为 `Flip to Boot = Disabled`；
    - `config/unixnu.toml` 新增 `x1e-sleep=1 x1e-gpu-slumber=1` 后须确保总长度仍远低于 **1023 字节**上限（当前 ~340 B，裕量充足）。
 
 ---
 
-## 3. 关联生态小工具（待补充仓库地址）
+## 3. Linux 侧分阶段试合与安全验证步骤
+1. **切独立分支 + 备份 ESP**：先在 `T05` 合入后的 `dev` 上新建分支 `exp/deep-sleep-pr29`（不要直接覆盖稳态 `dev`）；部署前完整备份 `/boot/EFI/UniXNU` 至 `build/esp-backup/pre-pr29-*`。
+2. **离线全套回归**：完成 XNU + KC 重编，跑通 PR #29 新增单测 `test_sleep_board_power.cpp` 与 `dev` 既有全套 GPU/Wi-Fi/NVMe/NVRAM/BT/HID/CDSP 宿主机 ASan/UBSan 单测、`verify_26c60.py` 与 `verify_stage1.py`。
+3. **两步上机验收（安全渐进）**：
+   - **第一步（`x1e-sleep=0` 零回归验收）**：确认冷启直达桌面（零卡 `X1EBacklight`）、GPU Slumber `pmset displaysleepnow` 仍 `fail=0`、Wi-Fi 自动秒连、NVRAM 完整、CDSP NPU + 实况文本正常；
+   - **第二步（开启 `x1e-sleep=1 x1e-gpu-slumber=1` 实测深睡）**：先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；若发生黑屏/卡死，按红线第一时间强关机进 Linux 拉取 `/dev/nvme0n1p8` iSC 日志并一键回滚备份的 ESP。
+
+---
+
+## 4. 关联生态小工具（待补充仓库地址）
 - 用户提及 PR #29 作者 `iicto` 另开源了一款类似本机 `X1EHud` / `x1e-ane-stat` 的状态监控小工具；因本机直连 GitHub HTTPS 超时且 PR #29 刚发布搜索引擎尚未收录，待用户提供仓库名或 SSH 地址后拉取评估。

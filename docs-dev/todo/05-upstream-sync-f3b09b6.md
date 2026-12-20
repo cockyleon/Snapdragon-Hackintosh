@@ -48,7 +48,28 @@ updated: 2026-12-20
 
 ---
 
-## 2. 建议执行顺序（下次 Linux 构建窗口）
-1. 在 Linux 侧精选合入 `6ba03ad`（#21 / #22 / #23 + 单测；若一并重编 XNU 本体则同步加 `0045-x1e-mockfs-small-typenum.patch`）；
-2. 跑通 `test_hid_lock_order`、`test_trackpad`（ASan/UBSan）与 `verify_26c60.py`；
-3. 部署 `/boot` 后在 macOS 回归 6 路 SMMU（音频/摄像头/CDSP/FastRPC/USB/VPU）、触控板/键盘及 `lsvfs` 耗时。
+## 2. 建议执行顺序（Linux 侧实操清单）
+
+> **推荐顺序**：`T05`（`6ba03ad` + PR #26）是 `T06`（PR #29）的前置基线，建议**先完成 `T05` 并提交至 `dev`，再基于它开分支试合 `T06`**。
+
+1. **拉取同步（SSH）**：
+   ```bash
+   cd ~/Snapdragon-Hackintosh
+   git fetch origin dev && git merge --ff-only origin/dev
+   git fetch git@github.com:sqlsec/Snapdragon-Hackintosh.git \
+     main:refs/remotes/upstream/main \
+     refs/pull/26/head:refs/remotes/upstream/pr/26 \
+     refs/pull/29/head:refs/remotes/upstream/pr/29 \
+     refs/pull/30/head:refs/remotes/upstream/pr/30
+   ```
+2. **精准合入 `6ba03ad` + PR #26**：
+   - `6ba03ad` 中与 `dev` 存在交集的驱动文件仅 **5 个**（其余文件均零冲突）：
+     - `patches/xnu-x1e/series`（将上游 `0044-x1e-mockfs-small-typenum.patch` 改名为 **`0045-x1e-mockfs-small-typenum.patch`**，接在本地 `0043-x1e-enable-nullfs.patch` 与 `0044-x1e-dev-no-assertions.patch` 后）
+     - `tools/stage1-kc/native-display/X1EFastRpcStd.h`（仅 1 行 `0x78 -> 0x68`）
+     - `tools/stage1-kc/native-input/SnapI2CHID.cpp`、`SnapI2CHID/bus.cpp`、`SnapI2CHID/publish.cpp`（合入 O(1) `ReportQueue.h` 与锁保护，保留 `dev` 合盖/睡眠回调）
+     - `tools/stage1-kc/native-usb/X1EUsbXhci.cpp`（仅 2 行 `0x78 -> 0x68`，保留 `dev` 扩展坞/Hub 唤醒修复）
+   - PR #26（`74ed690`）：`tools/check-bootargs-len.py`、`tools/test_check_bootargs_len.py`、`tools/deploy-esp.sh`（启动参数 `<= 1023 B` 强制门禁，零冲突）。
+3. **离线验证与部署**：
+   - 若一并合入 `0045-x1e-mockfs-small-typenum.patch` 需重编 XNU 内核本体（若想先走 `KC_ONLY=1` 可暂跳过 `0045`）；
+   - 跑通 `test_hid_lock_order`、`test_trackpad`、`test_check_bootargs_len.py`、`verify_26c60.py` 与 `verify_stage1.py`；
+   - 备份 `/boot/EFI/UniXNU` 后部署，进 macOS 复核 6 路 SMMU（音频/摄像头/CDSP/FastRPC/USB/VPU）、触控板/键盘及 `lsvfs` 耗时。
