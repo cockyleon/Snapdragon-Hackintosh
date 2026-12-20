@@ -153,7 +153,7 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
 - **故障现象与回环复现（`实测`）**：
   - 当前运行 `fe9d493c` KC（`exp/deep-sleep-pr29` `da944a7`，`x1e-sleep=0`，电池供电 `79% / 7792 mV`），默认输出/输入设备均为 `Yoga Slim 7x Audio`（48 kHz、未静音、音量 48%–79%），播放音频时物理扬声器完全无声。
   - `python3 tools/perf-suite/audio_route_check.py` **FAIL（`RC=1`）**：3 轮 997/1399/997 Hz 探针均出现 `writes=50..54`、`reads=51..54`、`nonzero_periods=39..45`，但 DMIC 回采信噪比仅 `ratio=0.6 / 1.11 / 1.04`（`detected=false`）。
-  - 在线关闭运行态 CPUIdle（`sysctl -w machdep.x1e_cpuidle_level=0` 后复测 `audio_route_check.py`）仍 **FAIL**（`ratio=0.86 / 1.1 / 0.67`，随后已恢复 `level=1`）。
+  - 在线关闭运行态 CPUIdle（`sysctl -w machdep.x1e_cpuidle_level=0` 后复测 `audio_route_check.py`）仍 **FAIL**（`ratio=0.86 / 1.1 / 0.67`）；随后在 `cpuidle_level=0` 下执行内核直发 750 Hz 音调（`sudo sysctl -w debug.x1e_audio_ctrl=1`，完全绕过 CoreAudio 与 `X1EAudio.driver` HAL）同样**物理无声**（`wr=11555/11487`、`pcmNZ=9106`、`bsw=34/34`、`periodErr=0`、`diag` 保持锁存 `5020000/5020000/5020000/5020000`），**100% 排除 CoreAudio / HAL 故障**。
 - **逐级链路排障与核心硬件异常（`实测`）**：
   - **功放上游链路全部正常**：播放 1 s 1 kHz 满幅正弦波（`afplay`）时抓取 `debug.x1e_audio_status`，确认 CoreAudio → `X1EAudio.driver`（`hal=1`）→ `outRing` → `submitPlayPeriod()` → `gEng.dmaVa`（`pcmNZ` 实增 `+101`）→ GLINK `x1e_ar_write` → ADSP `WRITE_DONE`（`wr` 递增、`periodErr=0`）全通；`prm=0x1fff(st=0x0)`、`rail=0x7`（`machdep.x1e_rpmh_tcs` 见 `t2c0:?(0x40504)=0x1`）、`swr0/2` 各枚举 2 颗 WSA8845（`rdTimeouts=0/0`、`bsw=26/26`）、同 SMMU CB 70 上的 DMIC 采集正常（`mic(ok=1, rd=10004/9952, pk=9020, mn=100)`）；睡眠路径均未触发（`sleep_ok=0`、`rails_off=0`）。
   - **4 颗 WSA8845 功放全部锁存硬件故障码（关键异常）**：
