@@ -41,8 +41,10 @@
 
 ---
 
-## 5. XNU `nullfs` 与 `test_x1e_s2idle.sh` macOS 兼容
-- **关键提交**：`9de101a`、`126e16d`、`96b8969`、`a75de84`
+## 5. XNU `nullfs`、`0045 mockfs`、6 路 SMMU `0x68` 与构建门禁
+- **关键提交**：`9de101a`、`126e16d`、`96b8969`、`a75de84`、`be43233`
 - **实测结论**：
-  - `patches/xnu-x1e/0043-x1e-enable-nullfs.patch` 编入内核，`lsvfs` 确认 `nullfs` 注册上线；
+  - `patches/xnu-x1e/0043-x1e-enable-nullfs.patch` 与 `0045-x1e-mockfs-small-typenum.patch`（上游 `6ba03ad` #24）编入内核，`vfs.generic.maxtypenum` 降至 **`29`**，`lsvfs` 耗时 **`0.006 s`** 且含 `nullfs`/`mockfs`；
+  - 合入上游 `6ba03ad` #21/#22/#23：6 路驱动（Audio / Camera / CDSP / FastRPC / USB xHCI / VPU33）SMMU GR0 失效偏移统一修正为 `0x68`（`TLBIALLNSNH`），`SnapI2CHID` 升级 O(1) `SnapHIDReportQueue` 与 PTP 兼容（Camera 开流 103 帧零丢帧、HID 单测全绿）；
+  - 合入 PR #26 `tools/check-bootargs-len.py` 并接入 `deploy-esp.sh` 强制校验 `unixnu.toml <= 1023 B`（当前 `405 / 1023 B`）；
   - `test_x1e_s2idle.c` 补 `#ifndef __unused`、`test_x1e_s2idle.sh` 在 Darwin 自动切换 UBSan-only，macOS 本机直接运行 `plain` 与 `sanitizers` #1–#28 全绿。

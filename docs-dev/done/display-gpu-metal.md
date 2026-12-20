@@ -5,16 +5,17 @@
 
 ---
 
-## 1. GPU DCVS、GMU Slumber 与抢占稳定性
-- **关键提交**：`c2f02f6`、`f8bad14`、`6b61047`、`c8a446a`、`b785c48`
+## 1. GPU DCVS、GMU Slumber、DPU/eDP D3 与抢占稳定性
+- **关键提交**：`c2f02f6`、`f8bad14`、`6b61047`、`c8a446a`、`b785c48`、`8cc560d`、`f368745`、`14362b0`
 - **已落地机制**：
-  - `GpuPtArena<8192>` 堆分配 O(1) 物理地址哈希表，轻载 `BoMap` 降至 `58–77 us`；
+  - `GpuPtArena<8192>` 堆分配 O(1) 物理地址哈希表与 `pagePhys`（释放 64 KiB KC `__DATA` 静态 BSS，配合 `kc_build_x1e.py` Best-Fit 空洞分配）；轻载 `BoMap` 降至 `58–77 us`；
   - 4 档平滑 DCVS 阶梯 + 拆分 `ddr_bw_floor`（活跃保带宽，空载/息屏放行 GMU Slumber）；
-  - 修复 `x1eGmuPowerDownToSlumber()` 断电顺序（先 `PREPARE_SLUMBER (33)` 再清 `OOB_GPU_SET`，等 CM3 WFI / RSCC / `GX_GDSCR` 再复位 CM3），拆分 `kBusySkip` 并补冷重载重试；
-  - **2026-12-20 开机卡 `X1EBacklight` / Slumber 唤醒死锁根治**：新增 `hasUserActivity` 门控禁止首笔用户态 GPU 提交前提前进 Slumber；`OOB GPU_SET` 后强制放行 `kGmuAhbFenceCtrl = 0` 并轮询确认 `RBBM_STATUS != 0`；严禁在 `GX_GDSCR=ON` 时直接复位 GMU CM3（避免 `PwrI` / `HFI[CORE_FW_START] TIMEOUT` 死循环），CP 初始化失败先尝试原位 `RBBM_SW_RESET` 再干净下电 GX 后冷重试；
+  - 修复 `x1eGmuPowerDownToSlumber()` 断电顺序与 `hasUserActivity` 冷启门控，严禁在 `GX_GDSCR=ON` 时直接复位 GMU CM3；
+  - **深度睡眠与息屏稳定性三修加固（2026-12-20）**：① `hfiSendAndWaitAck()` 正确跳过 GMU 3-dword ACK 尾随 `0x0` 填充字并加索引/迭代保护，`hfiLock` 消除 DCVS 投票与 Slumber 进/醒并发竞态；② `ensureGxMmioReady()` 对冷上电空闲 GX（`RBBM=0, AO=0`）增加 `CP_SCRATCH_REG2` 可逆回读校验，消除 10 ms 假超时误拆 GX；③ `readAlwaysOnRawLocked()` 增 64 次上限并暴露无锁 `lock=%u` 诊断字段，根治单核持 `gCp.lock` 死循环致 `WindowServer` 卡死；④ `X1EGpuSlumberPolicy.h` 为息屏态增加 `500 ms` 防抖窗口（彻底消除锁屏动画 3 秒 28 次通断电抖动）；
+  - 接入 PR #29 DPU `INTF@0x39000` 暂停/恢复与 `X1EEdpLink.h` eDP DPCD D3/D0 链路重训（`5400M x4`）；
   - 吸收上游 Issue #15：`TimeoutDead` 复位 Ring 0，仅在 `SMMU CB0_FSR != 0` 或恢复失败时递增 `gCp.faults`，根治 `NativeMetal` `StaleGeneration` 锁死 `WindowServer`；
-  - 日常默认固化零闪烁静音档：`preempt=1`、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`（`preempt=3` 已定位为 Ring 1 Level-1 抢占切换/缓存失效导致 Electron 闪烁，已正式淘汰为非默认；按需可通过菜单栏 `X1EHud.app` 免密切换 5 档）。
-- **实测结论**：`9a8a522` 实机冷启直达桌面零卡 `X1EBacklight`（开机阶段 `entries=0`）；`pmset displaysleepnow` 息屏唤醒实测 `debug.x1e_gpu_slumber_stats` `entries=3 wakes=3 warm=3 cold=0 fail=0(pd=0,pu=0,ring=0,err=0)`（`max_wake_us=4858`）；Geekbench 7 Metal ~19k–21k 零 GPU reset。
+  - 日常默认固化零闪烁静音档：`preempt=1`、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`（按需可通过菜单栏 `X1EHud.app` 免密切换 5 档）。
+- **实测结论**：`3fd40792` 冷启直达桌面零卡 `X1EBacklight`、Slumber 热唤醒 `4.19–4.61 ms`（`fail=0`），连续 5 轮 `pmset displaysleepnow` 与 13 轮强制 Slumber 压测及多轮 `pd_mode=4` 整簇断电深睡中 DPU/eDP D3 100% 零错（`ls=77.77.01`）、`WindowServer` 稳定零卡死；Geekbench 7 Metal ~19k–21k 零 GPU reset。
 
 ---
 
@@ -34,11 +35,8 @@
   - 恢复并修复 `tools/macos/dynamic_island.py`（改用 `/bin/cp -RP` 绕过 macOS 27.3 `SF_RESTRICTED`，`test_dynamic_island.py` 6/6 PASS）；
   - 合并 4-module `kc-x1e.macho.trustcache`（`d752344c...`，同时兼容原版与补丁版 `MenuBarAgent`）；
   - 实测隐藏空闲黑色胶囊正常。
-- **2026-12-20 恢复原版灵动岛 + 上游 `335271f` 紧凑菜单栏（离线写盘校验通过，待进 macOS 目视实测）**：
-  - 合入上游 `335271f`（`tools/macos/compact_menubar.py` + `test_compact_menubar.py`，`tools/macos` 11/11 PASS）；
-  - 严格按 APFS 单卷串行规则读写挂载 `vol=0` System 卷：
-    - 还原原版 `MenuBarAgent`（`0:0 755`，`16,057,024` B，SHA-256 `b0e2bce2aae482499172e7ee46261b22a021ff7fb4c39db9bd6acd06dda7b22f`）与 `CodeResources`（`0:0 644`，`747` B，SHA-256 `54c07b4c0c0587dc53fa4b37dec98526993eb4eae392938164f42157b4e90378`）；
-    - 备份原版 `SystemAppearance.bundle/Contents/Resources/Assets.car`（SHA-256 `7f9889e7bca7e153a2f8661ec7d2b6dc9a752717472bd0d6ab3e835b65cdea2e`）至 Linux 侧 `build/compact-menubar/original/Assets.car`；
-    - 以 `compact_menubar.py`（BOM block `#1238`，`1927 -> 1848 B`，文件大小保持 `3,386,040` B 不变）生成并写入紧凑菜单栏 `Assets.car`（`0:0 644`，SHA-256 `84b77ba368a7a31ac42005f5b69cd66df9ed46d139f973c0e79ebf0e3d8c4aa3`，35 pt 菜单栏 + 85% 灵动岛）；
-    - `sync && umount && blockdev --flushbufs` 后只读重挂 `vol=0` 逐字节 `cmp` 与 SHA-256 校验全部一致。
+- **2026-12-20 恢复原版灵动岛 + 上游 `335271f` 35 pt 紧凑菜单栏 + PR #30 `X1ERoundedCorners`（macOS 实机验收 PASS）**：
+  - 合入上游 `335271f`（`tools/macos/compact_menubar.py` + `test_compact_menubar.py`，修复 macOS `/var -> /private/var` 软链路径后 `tools/macos` 11/11 PASS）；
+  - 严格按 APFS 单卷串行规则在 `vol=0` 还原原版 `MenuBarAgent`（`b0e2bce2...`）并部署紧凑菜单栏 `Assets.car`（`84b77ba3...`）；macOS 实测 `NSScreen.main` 顶部菜单栏精确为 **`topInset=35.0 pt`**（原 `45 pt`），原版灵动岛运行正常；
+  - 合入社区 PR #30（`tools/macos/rounded-corners`）：`test_geometry.swift` 15/15 PASS，已签名安装 `/Applications/X1ERoundedCorners.app`，实测四角 OLED 圆角遮罩生效且全屏截屏无黑边（`sharingType = .none`）；
   - **回退备份**：原版 `MenuBarAgent` 在 `build/dynamic-island/orig-backup/`，原版 `Assets.car` 在 `build/compact-menubar/original/Assets.car`，原 trustcache 在 `build/efi-old-backups/kc-x1e.macho.trustcache.bak-20261219-pre-island`。

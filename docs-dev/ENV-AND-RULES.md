@@ -15,7 +15,7 @@
    - **正确做法**：严格单卷串行操作——挂载 1 个卷 → 写入并校验 SHA-256 → `sync && umount` → `blockdev --flushbufs /dev/nvme0n1p4` → 再挂载另一卷。
 3. **DarwinBoot 启动参数硬上限**：
    - `DarwinBoot.c` 中 `CommandLine[1024]` 上限为 **1023 字节**，超长直接 `EFI_BAD_BUFFER_SIZE` 拒绝启动。
-   - 当前 `config/unixnu.toml` 单条 `macOS 27` 启动项长度约 `340 / 1023` 字节；日常稳态开关已内置为各原生 kext 默认值（保留 boot-arg 覆盖）。
+   - 当前 `config/unixnu.toml` 单条 `macOS 27` 启动项长度约 `405 / 1023` 字节（已固化 `x1e-sleep=1 x1e-gpu-slumber=1`；由 `tools/check-bootargs-len.py` 在部署前强制门禁校验）；日常稳态开关已内置为各原生 kext 默认值（保留 boot-arg 覆盖）。
 4. **隐私与洁净室规范**：
    - 严禁提交 `config/machine.env`、序列号、UUID、密码、密钥、私网 IP、个人路径或 Apple/厂商专有二进制。
    - 结论严格标注 `实测` / `上游文档` / `推断`。

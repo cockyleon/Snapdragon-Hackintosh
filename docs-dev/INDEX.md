@@ -1,8 +1,8 @@
 # Snapdragon-Hackintosh (`dev`) 任务看板与多 Agent 协作入口
 
-> **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `27.3.0`）  
-> **当前分支**：`cockyleon/Snapdragon-Hackintosh` `dev`  
-> **上游参考**：`sqlsec/Snapdragon-Hackintosh` `main`（已合入至 `5057ceb` 全量闭环；上游最新 `f3b09b6`，增量 3 提交见 `T05`）  
+> **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `27.3.0` / KC `3fd40792`）  
+> **当前分支**：`cockyleon/Snapdragon-Hackintosh` `dev`（已合并 `exp/deep-sleep-pr29`，固化 `x1e-sleep=1 x1e-gpu-slumber=1`，`unixnu.toml` `405/1023 B`）  
+> **上游参考**：`sqlsec/Snapdragon-Hackintosh` `main`（已合入至 `f3b09b6` 精选 + 社区 PR #26 / #29 / #30 全量闭环）  
 > **最后更新**：2026-12-20
 
 本目录将所有**待办、长线暂缓、已完成模块与历史归档**按“一任务一文件”拆分，便于多 Agent 并行读取、独立认领和按任务回写，无需加载数百 KB 的单文件历史日志。
@@ -26,12 +26,10 @@
 
 ## 二、活跃待办（`docs-dev/todo/`）
 
-> **日用稳态无阻塞项**：原 `T02`（NPU 全算子）与 `T03`（上游 `5057ceb` 统一 `26C60` KC / GPU Slumber / NPU 全栈）已于 2026-12-20 全部实机闭环并归档至 `docs-dev/archive/`。当前新重点为评估移植上游 PR #29 深度睡眠（`T06`）与合入上游 `6ba03ad` 硬件修复（`T05`）。
+> **日用稳态全面毕业（无 P1 阻塞项）**：`T05`（上游 `6ba03ad` / `335271f` / PR #26 / PR #30）与 `T06`（上游 PR #29 原生深度睡眠 `PSCI_SYSTEM_SUSPEND` + RPMh + PDC + Wi-Fi 醒后自动重连 + WSA8845 2S 自愈 + CDSP 登录后静默守卫）已于 2026-12-20 合并回 `dev` 并全量实机闭环归档至 `docs-dev/archive/`。当前 `todo/` 仅保留 1 项可选升级任务。
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P1** | `T06` | 上游 PR #29（`iicto` 原生深度睡眠 `PSCI_SYSTEM_SUSPEND` + RPMh + PDC）移植评估 | Linux → macOS | ✅ `3fd40792` KC + `x1e-sleep=1` 已固化且实机全通（待合回 `dev` 闭环） | **原生深度睡眠 + `x1e-sleep=1` 固化 + 醒后 Wi-Fi 秒级自动重连已全部实机验收通过**（分支 `exp/deep-sleep-pr29`，KC `3fd40792` / `969a42f`，`unixnu.toml` `405/1023 B`）：① 冷启默认即 `enable=1 pd=4 rpmh=0x42 pdc=3`，GPU Slumber（`4.22 ms`）、4 功放（`5000000`）、NPU、Wi-Fi、NVRAM/EAN 零回归；② 此前 8m21s 离电合盖实测 `99.90%` APSS 整簇断电 + `17` 轮 QTMR + `0.214 s` Lid PDC 秒醒 + `-0.033 s` 时钟精度；③ 本轮免手点实测 `pd_mode=4` 深睡唤醒（`apss=19998/20021 ms` = `99.89%`），`x1e_a80211_post_wake()` 成功发出 `link_down + power_changed`，**Wi-Fi 在 `3.33 s` 内全自动重连并获 IPv4**，CDSP NPU（`W8A8 rc=0`）与全外设 `1/1` 全绿。下一步：合并 `exp/deep-sleep-pr29` 回 `dev` 并归档闭环 `T06` | [06-deep-sleep-pr29-iicto.md](todo/06-deep-sleep-pr29-iicto.md) |
-| **P2** | `T05` | 上游 `sqlsec/main` 新提交（`5057ceb..f3b09b6`）及社区 PR 精选合入 | Linux → macOS | ✅ 已随 `T06` 实机通过 | **macOS 实机验收通过**（基于 `fe9d493c` KC）：`0045 mockfs`（`maxtypenum=29`、`lsvfs 0.006 s`）、6 路 SMMU `0x68`、`SnapI2CHID` 队列与 PTP、35 pt 紧凑菜单栏（`topInset=35.0`）+ 原版 `MenuBarAgent`、PR #26 门禁及 PR #30 `X1ERoundedCorners`（已安装 `/Applications/X1ERoundedCorners.app` 并实机运行通过）全绿；修复 `test_compact_menubar.py` macOS 软链路径后 `tools/macos` 11/11 PASS | [05-upstream-sync-f3b09b6.md](todo/05-upstream-sync-f3b09b6.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---
@@ -41,7 +39,6 @@
 | 优先级 | 任务 ID | 任务名称 | 暂缓原因 | 任务文档 |
 | :---: | :--- | :--- | :--- | :--- |
 | **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游处于实验性独立构建（已通三口冷启/CL0/XDomain/雷电网桥 3.189 Gbps），代码尚未合入公开仓库或日用 KC，待开源后第一时间评估 | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
-| **P3** | `B01` | 早期 S2Idle 阶段 2–4 深度睡眠（已转 `T06`） | 阶段 1 已通，阶段 2 卡死于 `WillSleep`；现已转向评估上游 PR #29 完整方案（见 `T06`） | [01-s2idle-stage2-4-sleep.md](backlog/01-s2idle-stage2-4-sleep.md) |
 | **P3** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo） | 需防重置同口活动 USB 3.0；日常可用纯 C-to-HDMI/DP（`mux=2`）绕过 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |
 | **P4** | `B05` | 802.1X 企业网定向快切耗时补测与杂项清理 | 最低优先级；802.1X 主功能已通，待偶遇企业网环境顺手补测即可 | [05-wifi-8021x-fast-switch-retest.md](backlog/05-wifi-8021x-fast-switch-retest.md) |
@@ -51,17 +48,20 @@
 ## 四、已完成 / 已毕业模块（`docs-dev/done/`）
 
 - **[SUMMARY.md](done/SUMMARY.md)**：全部已毕业子系统一页速查表（日用稳态开关 + 回归核对命令）
-- **[display-gpu-metal.md](done/display-gpu-metal.md)**：90 Hz 显示、GPU DCVS / Slumber / 抢占恢复、Metal 前端、Live Photo / XR10 修复、26C60 灵动岛空闲隐藏
-- **[cpu-thermal-ec-power.md](done/cpu-thermal-ec-power.md)**：CPU `schedutil (gov=4)`、EC 风扇 I2C5 自愈、自动亮度/原彩、合盖息屏防误触、电池健康 / 充电上限 / `AppleSMC type-0/1`
-- **[wifi-bt-airdrop.md](done/wifi-bt-airdrop.md)**：Wi-Fi 开机自动连 / 802.1X 企业网 / 定向快连 / 醒后保活、AWDL、蓝牙 `BCM_4355` + BT 5.0 扩展广播 / `0xFDD0`
-- **[usb-camera-storage-nvram-icloud.md](done/usb-camera-storage-nvram-icloud.md)**：USB 扩展坞 / `RTL8153` 千兆有线网卡、内置摄像头 `X1ECamera` + `'usb '` CMIO、双 Bank NVMe NVRAM 跨重启持久化、iCloud / `FairPlayIOKit` / `X1EEAN`、`nullfs`、`test_x1e_s2idle.sh` macOS 兼容
-- **[cdsp-npu-bringup-and-apps-mem.md](done/cdsp-npu-bringup-and-apps-mem.md)**：Hexagon CDSP 全栈（冷启自动拉起、`irq=1/coherent=1`、`apps_mem` ABI v2、ABI `0x00010019` `2.057 TFLOPS` FP16 / `2.221 TFLOPS` 8 层 VTCM / `142.7 GOPS` W8A8、实况文本 6/6 与 Metal 24 层 1.69–1.72× 分流、`SIGKILL` & 15 s 空闲）
+- **[display-gpu-metal.md](done/display-gpu-metal.md)**：90 Hz 显示、GPU DCVS / Slumber 三修加固 / 抢占恢复、DPU 暂停 + eDP D3/D0、Metal 前端、Live Photo / XR10、35 pt 紧凑菜单栏 + 原版灵动岛 + `X1ERoundedCorners`
+- **[cpu-thermal-ec-power.md](done/cpu-thermal-ec-power.md)**：CPU `schedutil (gov=4)`、EC 风扇 I2C5 自愈、自动亮度/原彩、合盖防误触、电池健康 / 充电上限 / `AppleSMC type-0/1`、**PR #29 原生深度睡眠（99.90% APSS 整簇断电 / 0.214 s 秒醒）**、**WSA8845 2S UVLO + PA FSM 自愈**
+- **[wifi-bt-airdrop.md](done/wifi-bt-airdrop.md)**：Wi-Fi 开机自动连 / 802.1X 企业网 / 定向快连 / **深睡 MHI M3 + 醒后 3.33 s 全自动重连**、AWDL、蓝牙 `BCM_4355` + BT 5.0 扩展广播 / `0xFDD0`
+- **[usb-camera-storage-nvram-icloud.md](done/usb-camera-storage-nvram-icloud.md)**：USB 扩展坞 / `RTL8153` 千兆网卡、内置摄像头 `X1ECamera` + `'usb '` CMIO、双 Bank NVMe NVRAM、iCloud / `FairPlayIOKit` / `X1EEAN`、`nullfs` + `0045 mockfs`、6 路 SMMU `0x68`、`SnapI2CHID` 队列/PTP、`check-bootargs-len.py` 门禁
+- **[cdsp-npu-bringup-and-apps-mem.md](done/cdsp-npu-bringup-and-apps-mem.md)**：Hexagon CDSP 全栈（登录后 VPU 静默门禁自启、`irq=1/coherent=1`、SMMU `0x68`、`apps_mem` ABI v2、ABI `0x00010019` `2.057 TFLOPS` FP16 / `2.221 TFLOPS` 8 层 VTCM / `142.7 GOPS` W8A8、实况文本 6/6 与 Metal 24 层 1.69–1.72× 分流、跨 `pd_mode=4` 整簇断电存活）
 
 ---
 
 ## 五、通用参考与历史归档
 
 - **[ENV-AND-RULES.md](ENV-AND-RULES.md)**：双端环境备忘、硬性红线（APFS 单卷规则、DarwinBoot 1023 B 限制、SSH 拉上游、macOS UBSan、iSC 日志拉取）
+- **[archive/T06-deep-sleep-pr29-iicto-20261220.md](archive/T06-deep-sleep-pr29-iicto-20261220.md)**：已闭环归档 — PR #29 原生深度睡眠移植、GPU Slumber/WSA8845/PAN/GWDT/浅栈保护/CDSP 登录后守卫/Wi-Fi 醒后自动重连与 `3fd40792` 固化实机全过程记录
+- **[archive/T05-upstream-sync-f3b09b6-20261220.md](archive/T05-upstream-sync-f3b09b6-20261220.md)**：已闭环归档 — 上游 `6ba03ad`（6 路 SMMU `0x68` / `SnapI2CHID` / `0045 mockfs`）、`335271f`（35 pt 菜单栏）、PR #26 门禁与 PR #30 `X1ERoundedCorners` 精选合入实机验收记录
+- **[archive/B01-s2idle-stage2-4-sleep-superseded-20261220.md](archive/B01-s2idle-stage2-4-sleep-superseded-20261220.md)**：已取代归档 — 早期 S2Idle 阶段 2–4 调研记录（已被 `T06` PR #29 原生深度睡眠完整取代）
 - **[archive/T02-cdsp-npu-sigkill-w8a8-fp16-20261220.md](archive/T02-cdsp-npu-sigkill-w8a8-fp16-20261220.md)**：已闭环归档 — NPU `SIGKILL` `?E+`、W8A8、Method 8 校验与 `GEMM_FP16 1024³` 4 MiB VTCM 跨页修复全过程记录
 - **[archive/T03-upstream-sync-5057ceb-20261220.md](archive/T03-upstream-sync-5057ceb-20261220.md)**：已闭环归档 — 上游 `5057ceb` 统一 `26C60` KC 合并、Metal 重入死锁修复（含 [补丁](archive/T03-metal-npu-reentry.patch) 与 [回归程序](archive/T03-metal-npu-regression.m)）、GPU Slumber 唤醒死锁根治全过程记录
 - **[archive/VERIFY-DEV-20261215-1219.md](archive/VERIFY-DEV-20261215-1219.md)**：2026-12-15 至 2026-12-19 完整 36 章原始验收日志归档（只读历史参考）

@@ -12,6 +12,10 @@
   2. **停用/重启 supplicant 触发 `lx_rt.c:249` 停机**：新增 `patches/drivers/Ath12kWifi-control-toplevel.patch` 引入 `LX_WQ_TOPLEVEL`，隔离 `control_work` 嵌套调用 `cancel_work_sync()`。
   3. **醒后 Wi-Fi 断联 + 20 秒卡死**：`X1EApple80211.cpp` `case kPower` 对 `on && gPower && state != OFF` 做幂等短路（保留现有连接不重走 `clear_connection()`）；`build-ath12k-objs.py` 新增 `patch_reg_nonblocking_chan_list()`（W16）消除 `ath12k_regd_update_chan_list_work()` 在单执行器下的 20 秒同步阻塞死锁。
   4. **定向频点快连**：`patches/drivers/Ath12kWifi-fast-join-scan.patch` 新增堆分配 32×16 持久 `ssid_freq_cache`、三级扫网状态机（缓存频点 → 40 个非 6 GHz 信道 → 全频段）与 `8000 ms` 控制 RPC 超时；5 GHz 开机连网实测 **`0.354 s`**，`BusyUI: FALSE`。
+  5. **深度睡眠 MHI M3 / PCIe4 ASPM 与醒后秒级自动重连**（`c534c38`、`ba31f56`、`5c9ba72`、`969a42f`）：
+     - 精炼 `patches/drivers/Ath12kWifi-x1e-m3-sleep.patch` 叠加于 `802.1X + fast-join` 之上（睡眠期进 MHI M3 + PCIe4 ASPM L1/L1SS，绝不拉低 `PERST#`）；
+     - `X1EWifi.cpp` 引入独立原子标志 `gWifiIrqMasked` 与 `gWifiSuspended` 解耦，唤醒时先清 `gWifiIrqMasked=0` 并恢复 DWC iMSI `0x820..0x82C=0`，彻底根治醒后首条 MSI 触发 `0x82C=0xffffffff` 永久锁死；
+     - `X1EApple80211.cpp` 新增 `x1e_a80211_post_wake()`（清理残留关联/扫描/AWDL 节流态并补发 `post_link_down(true, 1)` + `kEvPowerChanged`），且 `setPowerState(kOn)` 先发 `en0` `post_wake` 再拉起 `awdl0`，根治长睡早醒 `airportd` 误判 `WiFiOff (82)` 退避 481 s 不重连；`3fd40792` 实测跨 `pd_mode=4` APSS 整簇断电后 **`32 ms` 退 M3、`3.33 s` 全自动重连并获 IPv4**（`imsi_mask=0`）。
 
 ---
 

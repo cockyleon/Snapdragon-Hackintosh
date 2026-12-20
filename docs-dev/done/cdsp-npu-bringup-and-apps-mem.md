@@ -1,7 +1,7 @@
 # 已毕业（主链路）：Hexagon CDSP 45 TOPS NPU 拉起、`apps_mem` 与核心算子首通
 
 > **覆盖模块**：`X1ECdspNpu` / `H11ANEIn` / `ANEDriver`、`X1EFastRpcCore`（`apps_mem`）、`libcdsprpc.dylib`、`libx1e_npu_skel.so`  
-> **未完缺陷**：无阻塞缺陷（`SIGKILL` `?E+`、`HMX_GEMM_W8A8`、Method 8 长度校验、`GEMM_FP16 1024³` 4 MiB VTCM 跨页故障、Live Text 6/6 与 Metal 24 层分流均已于 2026-12-20 验收闭环，过程归档见 `../archive/T02-cdsp-npu-sigkill-w8a8-fp16-20261220.md` 与 `../archive/T03-upstream-sync-5057ceb-20261220.md`）；后续上游 `6ba03ad` SMMU `0x68` 修正见 `../todo/05-upstream-sync-f3b09b6.md`。
+> **未完缺陷**：无阻塞缺陷（`SIGKILL` `?E+`、`HMX_GEMM_W8A8`、Method 8 长度校验、`GEMM_FP16 1024³` 4 MiB VTCM 跨页故障、Live Text 6/6、Metal 24 层分流、SMMU `0x68` 修正、登录后 VPU 静默门禁与跨 `pd_mode=4` 深睡存活均已于 2026-12-20 验收闭环，过程归档见 `../archive/T02-cdsp-npu-sigkill-w8a8-fp16-20261220.md`、`../archive/T03-upstream-sync-5057ceb-20261220.md`、`../archive/T05-upstream-sync-f3b09b6-20261220.md` 与 `../archive/T06-deep-sleep-pr29-iicto-20261220.md`）。
 
 ---
 
@@ -10,7 +10,8 @@
 - `85e6406`：从本机 Windows `DriverStore` 提取同源 4 个 Hexagon ELF 运行库，并将 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/{qccdsp8380.mbn,cdsp_dtbs.elf,cdspr.jsn}` 对齐为与 `fastrpc_shell_unsigned_3` 同源的 **`CDSP.HT.2.9.c2-00033-HAMOA-1`**（消除 QuRT `0x8000054f` 版本错配，旧 `c1-00075` 保留 `.00075.bak`）。
 - `74a2e60`：在 `X1EFastRpcCore.{h,c}` 与 `X1ECdspService.{h,cpp}` / `libcdsprpc.c` 补齐反向 RPC `remotectl_open("apps_mem")` 与 `X1ECdspMethodMemMap (10)` / `MemUnmap (11)`，`libx1e_npu_skel.so` 增加 `-Wl,-z,max-page-size=0x1000`，彻底打通 `module_open(libx1e_npu_skel.so)`。
 - `a1625f6`：加固 `fSmmu` 并发锁保护、零拷贝 `outBufs` 调用前清缓存、`INIT_MMAP vaddrin=0`、`x1e_cdsp_pt_unmap_range()` 越界修复，并交叉部署新版 macOS 用户态库。
-- `909cf98` / `60fe3e8`（2026-12-20 统一 `dev` `26C60` + ABI `0x00010019`）：合入上游 `5057ceb` IPCC IRQ / `coherent=1` / `x1e-npud` / `x1e-aned` / `boot.sh`（300 s/420 s 冷启守卫）与 Metal 重入死锁修复；补齐 `apps_mem` ABI v2（`MemMap=11`/`MemUnmap=12`）、Method 8 长度校验、`W8A8` `:cm` 64×32 分块与 `x1e_vstoreu_bytes` 越界防护，以及 `GEMM_FP16 1024³` 4 MiB VTCM 页边界拆分（`hmx_mpy_deep_f16_paged`）。
+- `909cf98` / `60fe3e8`（2026-12-20 统一 `dev` `26C60` + ABI `0x00010019`）：合入上游 `5057ceb` IPCC IRQ / `coherent=1` / `x1e-npud` / `x1e-aned` / `boot.sh` 与 Metal 重入死锁修复；补齐 `apps_mem` ABI v2（`MemMap=11`/`MemUnmap=12`）、Method 8 长度校验、`W8A8` `:cm` 64×32 分块与 `x1e_vstoreu_bytes` 越界防护，以及 `GEMM_FP16 1024³` 4 MiB VTCM 页边界拆分（`hmx_mpy_deep_f16_paged`）。
+- `be43233` / `8ac4f1c`（2026-12-20 SMMU `0x68` + 登录后 VPU 静默门禁 + 跨深睡验证）：合入上游 `6ba03ad` `X1ECdspSmmu.h` 全局 TLB 失效 `0x78 -> 0x68`；加固 `tools/cdsp-npu/boot.sh`（等待真实桌面登录 → `sleep 45` → 要求 `debug.x1e_vpu_status` 连续 10 s 零变化再拉起 `cdsp_pas=2`，根治登录界面停留 45–60 s 解锁后与 VPU33 4K 会话撞车硬重启，单测 6/6 PASS）；实机验收跨 `pd_mode=4` 8 分 21 秒 APSS 整簇断电后 `x1e-npud`、`GLINK` 与 `HMX_GEMM_W8A8_VERIFY` 100% 存活零错误。
 
 ---
 

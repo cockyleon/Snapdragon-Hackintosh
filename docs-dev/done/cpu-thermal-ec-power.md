@@ -47,3 +47,25 @@
   - `system_profiler SPPowerDataType`：`Condition: Normal`、`Maximum Capacity: 94%`、`Cycle Count: 64`；
   - `sudo sysctl -w debug.x1e_batt_limit=100`（或 `80`）可实时切换充电上限；
   - `IOServiceOpen(type=0/1)` 均返回 `kr=0x0`、`type=2` 返回 `0xe00002c7`，`thermalmonitord` 开机后 `type=0` 被拒刷屏彻底消失。
+
+---
+
+## 6. 原生深度睡眠（PR #29：`PSCI_SYSTEM_SUSPEND` + RPMh DRV2 + PDC / QTMR）
+- **关键提交**：`c534c38`、`90d8045`、`efed29c`、`b28714a`、`969a42f`（完整排查与阶梯实测归档见 [T06-deep-sleep-pr29-iicto-20261220.md](../archive/T06-deep-sleep-pr29-iicto-20261220.md)）
+- **已落地机制**：
+  - 移植上游 PR #29（`0046-x1e-deep-sleep-psci-rpmh-pdc.patch` + `ArmCpu-x1e-deep-sleep.patch` + `X1EBoardPower.h` + `X1EPowerContract.h` + `X1EEdpLink.h` + `x1e_nvme_pm_policy.h`），接入全驱动 `IOPower` 树（DPU 停扫描 + eDP D3/D0、GPU Slumber、GCC 18 组 GDSC 门控、NVMe PS4 + ASPM L1/L1SS、USB DWC3、Wi-Fi MHI M3、BT、Audio、HID）；
+  - 本机实测补齐四项关键内核/跳板加固：① `_x1e_psci_pd_resume` 恢复 `AMAIR_EL1` 与 `FEAT_PAN`（`msr PAN, #1`，消除 `pd_mode=1` `pcb.c:507` Panic）；② 对调 SBSA GWDT 控制帧 `0x1C840000` 与刷新帧 `0x1C850000` 基址（核对本机 Linux DT，使 45 s WS0 / 90 s WS1 真实生效）；③ `pd_mode=4` 失败回退收口为纯 Retention s2idle；④ `_x1e_psci_pd_suspend` 栈 `dc cvac` 循环加 `at s1e1r + PAR_EL1` 合法性保护，根治 `pd_mode=2` 次核浅栈踩保护页 Data Abort；
+  - `config/unixnu.toml` 已固化 `x1e-sleep=1 x1e-gpu-slumber=1`（保留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，总长 **`405 / 1023 B`**，KC `3fd40792`）；BIOS `Flip to Boot` 确认为 `Disabled`。
+- **实测结论（2026-12-20 实机全通）**：
+  - 阶梯开盖实测 `pd_mode=0 → 1 → 2 (111/111) → 3 (ss3=99/0, 221/221) → 4 (apss=19998/20029 ms)` 全绿零错；
+  - **8 分 21.6 秒真实离电合盖深睡（`23:02:23 -> 23:10:46`）**：SMEM 实证 `apss` 整簇断电 **`501,125 / 501,629 ms`（`99.90%`）**、跑通 **17 轮 30 s QTMR 切片**（跨 45 s GWDT 零复位零误醒）、Lid PDC 138 硬中断 **`WakeTime = 0.214 s`**、跨长睡 NTP 误差仅 **`-0.033 s`**（19.2 → 24 MHz 补偿精准）；
+  - 固化 `3fd40792` 冷启默认即 `enable=1 pd=4 rpmh=0x42 pdc=3`，免手点 20 s 深睡 `apss=19998/20021 ms (99.89%)`，Wi-Fi 3.33 s 自动重连、CDSP NPU 与全外设零回归。
+
+---
+
+## 7. 扬声器 WSA8845 2S 供电 UVLO 与 PA FSM 自愈
+- **关键提交**：`8cc560d`、`f368745`
+- **已解决根因**：
+  - 4 颗 WSA8845 功放在离电低电压下触发 `PA_FSM_ERR0 (0x3438)=0x02` 锁存无声（跨 macOS / Omarchy Linux 复现），根因为驱动硬编码 1S 默认表且 `VPHX_SYS_EN_STATUS (0x3501)` 在 Yoga Slim 7x 实测为 `0x03`；
+  - 在 `X1EAudioEngine.h` 以 `((supplyCfg & 0x03u) >= 2u)` 命中 `CONFIG_2S` 供电/UVLO/低电 OCP 屏蔽与 `ANA_WO_CTL_0 |= 0xC0`，新增 `resetWsa884xPaFsm()`（`0x3431` bit 4 脉冲）与 `recoverWsa884xPa()`（8 ms 校验并核对 `PA_FSM_STA0 != 0x20`）。
+- **实测结论**：冷启与跨深睡播放 4 颗功放稳定拉起（`PA_FSM_STA=0x2f`、`paStatus0=0xb0`、`diag=5000000`、`vphx=3/3/3/3`），`audio_route_check.py` 回采通过，且可从开机锁存 `5020000` 自动恢复至 `50000b0 -> 5000000`。
