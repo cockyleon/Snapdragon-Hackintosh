@@ -149,6 +149,28 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
 - **下次如复现的强取证动作**：
   - 强关机后**先选 Omarchy Linux 启动**，立刻执行 `sudo bash ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh build/xnu-crash-$(date +%Y%m%d-%H%M%S).log` 拉取 iSC 环最后内核日志再定因。
 
+### 3.4 扬声器无声音输出排查记录（2026-12-20 15:12–15:38，实测 + 代码审计）
+- **故障现象与回环复现（`实测`）**：
+  - 当前运行 `fe9d493c` KC（`exp/deep-sleep-pr29` `da944a7`，`x1e-sleep=0`，电池供电 `79% / 7792 mV`），默认输出/输入设备均为 `Yoga Slim 7x Audio`（48 kHz、未静音、音量 48%–79%），播放音频时物理扬声器完全无声。
+  - `python3 tools/perf-suite/audio_route_check.py` **FAIL（`RC=1`）**：3 轮 997/1399/997 Hz 探针均出现 `writes=50..54`、`reads=51..54`、`nonzero_periods=39..45`，但 DMIC 回采信噪比仅 `ratio=0.6 / 1.11 / 1.04`（`detected=false`）。
+  - 在线关闭运行态 CPUIdle（`sysctl -w machdep.x1e_cpuidle_level=0` 后复测 `audio_route_check.py`）仍 **FAIL**（`ratio=0.86 / 1.1 / 0.67`，随后已恢复 `level=1`）。
+- **逐级链路排障与核心硬件异常（`实测`）**：
+  - **功放上游链路全部正常**：播放 1 s 1 kHz 满幅正弦波（`afplay`）时抓取 `debug.x1e_audio_status`，确认 CoreAudio → `X1EAudio.driver`（`hal=1`）→ `outRing` → `submitPlayPeriod()` → `gEng.dmaVa`（`pcmNZ` 实增 `+101`）→ GLINK `x1e_ar_write` → ADSP `WRITE_DONE`（`wr` 递增、`periodErr=0`）全通；`prm=0x1fff(st=0x0)`、`rail=0x7`（`machdep.x1e_rpmh_tcs` 见 `t2c0:?(0x40504)=0x1`）、`swr0/2` 各枚举 2 颗 WSA8845（`rdTimeouts=0/0`、`bsw=26/26`）、同 SMMU CB 70 上的 DMIC 采集正常（`mic(ok=1, rd=10004/9952, pk=9020, mn=100)`）；睡眠路径均未触发（`sleep_ok=0`、`rails_off=0`）。
+  - **4 颗 WSA8845 功放全部锁存硬件故障码（关键异常）**：
+    - 本次开机 `15:09:28` 自检（`/var/log/x1e-audio-init.log` 第 54 行，500 ms 静音）：`amp=80000108/80000208/80000108/80000208`，**`diag=5000000/5000000/5000000/5000000`**（`err0(0x3438)=0x00`）。
+    - 开机后每次播放（`spkHw=1`，`enableSpeakersHardware()` 写 `PA_FSM_EN=1` 后 5 ms 采样）：
+      - `amp=8020010f/8020020f/8020010f/8020020f`（`DP1_EN=1`、`PA_FSM_EN(0x3430)=1`、`PDM_WD_CTL(0x348B)=1`、**`PA_FSM_STA(0x3435)=0x20`**）；
+      - **`diag=5020000/5020000/5020000/5020000`**（`otp=5` WSA8845、**`err0(0x3438)=0x02`**、`err1(0x3439)=0x00`、**`paStatus0(0x3076)=0x00`** — PA 输出级未拉起）。
+    - 历史日志核对：`/var/log/x1e-audio-init.log` 全部 54 次开机中，旧 KC 阶段已有 6 次（第 13、14、18、21［仅第 3 颗 `5020000`］、29、30 行）在开机自检即出现 `err0=0x02`，证明 `0x3438 bit 1` 为明确功放故障标志而非正常状态位。
+- **代码差异审计与嫌疑排序（`实测` + `推断`）**：
+  - `实测`：自 `T03` 闭环（`c67cd04`）至当前 `fe9d493c` KC 仅含 `be43233`（T05）与 `c534c38`（T06）；`tools/stage1-kc/native-audio/` 仅两处运行期路径变更（`X1EAudioEngine.h:850` SMMU `0x78 -> 0x68` 与 `setWsaRailsPower()` 加 `X1ERpmhLockGuard`），`X1EAudio.driver`（12-14）与 `qcadsp8380.mbn`（12-14）均未变；其他 5 路 SMMU 驱动无 SID 冲突。
+  - **嫌疑 1（首要，`推断`）— WSA8845 `PA_FSM_ERR0 (0x3438)=0x02` 锁存且驱动无自愈复位**：`enableSpeakersHardware()` 仅写 `PA_FSM_EN=1`/`PDM_WD_CTL=1`，不清除 `0x3438` 也不拉低/恢复 LPI GPIO 12/13（`sd-n`）或重跑 `initWsa884xChip()`；一旦首次播放因 `0046` 默认开启运行态 CPUIdle（~1.3–1.4 万次/秒 `PSCI_CPU_SUSPEND`）导致 SoundWire/PDM 时序抖动或电池瞬态保护触发 `err0=0x02`，即使随后在线降级 `machdep.x1e_cpuidle_level=0` 也无法解除已锁存的硬件故障态。
+  - **嫌疑 2（次要，`推断`）— `be43233`（6 路 SMMU `0x68`）或 `0046` 早启 PSCI `OSI` 在 `VPU33`/`CDSP` 初始化后的隐性影响**：需通过下方 A/B 隔离确认。
+- **下一步最小隔离验证（待执行）**：
+  1. 绕过 CoreAudio/HAL 测内核直发 750 Hz 音调并观察 `diag`：`sudo sysctl -w debug.x1e_audio_ctrl=1`（同时查看 `sysctl -b debug.x1e_audio_status | tr -d '\0'`）。
+  2. 重启清掉功放锁存态后，**立刻**先跑 `sysctl -w machdep.x1e_cpuidle_level=0` 再跑 `python3 tools/perf-suite/audio_route_check.py`（核对是否与 `0046` CPUIdle 相关，并看开机直测时 `diag` 是否仍跳变 `5000000 -> 5020000`）。
+  3. 若干净重启且 `cpuidle_level=0` 下依然 `diag=5020000` 无声，可回滚 `build/esp-backup/UniXNU-20261220-143704` 做 `c67cd04` vs `fe9d493c` A/B 对照，并在 `X1EAudioEngine.h` 考虑补充 `0x3438` 故障检测与 `PA_FSM` / `sd-n` 自愈逻辑。
+
 ---
 
 ## 4. 关联生态小工具（待补充仓库地址）
