@@ -412,9 +412,27 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
     - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
     - `config/unixnu.toml`：`375/1023 B`，SHA-256 `9ffbdea34743758605dc2d9ff8c3ae14b4f030c85dfb8269eb8cf2de2588bbbd`；
     - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_sleep_board_power`、`0046` 补丁 hunk 零差异校验。
-  - **下一步回 macOS 复测**：
+  - **下一步回 macOS 复测（已先补齐 `§3.13` 两处代码审查高危修复再实测）**：
     1. 直接复测 `pd_mode=1 / rpmh_mask=0x42 / max_s=20` 开盖 `pmset sleepnow`，确认顺利唤醒且 `machdep.x1e_sleep` 中 `pd=1/<pd_ok>/>0`；
-    2. 依次推进 `pd_mode=2`（全 12 核簇级 PowerDown）→ `pd_mode=3`（系统级 `0x4200c354`）→ `pd_mode=4`（原生 `PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND`，若再遇异常立刻按 F12 进 Omarchy Linux 抓 iSC 环）。
+    2. 依次推进 `pd_mode=2`（全 12 核簇级 PowerDown）→ `pd_mode=3`（系统级 `0x4200c354`）→ `pd_mode=4`（原生 `PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND`，若再遇异常务必在 UniXNU 8 s 菜单内进 Omarchy Linux 抓 iSC 环）。
+
+### 3.13 代码审查两处高危精准修复与 26C60 KC 重编（2026-12-20 21:44–21:56，离线验证通过待实测）
+- **背景**：对 `90d8045` 睡眠链路做全面红队代码审查（对照本机 Linux DT 与 `seq=166` iSC 环），检出两处高危缺陷并按最小改动原则合入 [0046-x1e-deep-sleep-psci-rpmh-pdc.patch](../../patches/xnu-x1e/0046-x1e-deep-sleep-psci-rpmh-pdc.patch)（不引入冗余重构，保留 `90d8045` 全部 `PAN` + `AMAIR_EL1` 修复）：
+  1. **SBSA GWDT 控制帧与刷新帧基址对调（`实测` DT 核实）**：
+     - 本机 Linux 设备树 `/sys/firmware/devicetree/base/soc@0/watchdog@1c840000`（`compatible="arm,sbsa-gwdt"`）实测 `reg = <0x1c840000 0x1000>, <0x1c850000 0x1000>`，按 ARM SBSA 绑定 `reg[0]` 为 Control Frame（WCS/WOR）、`reg[1]` 为 Refresh Frame（WRR）；上游 `0038` 起两宏写反，导致 `x1e_gwdt_ping()` 误写 `WCS=1` 启用看门狗且 `45 s WOR` 与唤醒关闭均写到刷新帧未生效；
+     - **修复**：在 `osfmk/arm64/x1e_s2idle.c` 将 `X1E_GWDT_CTRL_PHYS` 修正为 `0x1C840000ULL`、`X1E_GWDT_REFRESH_PHYS` 修正为 `0x1C850000ULL`（同步修正头部注释）。注意：修复后 45 s WS0 / 90 s WS1 硬复位守卫将首次真实生效。
+  2. **`pd_mode=4` 原生深睡失败回退收口为纯 Retention**：
+     - 原代码中 `x1e_s2idle_enter_native_deep()` 返回 `X1E_WAKE_NONE` 后，因 `x1e_sleep_pd_mode` 仍为 `4`，执行流会跌入未经实机验证的旧手工 `CPU_OFF` + 跳板 `SYSTEM_SUSPEND` 分支；且若跳过旧分支进入 `x1e_s2idle_loop()`，`x1e_pd_pick_boot_state(4, ...)` 仍会返回 `X1E_PSCI_PD_SYS_SUSPEND`；
+     - **修复**：在 `x1e_s2idle_enter()` 记录 `native_deep_tried` 并打印回退日志，屏蔽旧 `DEEP_OFF` 手工分支；同步在 `x1e_s2idle_loop()` 补齐 `(pd_mode == X1E_PD_MODE_DEEP_OFF) ? 0u : ...` 保护（与 `x1e_park_here()` 对齐），确保原生 `pd_mode=4` 不可用/失败时 100% 安全回落至 Retention s2idle。
+- **重编产物与机器码/离线校验（`X1E_KC_PROFILE=26C60` 完整内核+KC 重编，PASS）**：
+  - `0046` 补丁经 `patch -F0` 零模糊复放至 `0038` 原文与构建树 `x1e_s2idle.c` 逐字节一致；
+  - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`verify_26c60.py` 全绿），SHA-256 `a67aca17edd4787372d599a83cce43c726c245f2be4ead66ca496c2b88af150a`；反汇编 `x1e_s2idle.o` 确认 `_x1e_s2idle_hw_setup` 按 `0x1c850000 -> refresh`、`0x1c840000 -> ctrl` 映射，最终 `kc-x1e.macho` 字节码确认同时含 `msr PAN, #0x1`（offset `0x3102398`）与 `native pd_mode=4 unavailable/failed -> fallback to retention s2idle`（offset `0x37e058c`）；
+  - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `25f7ccebb949b739f828d34364c9a2cd48c10a8e825b824382550684a1ee05dc`；
+  - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+  - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+  - `config/unixnu.toml`：`375/1023 B`，SHA-256 `9ffbdea34743758605dc2d9ff8c3ae14b4f030c85dfb8269eb8cf2de2588bbbd`；
+  - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_sleep_board_power`。
+- **低优先级延后项（待 `pd_mode=1..4` 全通后再处理）**：`_x1e_psci_pd_resume` 返回时恢复调用前 `DAIF`（避免长期屏蔽 SError/Debug）；`x1e_gicr_wake_current_cpu()` 断电唤醒路径去掉 `ICPENDR0=~0` 以保留唤醒源统计。
 
 ---
 

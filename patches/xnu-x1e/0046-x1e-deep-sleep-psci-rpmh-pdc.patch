@@ -3202,7 +3202,12 @@
 +#endif /* _ARM64_X1E_RPMH_SLEEP_H_ */
 --- a/osfmk/arm64/x1e_s2idle.c
 +++ b/osfmk/arm64/x1e_s2idle.c
-@@ -39,6 +39,18 @@
+@@ -35,10 +35,22 @@
+  *   - Keyboard IRQ: TLMM GPIO 67  @ 0x0F143000 (active-low)
+  *   - Trackpad IRQ: TLMM GPIO 3   @ 0x0F103000 (active-low)
+  *   - Power key:    PMK8350 PON   @ SPMI v7 observer (0x0C400000 / 0x0C440000, PPID 0x013, reg 0x10 bit 7)
+- *   - Watchdog:     ARM SBSA GWDT @ 0x1C840000 (refresh) / 0x1C850000 (control)
++ *   - Watchdog:     ARM SBSA GWDT @ 0x1C840000 (control) / 0x1C850000 (refresh)
   */
  
  #include <arm64/x1e_s2idle.h>
@@ -3236,10 +3241,15 @@
  
  #define X1E_SPMI_CORE_PHYS    0x0C400000ULL
  #define X1E_SPMI_CNFG_PHYS    0x0C42D000ULL
-@@ -80,13 +97,182 @@
- #define X1E_GWDT_REFRESH_PHYS 0x1C840000ULL
- #define X1E_GWDT_CTRL_PHYS    0x1C850000ULL
+@@ -77,16 +94,185 @@
+ #define X1E_PON_INT_RT_STS    0x10u
+ #define X1E_PON_KPDPWR_BIT    0x80u
  
+-#define X1E_GWDT_REFRESH_PHYS 0x1C840000ULL
+-#define X1E_GWDT_CTRL_PHYS    0x1C850000ULL
++#define X1E_GWDT_CTRL_PHYS    0x1C840000ULL /* arm,sbsa-gwdt reg[0]: control frame (WCS/WOR) */
++#define X1E_GWDT_REFRESH_PHYS 0x1C850000ULL /* arm,sbsa-gwdt reg[1]: refresh frame (WRR) */
++
 +#define X1E_GICD_PHYS         0x17000000ULL
 +#define X1E_GICD_SIZE         0x10000u
 +#define X1E_GICR_PHYS         0x17080000ULL
@@ -3275,7 +3285,7 @@
 +#define X1E_PSCI_STATE_SYS_SS3    0x0200C354u
 +#define X1E_PSCI_POWERDOWN_BITS   ((1u << 16) | (1u << 30))
 +#define X1E_PSCI_RET_DENIED       (-3)
-+
+ 
  static volatile int x1e_sleep_on = 0;
 -static uint32_t x1e_sleep_poll_ms = 50u;
 +static uint32_t x1e_sleep_poll_ms = 200u;
@@ -4378,7 +4388,7 @@
  				return X1E_WAKE_KEYBOARD;
  			}
  		}
-@@ -594,18 +1582,43 @@
+@@ -594,18 +1582,44 @@
  		if (limit_ticks != 0ULL && (now - start_cnt) >= limit_ticks) {
  			return X1E_WAKE_TIMER;
  		}
@@ -4393,7 +4403,8 @@
 -		__builtin_arm_dsb(DSB_SY);
 -		__builtin_arm_wfi();
 +		const uint32_t pd_mode = os_atomic_load(&x1e_sleep_pd_mode, acquire);
-+		const uint32_t pd_st = x1e_pd_pick_boot_state(pd_mode, os_atomic_load(&x1e_sleep_pd_sys_state, acquire));
++		const uint32_t pd_st = (pd_mode == X1E_PD_MODE_DEEP_OFF) ? 0u
++		    : x1e_pd_pick_boot_state(pd_mode, os_atomic_load(&x1e_sleep_pd_sys_state, acquire));
 +		if (pd_st != 0u) {
 +			x1e_pd_idle_wait(cpu_number(), pd_st, x1e_sleep_psci_state);
 +		} else {
@@ -4425,7 +4436,7 @@
  		} else if (id < 1020u && !x1e_intid_is_ipi(id)) {
  			x1e_sleep_last_irq = id;
  			return X1E_WAKE_IRQ;
-@@ -613,6 +1626,404 @@
+@@ -613,6 +1627,404 @@
  	}
  }
  
@@ -4830,7 +4841,7 @@
  int
  x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  {
-@@ -620,6 +2031,7 @@
+@@ -620,6 +2032,7 @@
  		return X1E_WAKE_ABORTED;
  	}
  	x1e_s2idle_hw_setup();
@@ -4838,7 +4849,7 @@
  	x1e_park_setup();
  
  	processor_t prev = thread_bind(master_processor);
-@@ -627,6 +2039,30 @@
+@@ -627,6 +2040,30 @@
  	const int boot = cpu_number();
  	const uint32_t n = ++x1e_sleep_count;
  
@@ -4869,18 +4880,21 @@
  	int lid_base = x1e_read_tlmm_io(x1e_gpio92);
  	int kbd_base = x1e_read_tlmm_io(x1e_gpio67);
  	int tpad_base = x1e_read_tlmm_io(x1e_gpio3);
-@@ -635,17 +2071,38 @@
+@@ -635,17 +2072,41 @@
  	    n, lid_base, kbd_base, tpad_base, os_atomic_load(&x1e_sleep_max_s, relaxed), x1e_sleep_poll_ms);
  	x1e_gwdt_arm_for_sleep();
  
-+	/* pd_mode=4 (DEEP_OFF): 优先走原生零跳板 PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND 路径，失败自动无缝回退 s2idle */
++	/* pd_mode=4 (DEEP_OFF): 优先走原生零跳板 PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND 路径，失败强制回退 Retention s2idle */
++	bool native_deep_tried = false;
 +	if (os_atomic_load(&x1e_sleep_pd_mode, acquire) == X1E_PD_MODE_DEEP_OFF) {
++		native_deep_tried = true;
 +		int deep_reason = x1e_s2idle_enter_native_deep(n, boot, lid_base, quiesce, active);
 +		if (deep_reason != X1E_WAKE_NONE) {
 +			thread_bind(prev);
 +			thread_block(THREAD_CONTINUE_NULL);
 +			return deep_reason;
 +		}
++		printf("[x1e-sleep] suspend %u: native pd_mode=4 unavailable/failed -> fallback to retention s2idle\n", n);
 +	}
 +
  	/* 1. Park secondary CPUs */
@@ -4911,7 +4925,7 @@
  	x1e_park_want = want;
  	os_atomic_store(&x1e_parked, 0u, relaxed);
  	os_atomic_store(&x1e_frozen_ack, 0u, relaxed);
-@@ -666,24 +2123,37 @@
+@@ -666,24 +2127,37 @@
  	}
  
  	/* 2. Freeze interrupts on boot CPU and handshake secondary CPUs */
@@ -4954,7 +4968,7 @@
  		x1e_park_signal(want);
  		x1e_masked_forget();
  #if SCHED_HYGIENE_DEBUG
-@@ -696,6 +2166,7 @@
+@@ -696,6 +2170,7 @@
  		}
  		x1e_sleep_aborts++;
  		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
@@ -4962,7 +4976,7 @@
  		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s)\n", n, missing, abort_why);
  		thread_bind(prev);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -707,21 +2178,238 @@
+@@ -707,21 +2182,238 @@
  		quiesce();
  	}
  
@@ -5078,7 +5092,7 @@
 +	/* 安全守卫：进入 PSCI_SYSTEM_SUSPEND 前必须具备常电 QTMR 定时闹钟（防 45s GWDT 复位与睡死）
 +	 * 或同时具备硬件 Lid PDC 唤醒；若未合盖仅当 max_s > 0 且 QTMR 就绪时允许定时深睡测试。
 +	 */
-+	if (pd_mode_cur == X1E_PD_MODE_DEEP_OFF && x1e_pd_ready &&
++	if (!native_deep_tried && pd_mode_cur == X1E_PD_MODE_DEEP_OFF && x1e_pd_ready &&
 +	    can_wake_qtmr && (can_wake_lid || deep_max_s > 0u)) {
 +		/* 命令 11 个次核全部真 PSCI_CPU_OFF 下线 */
 +		os_atomic_store(&x1e_park_cpu_off_req, 1u, release);
@@ -5204,7 +5218,7 @@
  		cpu_data_t *c = cpu_datap(cpu);
  		if (c != NULL) {
  			c->cpu_base_timebase = rtclock_base_abstime;
-@@ -730,22 +2418,45 @@
+@@ -730,22 +2422,45 @@
  	commpage_update_timebase();
  	x1e_slept_pending = true;
  
@@ -5256,7 +5270,7 @@
  	}
  
  	timer_resync_deadlines();
-@@ -774,9 +2485,34 @@
+@@ -774,9 +2489,34 @@
  		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (reason=%s, polls=%llu)\n",
  		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls);
  	}
@@ -5293,7 +5307,7 @@
  	}
  	x1e_gwdt_start_wake_escort();
  	return reason;
-@@ -816,14 +2552,1192 @@
+@@ -816,14 +2556,1192 @@
  		return 0u;
  	}
  	int n = snprintf(buf, len,
@@ -6488,7 +6502,7 @@
  	if (n < 0) {
  		return 0u;
  	}
-@@ -840,8 +3754,8 @@
+@@ -840,8 +3758,8 @@
  	PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));
  	if (x1e_sleep_poll_ms < 10u) {
  		x1e_sleep_poll_ms = 10u;
@@ -6499,7 +6513,7 @@
  	}
  	uint32_t max_s = 0u;
  	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
-@@ -849,13 +3763,45 @@
+@@ -849,13 +3767,45 @@
  	}
  	PE_parse_boot_argn("x1e-sleep-kbd", &x1e_sleep_kbd_wake, sizeof(x1e_sleep_kbd_wake));
  	PE_parse_boot_argn("x1e-sleep-wdt", &x1e_sleep_wdt_en, sizeof(x1e_sleep_wdt_en));
@@ -6547,7 +6561,7 @@
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, x1e_sleep_init);
  
-@@ -871,5 +3817,32 @@
+@@ -871,5 +3821,32 @@
  bool x1e_s2idle_take_wake_utc(unsigned long *secs __unused, unsigned int *usecs __unused) { return false; }
  void x1e_sleep_system_up(void) {}
  size_t x1e_sleep_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
