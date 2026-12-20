@@ -1,7 +1,7 @@
 ---
 id: T05
 title: 上游 sqlsec/main 新提交（5057ceb..f3b09b6）精选合入与评估
-status: todo
+status: in_progress
 priority: P2
 env: linux -> macos
 needs_kc_rebuild: true
@@ -70,6 +70,8 @@ updated: 2026-12-20
      - `tools/stage1-kc/native-usb/X1EUsbXhci.cpp`（仅 2 行 `0x78 -> 0x68`，保留 `dev` 扩展坞/Hub 唤醒修复）
    - PR #26（`74ed690`）：`tools/check-bootargs-len.py`、`tools/test_check_bootargs_len.py`、`tools/deploy-esp.sh`（启动参数 `<= 1023 B` 强制门禁，零冲突）。
 3. **离线验证与部署**：
-   - 若一并合入 `0045-x1e-mockfs-small-typenum.patch` 需重编 XNU 内核本体（若想先走 `KC_ONLY=1` 可暂跳过 `0045`）；
-   - 跑通 `test_hid_lock_order`、`test_trackpad`、`test_check_bootargs_len.py`、`verify_26c60.py` 与 `verify_stage1.py`；
-   - 备份 `/boot/EFI/UniXNU` 后部署，进 macOS 复核 6 路 SMMU（音频/摄像头/CDSP/FastRPC/USB/VPU）、触控板/键盘及 `lsvfs` 耗时。
+   - **离线验证（2026-12-20 实测，提交 `be43233`）**：
+     - 已将 `335271f`（`compact_menubar.py` + 单测）、`6ba03ad`（6 路 SMMU `0x68`、`SnapI2CHID` O(1) `ReportQueue` + PTP、顺延 `0045-x1e-mockfs-small-typenum.patch`）与 PR #26（`check-bootargs-len.py` + `deploy-esp.sh` 门禁，适配单启动项 `count >= 1`）合入 `dev`；
+     - 宿主机单测全绿：`check-bootargs-len.py` (`1 entries, max 340/1023 B`)、`test_check_bootargs_len.py`、`tools/macos` (11/11)、`test_hid_lock_order` (ASan+UBSan & TSan)、`test_trackpad` (ASan+UBSan)、`test_tlmm_hid_irq` (ASan+UBSan)；
+     - 已在 `vol=0` 离线还原原版 `MenuBarAgent` 并部署 `335271f` 紧凑菜单栏 `Assets.car`（只读回读逐字节一致）；
+     - `0045-x1e-mockfs-small-typenum.patch` 与全部驱动改动已随 `T06`（`exp/deep-sleep-pr29`）一并完成全量 XNU `27.3.0` + `26C60` KC 编译验证，待部署上机复核 6 路 SMMU、触控板/键盘、`lsvfs` 耗时与 35 pt 紧凑菜单栏 + 85% 灵动岛。

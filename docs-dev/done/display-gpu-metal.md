@@ -28,11 +28,17 @@
 
 ---
 
-## 3. 26C60 灵动岛空闲隐藏（2026-12-19 验收毕业）
-- **关键提交**：`cd6a786`、`d0468a9`、`96b8969`、`c20b23f`
-- **已落地产物与校验**：
+## 3. 26C60 灵动岛（2026-12-19 隐藏方案毕业 → 2026-12-20 切回原版灵动岛 + 35 pt 紧凑菜单栏）
+- **关键提交**：`cd6a786`、`d0468a9`、`96b8969`、`c20b23f`、`be43233`
+- **2026-12-19 隐藏方案（已实测归档）**：
   - 恢复并修复 `tools/macos/dynamic_island.py`（改用 `/bin/cp -RP` 绕过 macOS 27.3 `SF_RESTRICTED`，`test_dynamic_island.py` 6/6 PASS）；
   - 合并 4-module `kc-x1e.macho.trustcache`（`d752344c...`，同时兼容原版与补丁版 `MenuBarAgent`）；
-  - 离线单卷替换 `vol=0` `/System/Library/CoreServices/MenuBarAgent.app` 的 `MenuBarAgent`（`7570555c...`）与 `CodeResources`（`7bc6b26c...`）；
-  - **实测通过**：`codesign --verify --strict --all-architectures` PASS，`MenuBarAgent` 正常运行无崩溃，用户目视确认空闲黑色胶囊已彻底隐藏。
-  - **回退备份**：原版文件备份在 Linux 侧 `build/dynamic-island/orig-backup/`，原 trustcache 备份在 `build/efi-old-backups/kc-x1e.macho.trustcache.bak-20261219-pre-island`。
+  - 实测隐藏空闲黑色胶囊正常。
+- **2026-12-20 恢复原版灵动岛 + 上游 `335271f` 紧凑菜单栏（离线写盘校验通过，待进 macOS 目视实测）**：
+  - 合入上游 `335271f`（`tools/macos/compact_menubar.py` + `test_compact_menubar.py`，`tools/macos` 11/11 PASS）；
+  - 严格按 APFS 单卷串行规则读写挂载 `vol=0` System 卷：
+    - 还原原版 `MenuBarAgent`（`0:0 755`，`16,057,024` B，SHA-256 `b0e2bce2aae482499172e7ee46261b22a021ff7fb4c39db9bd6acd06dda7b22f`）与 `CodeResources`（`0:0 644`，`747` B，SHA-256 `54c07b4c0c0587dc53fa4b37dec98526993eb4eae392938164f42157b4e90378`）；
+    - 备份原版 `SystemAppearance.bundle/Contents/Resources/Assets.car`（SHA-256 `7f9889e7bca7e153a2f8661ec7d2b6dc9a752717472bd0d6ab3e835b65cdea2e`）至 Linux 侧 `build/compact-menubar/original/Assets.car`；
+    - 以 `compact_menubar.py`（BOM block `#1238`，`1927 -> 1848 B`，文件大小保持 `3,386,040` B 不变）生成并写入紧凑菜单栏 `Assets.car`（`0:0 644`，SHA-256 `84b77ba368a7a31ac42005f5b69cd66df9ed46d139f973c0e79ebf0e3d8c4aa3`，35 pt 菜单栏 + 85% 灵动岛）；
+    - `sync && umount && blockdev --flushbufs` 后只读重挂 `vol=0` 逐字节 `cmp` 与 SHA-256 校验全部一致。
+  - **回退备份**：原版 `MenuBarAgent` 在 `build/dynamic-island/orig-backup/`，原版 `Assets.car` 在 `build/compact-menubar/original/Assets.car`，原 trustcache 在 `build/efi-old-backups/kc-x1e.macho.trustcache.bak-20261219-pre-island`。
