@@ -101,7 +101,7 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      - 各外设睡眠模式均已就绪待命：`board_gdsc_mode=3`、`dpu_sleep_mode=1`、`edp_d3_mode=2`（`live ok=1 bw=0x14/5400M x4`）、`wifi_sleep_mode=2`（`ready=1`、`wifi_aspm_sleep=2`）、`nvme_sleep_mode=2`（`npss=4 sleep_ps=4`、`nvme_aspm_sleep=2`）、`usb_sleep_mode=2`、`bt_sleep_mode=1`（`irq_att=1`）、`audio_sleep_mode=1`；
    - **全栈零回归复核（实测）**：
      - 显示 / UI：90 Hz（`2944x1840` / `1472x920 @ 90.00Hz`），`NSScreen.main` 实测顶部菜单栏 `35.0 pt`（`335271f` 紧凑菜单栏生效），原版 `MenuBarAgent` 运行正常；
-     - GPU / Slumber：`preempt=1`、`xring_sync=1`、`slumber=1`、`fail=0`（`pmset -g` 当前 `displaysleep=0`，冷启至桌面 `entries=0` 证实 `9a8a522` `hasUserActivity` 门控生效；未主动触发黑屏息屏，可按需补测 `pmset displaysleepnow`）；
+     - GPU / Slumber：`preempt=1`、`xring_sync=1`、`slumber=1`；冷启门控有效（`entries=0` 零卡 `X1EBacklight`）；16:01 实测 `pmset displaysleepnow`（~16 s）画面秒亮无死锁、**DPU 暂停/恢复与 eDP D3/D0 重训 100% 通过**（`pause_ok=1 resume_ok=1`、`d3=1 ok=1 fail=0`），但 `debug.x1e_gpu_slumber_stats` 出现 `entries=7 wakes=7 warm=5 cold=2 fail=6(pd=0,pu=4,ring=2,err=5)` 退化（靠 `9a8a522` 冷重载兜底恢复，详见 `§3.5`）；
      - Wi-Fi / 蓝牙：5 GHz 自动连网（`5745 MHz`、`RSSI -42`、`866.7 Mbps`、`err=0`、`awdl_dp_mode=0`）；蓝牙 `BCM_4355` 正常开启（`v252 c0`）；
      - 存储 / NVRAM / iCloud：`debug.x1e_nvram_status` `ready=1 banks=2 bank=1 errs=0 lastGen=84`（`nvram -p` 跨重启保留 `x1e-persist-test`），`debug.x1e_ean_status` `rw=1 loaded=2 slot=1 entries=2 fails=0`（480 KiB klog + 双 Bank NVRAM 零退化）；
      - 温控 / 电源 / 6 路 SMMU / CDSP NPU：`cpufreq_gov=4`、EC 风扇与温度正常（`3802–4186 RPM / 45–55 °C`、`tsens valid=1`）、电池 `Condition: Normal / 94%`、`batt_limit=10095`，`X1EBattery` 新增遥测核实正常（`Temperature=3033` 即 `30.33 °C`、`Voltage=7886 mV`、`6621/7874 mAh`、`BatteryHealth=3`、`UpdateTime`/`DeviceName` 齐备）；Camera 实测开流 103 帧零丢帧且 SMMU `cb66` 正常 `tlb synced`；FastRPC/CDSP/VPU33/USB 控制器均无错（手边暂缺 USB 外设，热插拔待补测；扬声器 4× WSA8845 无声见 `§3.4`）；`x1e-npud` + `x1e-aned` 自启在线（`calls=69 err=0`），`x1e_npu_bench --w8a8-small` `rc=0 max_err=0.000756`；`machdep.x1e_cpuidle_level=0` 下亮屏持续运行暂未复现 `§3.3` 硬卡死；
@@ -170,6 +170,20 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   1. 绕过 CoreAudio/HAL 测内核直发 750 Hz 音调并观察 `diag`：`sudo sysctl -w debug.x1e_audio_ctrl=1`（同时查看 `sysctl -b debug.x1e_audio_status | tr -d '\0'`）。
   2. 重启清掉功放锁存态后，**立刻**先跑 `sysctl -w machdep.x1e_cpuidle_level=0` 再跑 `python3 tools/perf-suite/audio_route_check.py`（核对是否与 `0046` CPUIdle 相关，并看开机直测时 `diag` 是否仍跳变 `5000000 -> 5020000`）。
   3. 若干净重启且 `cpuidle_level=0` 下依然 `diag=5020000` 无声，可回滚 `build/esp-backup/UniXNU-20261220-143704` 做 `c67cd04` vs `fe9d493c` A/B 对照，并在 `X1EAudioEngine.h` 考虑补充 `0x3438` 故障检测与 `PA_FSM` / `sd-n` 自愈逻辑。
+
+### 3.5 `pmset displaysleepnow`（DPU/eDP D3 + GPU Slumber）实测记录（2026-12-20 16:01，实测 + 代码定位）
+- **实测数据（`16:01:37.965` 息屏 → `16:01:54.207` 亮屏，约 16.2 s，亮屏正常无卡死）**：
+  - **DPU 暂停/恢复与 eDP D3/D0 重训（✅ 全绿）**：
+    - `debug.x1e_dpu_sleep_stats`：`mode=1 paused=0 pause_ok=1 resume_ok=1 edp_d3=1`；
+    - `debug.x1e_edp_d3_stats`：`mode=2 d3=1 ok=1 fail=0 live(ok=1 bw=0x14/5400M x4 cap=14.14.c4.01 ml=0x2000001 st=0x80 cfg=0x45f7 ls=77.77.01 tx0=0x19/0x15/0x91) last(rc=0 stg=6 cr=2 eq=2 tps=3 rdy=0x401)`；
+  - **GPU Slumber 出现唤醒抖动退化（⚠️ 需跟进，相比 `c67cd04` `fail=0 / 4.86 ms`）**：
+    - `debug.x1e_gpu_slumber_stats`：`mode=1 slumber=0 gx=1 entries=7 wakes=7 warm=5 cold=2 fail=6(pd=0,pu=4,ring=2,err=5) skip=0 last_sleep_ms=4441 total_sleep_ms=15559 last_wake_us=138769 max_wake_us=138769 cur_mhz=1250`；
+    - 断电进 Slumber **7/7 零失败**（`pd=0`），7 次唤醒全部最终恢复（`warm=5, cold=2`），未锁死 `WindowServer`；但期间发生 **6 次唤醒重试失败**（`pu=4` 对应 `err=5 = kSlumberFailWakeHfiOob`，`ring=2` 对应 `kSlumberFailCpRing`），末次亮屏唤醒耗时 `138.8 ms`。
+- **日志与源码精确定位（`实测` + `推断`）**：
+  - Unified Log 时间戳（`16:01:38.786 -> 16:01:38.800` 及 `16:01:39.254 -> 16:01:39.268`，精确间隔 **14 ms**）证实：5 条启动 HFI（`PERF_TABLE`/`BW_TABLE`/`CORE_FW_START`/`START`/`GX_BW_PERF_VOTE`）与 `OOB GPU_SET` 均已收到 ACK，随后精确卡满 **`ensureGxMmioReady()` 10 ms 轮询超时** + ~4 ms `x1eGmuPowerDownToSlumber()` 回滚，返回 `kSlumberFailWakeHfiOob (5)`。
+  - **代码分析（`推断`）**：
+    1. `X1EAdrenoGmu.cpp:1134` 的 `ensureGxMmioReady()` 以 `rbbm != 0u && rbbm != 0xFFFFFFFFu` 判断 GX MMIO 就绪，但在 GX 刚上电、尚未执行 `programA740HwAndRingLocked()` 启动 CP/SQE 前，完全空闲的 A740 `RBBM_STATUS (0x0210)` 可能合法读为 `0x0`，或需通过可读恒非零寄存器（如 `RBBM_CHIP_ID` / `RBBM_HW_VERSION` 或 `AHB_FENCE_STATUS == 0`）判定，避免假超时误判触发无谓回滚；
+    2. 本分支相对 `c67cd04` 新增了息屏期 DPU 暂停 + eDP D3 与早启 `PSCI OSI=1`，且 `16:01:38` 息屏瞬间后台仍有多次短促 GPU 唤醒（`entries=7`）；后续可在 Linux 侧先核查 `ensureGxMmioReady()` 判据（改用恒非零寄存器判 GX MMIO 可达），并复测对比 `pmset displaysleepnow` 是否恢复 `fail=0 / ~5 ms`。
 
 ---
 
