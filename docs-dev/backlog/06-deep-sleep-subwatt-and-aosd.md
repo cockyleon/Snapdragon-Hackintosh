@@ -83,7 +83,7 @@ updated: 2026-12-21
          2. **空闲零内核轮询**：无待解码/在途帧时严禁调用 `bridge.decPoll()`；
          3. **10 秒空闲自动释放 `VPU33` 并按需无感重连**：常规异步硬解会话静止超 `10 s` 自动 `decClose()` 释放 `vpuActiveCount` 与 DDR 带宽锁，来新帧自动重开；
          4. **2.5 秒 VPU 卡死看门狗 + `faulted` 返 `-12911`**：彻底消灭无限挂死与 `-12903` 拒帧风暴。
-       - **已编译通用产物（`arm64 + arm64e` 零告警，ad-hoc 签名）**：`build/stage5-video/x1e-vt-encoderd`（SHA-256 `4f97ad9bcd7c5e889f0d434b147a6d120b97418333409c52f04da44269dda894`，原文件备份 `/usr/local/libexec/x1e-vt-encoderd.bak`）。
+       - **已编译并实机安装验收通过（2026-12-21 01:45，`实测` PASS）**：通用二进制 `build/stage5-video/x1e-vt-encoderd`（`arm64 + arm64e` 零告警，SHA-256 `4f97ad9bcd7c5e889f0d434b147a6d120b97418333409c52f04da44269dda894`）已部署至 `/usr/local/libexec/x1e-vt-encoderd`（原版备份 `.bak`）；重启 `WallpaperAgent` 后日志精准命中两条 `dsta cid=25 pid=2800 bypass VPU33 (.../WallpaperAerialsExtension) -> Apple SW decoder`，**`0` 条 `dfrm reject`、`WallpaperAerialsExtension` 过渡后稳态回落 `0.0%` CPU（原 `60.2%`）、`x1e-vt-encoderd` 稳态 `0.0%` CPU（原 `18.0%`），叠加 `cpuidle=1` 与 GPU 降档整机温度由 `73.5 °C` 骤降至 `53.0 °C`（`-20.5 °C`）、`ec_temp 65 -> 46 °C`**。
   2. **`config/unixnu.toml` 残留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`**：
      - 此前 §3.6 排查 `WindowServer` 卡死时临时加入（§3.7 已 100% 排除 CPUIdle 嫌疑），导致 12 核亮屏态零核心断电（`level=0, core_ok=0`）；
      - 00:35 免 `sudo` 在线执行 `sysctl -w machdep.x1e_cpuidle_level=1`，2 分钟内平稳执行 **`851,267` 次核心级 `PSCI_CPU_SUSPEND` 断电（`err=0`）**；后续切 Linux 建议从 `unixnu.toml` 移除 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，恢复完整 `osi=1 + level=2`（核心 + 集群断电）。
