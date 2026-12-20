@@ -145,6 +145,7 @@ struct X1EGpuSlumberStats {
     uint64_t totalSleepMs;
     uint64_t lastWakeUs;
     uint64_t maxWakeUs;
+    uint32_t lockTag;
 };
 void     x1eGpuGetSlumberStats(X1EGpuSlumberStats *out);
 bool     x1eGpuIsSlumbering();

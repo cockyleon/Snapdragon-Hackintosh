@@ -548,9 +548,13 @@ static void initHfiQueues()
 }
 
 static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byteSize,
-                              const char *label, bool verbose = true)
+                              const char *label, bool verbose = true, bool requireHfiReady = false)
 {
     if (gGmu.hfiLock) IOLockLock(gGmu.hfiLock);
+    if (requireHfiReady && !__atomic_load_n(&gGmu.hfiReady, __ATOMIC_ACQUIRE)) {
+        if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
+        return false;
+    }
 
     uint32_t dwords = byteSize >> 2;
     uint32_t seq = (++gGmu.hfiSeq) & 0xFFFu;
@@ -619,6 +623,14 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
         for (unsigned msgs = 0u; ridx != rwidx && msgs < rsz; ++msgs) {
             const uint32_t avail = (rwidx >= ridx) ? (rwidx - ridx) : (rsz - ridx + rwidx);
             uint32_t rh = rspRing[ridx];
+            if (rh == 0u) {
+                // GMU pads 3-dword F2H ACKs with a trailing 0x0 dword (e.g. r=3 w=4, 7/8);
+                // advance 1 dword without discarding any following ACK already in the ring.
+                ridx = (ridx + 1u) % rsz;
+                qRsp->read_index = ridx;
+                __asm__ volatile("dsb sy" ::: "memory");
+                continue;
+            }
             uint32_t rId = rh & 0xFFu;
             uint32_t rDwords = (rh >> 8) & 0xFFu;
             if (rDwords == 0u || rDwords > avail) {
@@ -704,8 +716,12 @@ static bool loadGmuFirmwareImages()
     return true;
 }
 
+static bool powerDownToSlumberImpl(uint32_t *outFailCode, bool hfiAliveOverride);
+
 static bool bootGmuCm3AndHfi(bool reloadFirmware, bool verbose)
 {
+    if (gGmu.hfiLock) IOLockLock(gGmu.hfiLock);
+    __atomic_store_n(&gGmu.hfiReady, false, __ATOMIC_RELEASE);
     gmuWr(gGmu.gmuCore.va, kGmuCm3SysReset, 1u);
     __asm__ volatile("dsb sy" ::: "memory");
     IODelay(20);
@@ -720,6 +736,7 @@ static bool bootGmuCm3AndHfi(bool reloadFirmware, bool verbose)
     wr32(gGmu.cxMisc.va, kCxMiscTcmRetCntl * 4u, 1u);
 
     initHfiQueues();
+    if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
 
     if (reloadFirmware && !loadGmuFirmwareImages())
         return false;
@@ -1201,7 +1218,6 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
     if (!hfiSendAndWaitAck(30u, &voteMsg, sizeof(voteMsg), "GX_BW_PERF_VOTE", verbose)) return false;
     __atomic_store_n(&gGmu.curOpp, gpuOpp, __ATOMIC_RELEASE);
     __atomic_store_n(&gGmu.curBwIdx, bwIdx, __ATOMIC_RELEASE);
-    gGmu.hfiReady = true;
 
     // Trigger OOB GPU_SET (set bit 30, ack bit 31) to power on GX!
     uint32_t gxBefore = rd32(gpuccVa, kCcGxGdscr);
@@ -1230,15 +1246,16 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
     }
     if (!oobAck || !gxOn) {
         if (gxOn)
-            (void)x1eGmuPowerDownToSlumber(nullptr);
+            (void)powerDownToSlumberImpl(nullptr, true);
         return false;
     }
     if (!ensureGxMmioReady(verbose)) {
         // GX powered on but AHB fence / RBBM did not open; collapse GX cleanly while HFI is
         // still alive so any retry boots CM3 from GX_GDSCR=OFF instead of tripping PwrI.
-        (void)x1eGmuPowerDownToSlumber(nullptr);
+        (void)powerDownToSlumberImpl(nullptr, true);
         return false;
     }
+    __atomic_store_n(&gGmu.hfiReady, true, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1294,7 +1311,7 @@ static uint64_t readGmuBusyTicks()
 
 static bool voteGpuOpp(uint32_t oppIdx, uint32_t minBwIdx = 0u)
 {
-    if (!gGmu.hfiReady) return false;
+    if (!__atomic_load_n(&gGmu.hfiReady, __ATOMIC_ACQUIRE)) return false;
     const uint32_t maxAllowed = computeMaxAllowedOpp();
     if (oppIdx < kMinSafeOpp) oppIdx = kMinSafeOpp;
     if (oppIdx > maxAllowed) oppIdx = maxAllowed;
@@ -1304,7 +1321,7 @@ static bool voteGpuOpp(uint32_t oppIdx, uint32_t minBwIdx = 0u)
     if (bwIdx >= kNumBwLevels)
         bwIdx = kNumBwLevels - 1u;
     struct __attribute__((packed)) { uint32_t header, ack_type, freq, bw; } voteMsg = { 0, 1u, oppIdx, bwIdx };
-    if (!hfiSendAndWaitAck(30u, &voteMsg, sizeof(voteMsg), "DCVS_VOTE", false))
+    if (!hfiSendAndWaitAck(30u, &voteMsg, sizeof(voteMsg), "DCVS_VOTE", false, /*requireHfiReady=*/true))
         return false;
     __atomic_store_n(&gGmu.curOpp, oppIdx, __ATOMIC_RELEASE);
     __atomic_store_n(&gGmu.curBwIdx, bwIdx, __ATOMIC_RELEASE);
@@ -1720,7 +1737,7 @@ bool x1eAdrenoGmuBringup(volatile uint32_t *gpuccVa)
     return sendHfiStartupAndPowerGx(gpuccVa);
 }
 
-bool x1eGmuPowerDownToSlumber(uint32_t *outFailCode)
+static bool powerDownToSlumberImpl(uint32_t *outFailCode, bool hfiAliveOverride)
 {
     if (outFailCode)
         *outFailCode = kSlumberFailNone;
@@ -1729,17 +1746,25 @@ bool x1eGmuPowerDownToSlumber(uint32_t *outFailCode)
         return false;
     }
 
-    if (!gGmu.hfiReady && !x1eGmuIsGxPowered())
+    const bool hfiWasReady = __atomic_load_n(&gGmu.hfiReady, __ATOMIC_ACQUIRE);
+    if (!hfiWasReady && !hfiAliveOverride && !x1eGmuIsGxPowered())
         return true;
 
     // 1. Disable XO busy power counter first
     gmuWr(gGmu.gmuCore.va, kGmuPowerCounterEnable, 0u);
 
-    // 2. Notify GMU firmware to prepare slumber BEFORE releasing OOB_GPU_SET (aligned with Linux a6xx_gmu_stop).
-    //    If HFI PREPARE_SLUMBER fails, GMU/GX remain fully powered and caller can recover without CM3 reset.
-    if (gGmu.hfiReady) {
+    // 2. Fence off concurrent DCVS HFI votes before PREPARE_SLUMBER / OOB_GPU_CLEAR / CM3 reset.
+    if (gGmu.hfiLock) IOLockLock(gGmu.hfiLock);
+    __atomic_store_n(&gGmu.hfiReady, false, __ATOMIC_RELEASE);
+    if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
+
+    // Notify GMU firmware to prepare slumber BEFORE releasing OOB_GPU_SET (aligned with Linux a6xx_gmu_stop).
+    // If HFI PREPARE_SLUMBER fails, GMU/GX remain fully powered and caller can recover without CM3 reset.
+    if (hfiWasReady || hfiAliveOverride) {
         struct __attribute__((packed)) { uint32_t header, freq, bw; } slumberMsg = { 0u, 0u, 0u };
         if (!hfiSendAndWaitAck(33u, &slumberMsg, sizeof(slumberMsg), "PREPARE_SLUMBER", false)) {
+            if (hfiWasReady)
+                __atomic_store_n(&gGmu.hfiReady, true, __ATOMIC_RELEASE);
             enableGmuBusyCounter();
             if (outFailCode) *outFailCode = kSlumberFailPrepareHfi;
             IOLog("[x1e-gpu] GMU PREPARE_SLUMBER NACK/TIMEOUT\n");
@@ -1781,13 +1806,15 @@ bool x1eGmuPowerDownToSlumber(uint32_t *outFailCode)
     }
 
     // 5. Disarm HFI & put CM3 into reset now that RSCC/GX power-down has completed (or timed out)
-    gGmu.hfiReady = false;
+    if (gGmu.hfiLock) IOLockLock(gGmu.hfiLock);
+    __atomic_store_n(&gGmu.hfiReady, false, __ATOMIC_RELEASE);
     gmuWr(gGmu.gmuCore.va, kGmu2HostIntrMask, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmuAoHostIntrMask, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmuAoHostIntrClr, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmuCm3SysReset, 1u);
     __asm__ volatile("dsb sy" ::: "memory");
+    if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
 
     if (!gxOff) {
         if (outFailCode) *outFailCode = kSlumberFailGxNotOff;
@@ -1800,6 +1827,11 @@ bool x1eGmuPowerDownToSlumber(uint32_t *outFailCode)
     __atomic_store_n(&gGmu.curOpp, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGmu.curBwIdx, 0u, __ATOMIC_RELEASE);
     return true;
+}
+
+bool x1eGmuPowerDownToSlumber(uint32_t *outFailCode)
+{
+    return powerDownToSlumberImpl(outFailCode, false);
 }
 
 bool x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback, uint32_t *outFailCode, bool forceCold)

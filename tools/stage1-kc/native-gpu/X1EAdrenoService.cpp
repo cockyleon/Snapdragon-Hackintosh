@@ -2046,7 +2046,7 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
     x1eGpuGetSlumberStats(&ss);
     char buf[352] = {};
     snprintf(buf, sizeof(buf),
-             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu(pd=%llu,pu=%llu,ring=%llu,err=%u) skip=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u",
+             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu(pd=%llu,pu=%llu,ring=%llu,err=%u) skip=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u lock=%u",
              __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE),
              ss.slumbering ? 1 : 0,
              ss.gxPowered ? 1 : 0,
@@ -2064,7 +2064,8 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
              static_cast<unsigned long long>(ss.totalSleepMs),
              static_cast<unsigned long long>(ss.lastWakeUs),
              static_cast<unsigned long long>(ss.maxWakeUs),
-             x1eGmuGetCurMHz());
+             x1eGmuGetCurMHz(),
+             ss.lockTag);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 

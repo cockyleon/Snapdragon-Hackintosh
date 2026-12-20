@@ -967,21 +967,24 @@ static bool recoverWsa884xPa(SwrMaster &swr, uint8_t dev, bool reenable, unsigne
     resetWsa884xPaFsm(swr, dev);
     swr.writeReg(dev, 0x3586u, 0x02u); // WSA884X_INTR_CLEAR1 BIT(1)
     if (!reenable) {
-        __atomic_add_fetch(&gEng.paRecoveries, 1u, __ATOMIC_RELAXED);
         return true;
     }
 
     for (unsigned retry = 0; retry < 3u; ++retry) {
         swr.updateReg(dev, 0x3430u, 0x01u, 0x01u); // PA_FSM_EN = 1
-        IODelay(1500);
+        // Wait 8 ms so PA FSM completes ramp-up past UVLO/BOP trip window (1.5 ms caused false positives)
+        IOSleep(8);
+        sta0 = 0;
         sta1 = 0;
         err0 = 0;
+        const bool ok0 = swr.readReg(dev, 0x3435u, &sta0);
         const bool ok1 = swr.readReg(dev, 0x3436u, &sta1);
         const bool ok2 = swr.readReg(dev, 0x3438u, &err0);
-        if (ok1 && ok2 && (sta1 & 0x1Fu) == 0u && err0 == 0u) {
+        if (ok0 && ok1 && ok2 && (sta1 & 0x1Fu) == 0u && err0 == 0u && (sta0 & 0x7Fu) != 0x20u) {
             swr.writeReg(dev, 0x3586u, 0x02u);
             __atomic_add_fetch(&gEng.paRecoveries, 1u, __ATOMIC_RELAXED);
-            IOLog("X1EAudio: WSA[%u] PA FSM recovered after %u attempt(s)\n", ampIdx, retry + 1u);
+            IOLog("X1EAudio: WSA[%u] PA FSM recovered after %u attempt(s) (sta0=0x%02x)\n",
+                  ampIdx, retry + 1u, sta0);
             return true;
         }
         swr.updateReg(dev, 0x3430u, 0x01u, 0x00u);
@@ -1046,9 +1049,12 @@ static void initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId, uint
     for (unsigned i = 0; i < sizeof(kInitTable) / sizeof(kInitTable[0]); ++i)
         swr.writeReg(dev, kInitTable[i].reg, kInitTable[i].val);
 
-    // 2S battery supply electrical overrides (Qualcomm downstream CONFIG_2S):
+    // Multi-cell (2S/3S) battery supply electrical overrides (Qualcomm downstream CONFIG_2S):
     // Prevents low-VBAT UVLO/OCP latching PA_FSM_ERR_COND0=0x02 on 2S laptops (e.g. Yoga Slim 7x).
-    if (supplyCfg == 2u) {
+    // Hardware readback on Yoga Slim 7x 83ED reports VPHX_SYS_EN_STATUS (0x3501) == 0x03 (both
+    // VPHX_SYS_EN bits set, matching ANA_WO_CTL_0[7:6] = 0xC0), so match both 2 and 3.
+    const bool isMultiCell = ((supplyCfg & 0x03u) >= 2u);
+    if (isMultiCell) {
         swr.updateReg(dev, 0x34D1u, 0xF0u, 0x20u); // CLSH_CTL_1 SLR_MAX = 0x2
         swr.updateReg(dev, 0x34D2u, 0x1Fu, 0x13u); // CLSH_V_HD_PA = 0x13
         swr.writeReg(dev, 0x3045u, 0x06u);         // DAC_VCM_CTRL_REG2
@@ -1064,9 +1070,9 @@ static void initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId, uint
         swr.updateReg(dev, 0x3040u, 0x01u, 0x00u); // TOP_CTRL1: clear OCP_LOWVBAT_ITH_EN
     }
 
-    // Mandatory Write-Only ANA_WO_CTL_0 (0x3504): [VPHX_SYS_EN(0xC0) if 2S] | DAC_CM_CLAMP_EN=1 | 0x0C | PA_AUX_GAIN
+    // Mandatory Write-Only ANA_WO_CTL_0 (0x3504): [VPHX_SYS_EN(0xC0) if 2S/3S] | DAC_CM_CLAMP_EN=1 | 0x0C | PA_AUX_GAIN
     uint8_t anaWo0 = (variant == 0x0Cu) ? 0x2Du : 0x1Du;
-    if (supplyCfg == 2u)
+    if (isMultiCell)
         anaWo0 |= 0xC0u;
     swr.writeReg(dev, 0x3504u, anaWo0);
 

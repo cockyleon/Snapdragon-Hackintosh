@@ -258,6 +258,42 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
        1. 若本机尚有免密/终端 `sudo` 权限，强关机前可先跑 `sudo spindump 0 2 -o /tmp/kernel-spin.txt` 直接抓取 `CPU 9` 内核态 PC，100% 坐实死循环函数；
        2. 强关机后**先选 Omarchy Linux** 拉取 iSC 日志（`sudo bash ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh build/xnu-crash-$(date +%Y%m%d-%H%M%S).log`），并一并修复：① `X1EAudioEngine.h` 放宽 `supplyCfg >= 2u` + 拉长 `recoverWsa884xPa` 等待至 8 ms；② `X1EAdrenoCp.cpp` 给 `readAlwaysOnRawLocked()` 增加有限次上界（如 64 次）并加超时告警日志；③ `X1EAdrenoGmu.cpp` 区分 `rh == 0u` 1-dword 填充字与真正畸形头、并继续排查 Slumber Wake #1 `err=5`（`128 ms` 超时）根因。
 
+### 3.8 插电对照 + `slumber=0` A/B 隔离实测与二修代码落盘（2026-12-20 17:51–17:58，实测 + 代码已入库待 Linux 重编）
+
+1. **插电高压音频对照实测（✅ `实测` 100% 坐实 `vphx=3` 跳过 2S UVLO 根因）**：
+   - 本机因 16% 低电关机后接上 USB-C 电源冷启（`17:51:25`，`ExternalConnected=Yes`、`IsCharging=Yes`、`39% / 7882 mV`）：
+     - `/var/log/x1e-audio-init.log` 开机自检立即回到 **`diag=5000000/5000000/5000000/5000000 vphx=3/3/3/3 paRec=0/0`**；
+     - `python3 tools/perf-suite/audio_route_check.py` 第 3 轮静音背景窗口实测 **`detected=true`（`ratio=2.59`、`tone=89.5`、`mic pk=32767`）**，全程 4 颗功放维持 `diag=5000000`、`paRec=0/0`；
+     - 与 17:10 离电 `6955 mV` 锁存 `5020000` 形成完美对照，**100% 实锤**根因为 `vphx=3` 未命中 `supplyCfg == 2u` 导致 1S 默认 UVLO 阈值在低电下触发。
+
+2. **关闭 GPU Slumber 的息屏唤醒 A/B 隔离实测（✅ `实测` PASS，100% 锁定挂死在 GPU Slumber）**：
+   - 在线关闭 Slumber（`sysctl -w debug.x1e_gpu_slumber=0`），执行 10 秒 `pmset displaysleepnow` → `caffeinate -u -t 2`（`17:53:53` → `17:54:07`）：
+     - `debug.x1e_dpu_sleep_stats`：`mode=1 paused=0 pause_ok=1 resume_ok=1 edp_d3=1`（✅ DPU 暂停/恢复零异常）；
+     - `debug.x1e_edp_d3_stats`：`mode=2 d3=1 ok=1 fail=0 live(ok=1 bw=0x14/5400M x4 ... ls=77.77.01) last(rc=0 stg=6 cr=2 eq=2 tps=3 rdy=0x401)`（✅ eDP D3/D0 重训零异常）；
+     - `WindowServer`（PID 167）保持 `STAT=Ss` 秒亮无卡死。
+   - **结论（`实测`）**：彻底洗清 DPU 暂停、eDP D3、`XnuDisplay` 与 `IOPower`，**100% 将 `WindowServer` 卡死隔离在 GPU Slumber 路径内**。
+
+3. **二修补丁已入库（`exp/deep-sleep-pr29`，macOS UBSan 宿主回归全绿，待切 Linux 重编部署）**：
+   - **[X1EAudioEngine.h](../../tools/stage1-kc/native-audio/X1EAudioEngine.h)**：
+     - 将 `supplyCfg == 2u` 修正为 `const bool isMultiCell = ((supplyCfg & 0x03u) >= 2u)`（覆盖 Yoga Slim 7x 实测 `0x3501 == 0x03`），使 2S UVLO / DAC_VCM / 低电 OCP 屏蔽与 `ANA_WO_CTL_0 |= 0xC0` 真正生效；
+     - `recoverWsa884xPa()` 预清（`!reenable`）不再虚增 `paRecoveries`，重启用校验等待由 `IODelay(1500)` 拉长至 `IOSleep(8)` 并核对 `(sta0 & 0x7Fu) != 0x20u`。
+   - **[X1EAdrenoGmu.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp)**：
+     - 修复 `8cc560d` 在 `hfiSendAndWaitAck()` 中遇 GMU 3-dword ACK 尾随 `0x0` 填充字（`r=3 w=4` 等）时直接 `qRsp->read_index = rwidx` 误吞后续有效 ACK 导致 100 ms `HFI TIMEOUT (err=5)` 的退化：新增 `if (rh == 0u)` 单字跳过（仍受 `msgs < rsz` 保护）；
+     - 消除 `gpuDcvsThread`（`voteGpuOpp`）与 Slumber 进/醒路径（`bootGmuCm3AndHfi` / `initHfiQueues` / `x1eGmuPowerDownToSlumber` CM3 复位）的 HFI 并发竞态：`hfiLock` 保护 `hfiReady` 清零、CM3 复位与 `initHfiQueues()`，`voteGpuOpp` 持 `hfiLock` 后复核 `hfiReady`，`sendStartupHfiAndOobGx()` 延后至 `ensureGxMmioReady()` 通过后再置 `hfiReady=true`（严格维持 `gCp.lock -> gGmu.hfiLock` 锁序）。
+   - **[X1EAdrenoCp.h](../../tools/stage1-kc/native-gpu/X1EAdrenoCp.h) / [X1EAdrenoCp.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp) / [X1EAdrenoService.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoService.cpp)**：
+     - 为 `readAlwaysOnRawLocked()` 增加 64 次上限与不稳定告警日志，杜绝持 `gCp.lock` 无限忙等；
+     - `gpuIrqHandler()` 拦截 `status == 0xFFFFFFFFu` 坏读入风暴断路器；
+     - 新增无锁诊断字段 `lock=%u`（暴露于 `debug.x1e_gpu_slumber_stats`：`1`=submit、`13`=submit-wake、`2`=enterSlumber、`3`=wakeSlumber、`4`=readTs、`5`=recover、`6`=preempt、`7`=misc、`8`=sysSleep），若再遇持锁卡死可免 `sudo` 一秒锁定持锁函数。
+   - **macOS 侧回归（2026-12-20 实测 PASS）**：UBSan 下 `test_gpu_slumber`、`test_gpu_dcvs`、`test_sleep_board_power` 与 `check-bootargs-len.py`（`375/1023 B`）全绿。
+   - **下一步（切 Linux 重编并部署）**：
+     ```bash
+     cd ~/Snapdragon-Hackintosh && git pull --ff-only origin exp/deep-sleep-pr29
+     X1E_KC_PROFILE=26C60 X1E_MACOS_BUILD=custom KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
+     python3 tools/stage1-kernel/verify_stage1.py
+     sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60
+     ```
+     部署后回 macOS 复验：① 离电扬声器 `diag=5000000` + `audio_route_check.py` 通过；② 默认 `debug.x1e_gpu_slumber=1` 下 `pmset displaysleepnow` 回到 `fail=0 / ~5 ms` 且连续多次息屏/合盖不挂死 `WindowServer`；③ 二者全绿后立即进入 `x1e-sleep=1` 热测深睡。
+
 ---
 
 ## 4. 关联生态小工具（待补充仓库地址）

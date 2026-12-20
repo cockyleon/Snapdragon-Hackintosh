@@ -484,18 +484,35 @@ struct CpState {
     volatile uint64_t slumberTotalSleepMs = 0ULL;
     volatile uint64_t slumberLastWakeUs = 0ULL;
     volatile uint64_t slumberMaxWakeUs = 0ULL;
+    volatile uint32_t lockTag = 0u; // Lock-free diagnostic tag for current gCp.lock owner
 };
 static CpState gCp;
 
+static inline void cpLockAcquire(uint32_t tag)
+{
+    IOLockLock(gCp.lock);
+    __atomic_store_n(&gCp.lockTag, tag, __ATOMIC_RELEASE);
+}
+
+static inline void cpLockRelease()
+{
+    __atomic_store_n(&gCp.lockTag, 0u, __ATOMIC_RELEASE);
+    IOLockUnlock(gCp.lock);
+}
+
 static inline uint64_t readAlwaysOnRawLocked()
 {
-    uint32_t hi1, lo, hi2;
-    do {
+    uint32_t hi1 = 0u, lo = 0u, hi2 = 0u;
+    for (unsigned tries = 0u; tries < 64u; ++tries) {
         hi1 = gpuRd(gCp.gpu, kRegCpAlwaysOnCounter + 1u);
         lo  = gpuRd(gCp.gpu, kRegCpAlwaysOnCounter);
         hi2 = gpuRd(gCp.gpu, kRegCpAlwaysOnCounter + 1u);
-    } while (hi1 != hi2);
-    return (static_cast<uint64_t>(hi1) << 32) | lo;
+        if (hi1 == hi2)
+            return (static_cast<uint64_t>(hi1) << 32) | lo;
+    }
+    IOLog("[x1e-gpu] readAlwaysOnRawLocked unstable after 64 tries (hi1=%#x hi2=%#x lo=%#x RBBM=%#x)\n",
+          hi1, hi2, lo, gpuRd(gCp.gpu, kRegRbbmStatus));
+    return (static_cast<uint64_t>(hi2) << 32) | lo;
 }
 
 static inline bool ringBusyLocked()
@@ -608,7 +625,7 @@ static void gpuIrqHandler(void *)
         return;
 
     uint32_t status = gpuRd(gpu, kRegRbbmInt0Status);
-    if (status) {
+    if (status && status != 0xFFFFFFFFu) {
         gpuWr(gpu, kRegRbbmIntClearCmd, status);
         gCp.irqEmpty = 0;
         gCp.irqSeenMask = gCp.irqSeenMask | status;
@@ -623,6 +640,8 @@ static void gpuIrqHandler(void *)
             thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gCp.irqEpoch)));
             return;
         }
+        if (status == 0xFFFFFFFFu)
+            return;
     }
 
     __atomic_add_fetch(&gCp.irqTotal, 1ULL, __ATOMIC_RELAXED);
@@ -1585,9 +1604,9 @@ static X1ESlumberEnterResult enterSlumberLocked(bool forceWaitIdle)
         for (unsigned i = 0; i < 500u && ringBusyLocked(); i++) {
             if (gCp.preemptReady && !gCp.preempt.dead)
                 servicePreemptLocked();
-            IOLockUnlock(gCp.lock);
+            cpLockRelease();
             IOSleep(1);
-            IOLockLock(gCp.lock);
+            cpLockAcquire(2u);
             if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
                 return X1ESlumberEnterResult::kEntered;
         }
@@ -1888,12 +1907,12 @@ static void preemptCallThunk(thread_call_param_t, thread_call_param_t)
 {
     if (!gCp.ready || !gCp.lock)
         return;
-    IOLockLock(gCp.lock);
+    cpLockAcquire(6u);
     if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE)) {
         servicePreemptLocked();
     }
-    IOLockUnlock(gCp.lock);
+    cpLockRelease();
 }
 
 static bool runPreemptBringupSelftestLocked()
@@ -2368,10 +2387,10 @@ bool x1eGpuResolveSubmitRing(uint64_t queueId, int32_t effPriority, uint32_t *ou
     const uint32_t desired = x1e_gpu::priorityToRing(mode, effPriority);
     uint32_t r = desired;
     if (gCp.queueTracker && gCp.lock) {
-        IOLockLock(gCp.lock);
+        cpLockAcquire(7u);
         const uint32_t hwDone[2] = { gCp.memptrs[0].cpu[1], gCp.memptrs[1].cpu[1] };
         r = gCp.queueTracker->resolveRing(queueId, desired, hwDone);
-        IOLockUnlock(gCp.lock);
+        cpLockRelease();
     }
     if (outRing)
         *outRing = r;
@@ -2406,21 +2425,23 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     if (!gCp.ready || !iovas || !dwords || !count || !outFence)
         return kIOReturnBadArgument;
 
-    IOLockLock(gCp.lock);
+    cpLockAcquire(1u);
     for (unsigned i = 0; i < 20u && __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE); i++) {
-        IOLockUnlock(gCp.lock);
+        cpLockRelease();
         IOSleep(5);
-        IOLockLock(gCp.lock);
+        cpLockAcquire(1u);
     }
     if (__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE)) {
-        IOLockUnlock(gCp.lock);
+        cpLockRelease();
         return kIOReturnNotReady;
     }
     if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gCp.lockTag, 13u, __ATOMIC_RELEASE);
         if (!wakeFromSlumberLocked()) {
-            IOLockUnlock(gCp.lock);
+            cpLockRelease();
             return kIOReturnNotReady;
         }
+        __atomic_store_n(&gCp.lockTag, 1u, __ATOMIC_RELEASE);
     }
     const bool usePreempt = gCp.preemptReady && !gCp.preempt.dead;
     const uint32_t epoch = __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE);
@@ -2429,7 +2450,7 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     constexpr uint32_t kRingDwords = kSizeRing / 4u;
     const uint64_t needed = (usePreempt ? 72u : 28u) + count * 4ULL;
     if (needed >= kRingDwords) {
-        IOLockUnlock(gCp.lock);
+        cpLockRelease();
         return kIOReturnNoSpace;
     }
 
@@ -2446,19 +2467,19 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         if (kRingDwords - 1u - used >= needed)
             break;
         if (spin >= 2000u) {
-            IOLockUnlock(gCp.lock);
+            cpLockRelease();
             return kIOReturnTimeout;
         }
         if (usePreempt)
             servicePreemptLocked();
-        IOLockUnlock(gCp.lock);
+        cpLockRelease();
         IODelay(50);
-        IOLockLock(gCp.lock);
+        cpLockAcquire(1u);
         if (__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) != epoch ||
             usePreempt != (gCp.preemptReady && !gCp.preempt.dead)) {
-            IOLockUnlock(gCp.lock);
+            cpLockRelease();
             return kIOReturnNotReady;
         }
     }
@@ -2578,7 +2599,7 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     *outFence = fence;
     if (outRing)
         *outRing = r;
-    IOLockUnlock(gCp.lock);
+    cpLockRelease();
     x1eGmuNotifyActivity();
     return kIOReturnSuccess;
 }
@@ -2658,7 +2679,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                           static_cast<unsigned long long>(gCp.slowWaits),
                           asleep ? 1 : 0);
                     if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
-                        IOLockLock(gCp.lock);
+                        cpLockAcquire(5u);
                         if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
                             const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
                             const bool recOk = recoverHungGpuLocked("fence-timeout-irq");
@@ -2667,7 +2688,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                                 updateSharedStatus();
                             }
                         }
-                        IOLockUnlock(gCp.lock);
+                        cpLockRelease();
                     }
                 }
                 return kIOReturnTimeout;
@@ -2730,7 +2751,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                       rd32(gCp.smmu, gCp.cb0Off + 0x58u),
                       asleep ? 1 : 0);
                 if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
-                    IOLockLock(gCp.lock);
+                    cpLockAcquire(5u);
                     if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
                         const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
                         const bool recOk = recoverHungGpuLocked("fence-timeout-poll");
@@ -2739,7 +2760,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                             updateSharedStatus();
                         }
                     }
-                    IOLockUnlock(gCp.lock);
+                    cpLockRelease();
                 }
             }
             return kIOReturnTimeout;
@@ -2766,7 +2787,7 @@ uint64_t x1eGpuLastSubmittedFence()
 uint64_t x1eGpuReadTimestamp()
 {
     if (!gCp.ready || !gCp.lock) return 0;
-    IOLockLock(gCp.lock);
+    cpLockAcquire(4u);
     uint64_t ts = 0ULL;
     if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE)) {
         const uint64_t elapsedUs = (nowUs() > gCp.slumberEnterUs) ? (nowUs() - gCp.slumberEnterUs) : 0ULL;
@@ -2775,7 +2796,7 @@ uint64_t x1eGpuReadTimestamp()
     } else {
         ts = readAlwaysOnRawLocked();
     }
-    IOLockUnlock(gCp.lock);
+    cpLockRelease();
     return ts;
 }
 
@@ -2874,9 +2895,9 @@ void x1eGpuSetPreemptAgingUs(uint32_t us)
     if (us < 1000u) us = 1000u;
     if (us > 500000u) us = 500000u;
     if (gCp.lock) {
-        IOLockLock(gCp.lock);
+        cpLockAcquire(7u);
         gCp.preempt.agingUs = us;
-        IOLockUnlock(gCp.lock);
+        cpLockRelease();
     } else {
         gCp.preempt.agingUs = us;
     }
@@ -2979,7 +3000,7 @@ void x1eGpuSetLlcc(bool enable)
     __atomic_store_n(&gX1EGpuLlcc, enable ? 1 : 0, __ATOMIC_RELEASE);
     if (!gCp.ready || !gCp.lock || !gCp.gpu)
         return;
-    IOLockLock(gCp.lock);
+    cpLockAcquire(7u);
     if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) && x1eGmuIsGxPowered()) {
         gpuWr(gCp.gpu, kRegGbifScacheCntl1, enable ? kGbifScacheCntl1Scid9 : 0u);
         gpuWr(gCp.gpu, kRegGbifScacheCntl0, enable ? kGbifScacheCntl0Scid9 : 0u);
@@ -2988,19 +3009,19 @@ void x1eGpuSetLlcc(bool enable)
               gpuRd(gCp.gpu, kRegGbifScacheCntl0),
               gpuRd(gCp.gpu, kRegGbifScacheCntl1));
     }
-    IOLockUnlock(gCp.lock);
+    cpLockRelease();
 }
 
 void x1eGpuReadScacheRegs(uint32_t *outCntl0, uint32_t *outCntl1)
 {
     uint32_t c0 = 0u, c1 = 0u;
     if (gCp.ready && gCp.lock && gCp.gpu) {
-        IOLockLock(gCp.lock);
+        cpLockAcquire(7u);
         if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) && x1eGmuIsGxPowered()) {
             c0 = gpuRd(gCp.gpu, kRegGbifScacheCntl0);
             c1 = gpuRd(gCp.gpu, kRegGbifScacheCntl1);
         }
-        IOLockUnlock(gCp.lock);
+        cpLockRelease();
     }
     if (outCntl0) *outCntl0 = c0;
     if (outCntl1) *outCntl1 = c1;
@@ -3036,6 +3057,7 @@ void x1eGpuGetSlumberStats(X1EGpuSlumberStats *out)
     out->totalSleepMs      = __atomic_load_n(&gCp.slumberTotalSleepMs, __ATOMIC_RELAXED);
     out->lastWakeUs        = __atomic_load_n(&gCp.slumberLastWakeUs, __ATOMIC_RELAXED);
     out->maxWakeUs         = __atomic_load_n(&gCp.slumberMaxWakeUs, __ATOMIC_RELAXED);
+    out->lockTag           = __atomic_load_n(&gCp.lockTag, __ATOMIC_ACQUIRE);
 }
 
 bool x1eGpuIsSlumbering()
@@ -3048,9 +3070,9 @@ X1ESlumberEnterResult x1eGpuTryEnterSlumberEx(bool forceWaitIdle)
     if (!gCp.ready || !gCp.lock)
         return X1ESlumberEnterResult::kFailed;
     x1eGpuFlushPendingTlb();
-    IOLockLock(gCp.lock);
+    cpLockAcquire(2u);
     X1ESlumberEnterResult res = enterSlumberLocked(forceWaitIdle);
-    IOLockUnlock(gCp.lock);
+    cpLockRelease();
     return res;
 }
 
@@ -3063,9 +3085,9 @@ bool x1eGpuWakeFromSlumber()
 {
     if (!gCp.ready || !gCp.lock)
         return false;
-    IOLockLock(gCp.lock);
+    cpLockAcquire(3u);
     bool ok = wakeFromSlumberLocked();
-    IOLockUnlock(gCp.lock);
+    cpLockRelease();
     return ok;
 }
 
@@ -3080,13 +3102,13 @@ void x1eGpuPrepareForSystemSleep()
     x1eGmuPreSystemSleep();
     const uint64_t t0 = mach_absolute_time();
     x1eGpuFlushPendingTlb();
-    IOLockLock(gCp.lock);
+    cpLockAcquire(8u);
     const bool ok = (enterSlumberLocked(true) == X1ESlumberEnterResult::kEntered);
     bool clkGated = false;
     if (ok) {
         clkGated = x1eGmuSystemSleepGateClocks(true);
     }
-    IOLockUnlock(gCp.lock);
+    cpLockRelease();
     uint64_t elapsedNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &elapsedNs);
     if (ok) {
@@ -3102,11 +3124,11 @@ void x1eGpuResumeFromSystemSleep()
 {
     x1epower::markQuiesced(x1epower::kQuiesceGpu, false);
     if (gCp.ready && gCp.lock) {
-        IOLockLock(gCp.lock);
+        cpLockAcquire(8u);
         (void)x1eGmuSystemSleepGateClocks(false);
         bool ok = wakeFromSlumberLocked();
         __atomic_store_n(&gCp.systemSleepBlocked, false, __ATOMIC_RELEASE);
-        IOLockUnlock(gCp.lock);
+        cpLockRelease();
         IOLog("[x1e-gpu] ResumeFromSystemSleep -> wake=%d gxPowered=%d\n",
               ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
     }
