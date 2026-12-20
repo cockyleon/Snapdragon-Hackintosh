@@ -1,7 +1,7 @@
 ---
 id: T03
 title: 上游 sqlsec/main (b7eb8dd..5057ceb) 差距评估与精选合入
-status: unified-dev-26c60-kc-built-verified-pending-deploy
+status: unified-dev-26c60-kc-deployed-awaiting-macos-retest
 priority: P1
 env: linux / macos
 needs_kc_rebuild: conditional
@@ -349,9 +349,9 @@ sudo bash start.sh
   - **实测与根因**：当前临时 KC 与上游启动项保持 `debug.x1e_gpu_preempt=3`（且缺少 `dev` 的 `debug.x1e_gpu_xring_sync` 跨环同步），与历史实测一致——`preempt=3` 的 Ring 1 Level-1 抢占切换/缓存失效会触发 Electron 应用（Antigravity 等）画面闪烁（详见 `docs-dev/done/display-gpu-metal.md` 第 1 节）。
   - **解决**：用户已确认必须修回；已列入第 14 节 Linux 侧统一 `dev` KC 合并清单（恢复 `preempt=1`、`x1e_gpu_xring_sync`、静音均衡/流畅均衡默认档位、`gov=4` 及 `X1EHud` 完整匹配）。临时缓解可在当前会话执行 `sysctl -w debug.x1e_gpu_preempt=1`（或在 `X1EHud` 点选档位）。
 
-## 16. 2026-12-20 Linux 统一 `dev` 合并与 `26C60` KC 离线验证（待提权部署）
+## 16. 2026-12-20 Linux 统一 `dev` 合并、重链 `26C60` KC 与双端部署（待 macOS 冷启复验）
 
-**结论（Linux 实测）**：已将 macOS 侧 `dev` (`f72f615`)、`69c2099`（`5057ceb` + ABI v2 `apps_mem` + 4 KiB LOAD 对齐）、Metal 重入补丁与 `v10j` Method 8 边界校验 / W8A8 修复正式合回 `dev`，重编统一 `26C60`（Darwin `27.3.0`）XNU 内核、KC 与 DSP 载荷并通过全部离线验证；因提权密码框等待超时（用户已休息），本轮尚未修改 ESP（`/boot`）或 macOS Data 卷（`vol=1`），已备好一键部署脚本 `build/deploy-unified-26c60.sh`。
+**结论（Linux 实测）**：已将 macOS 侧 `dev` (`f72f615`)、`69c2099`（`5057ceb` + ABI v2 `apps_mem` + 4 KiB LOAD 对齐）、Metal 重入补丁与 `v10j` Method 8 边界校验 / W8A8 修复正式合回 `dev`，重编统一 `26C60`（Darwin `27.3.0`）XNU 内核、KC 与 DSP 载荷并通过全部离线验证，随后完成 ESP（`/boot`）与 macOS Data 卷（`vol=1`）部署、双端文档同步及只读回读校验，一次性收口第 14–15 节全部 4 项问题。
 
 - **合并要点**：
   1. **保留全部 `dev` 已毕业内核修复**：Wi-Fi/AWDL/802.1X（开机 `ENETDOWN` 修复、定向快连、醒后保活、`awdl_dp_mode=0`、802.1X）、GPU 零闪烁与调频（`preempt=1`、`debug.x1e_gpu_xring_sync`、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`、GMU Slumber/DCVS）、CPU `schedutil+TSENS (gov=4)`、`X1ECpuMetal`（保持 `useNativeMetal=1` 并补齐 `device_type="sgx"` + `IOMobileFramebufferShim`）、`X1ENVMeBlock`（480 KiB klog + 双 Bank NVRAM）、`X1EEAN`、`X1EBluetooth`、`X1EUsbXhci`、`X1ECamera`、`SnapI2CHID`、`ArmDTPlatform` NVRAM/UTC 补丁与 XNU `0038` / `0043 nullfs`。
@@ -373,8 +373,9 @@ sudo bash start.sh
 | `UniXNU.efi`（`dev` 三系统菜单） | `572a22c0a52088036ac7c4a84afe76554ecdfcb8fef78c82ea2ce2eede12cd09` |
 | `libx1e_npu_skel.so`（ABI `0x00010018`，4 KiB LOAD） | `e83df2d5ed0cd3b3623de93b25cd6dbaab1a75adceb11b3e4b40d0d6ff73be74` |
 
-- **待执行一键部署与 macOS 实机复验**：
-  - 在 Linux 下执行 `sudo bash ~/Snapdragon-Hackintosh/build/deploy-unified-26c60.sh`（自动完成：GPT 与 `/boot/EFI/UniXNU` 备份至 `build/esp-backup/pre-dev-26c60-unified-*` → `deploy-esp.sh --esp /boot --kc-profile 26C60` 写入全部产物与 `dev` `config/unixnu.toml` `340 / 1023` B 且仅设一次性 `BootNext` → 单卷 `vol=1` 备份并更新两处 `libx1e_npu_skel.so` → 同步 4 份文档至 macOS 仓库 → 卸载刷盘并只读回读校验）。
+- **部署与回读校验（实测）**：
+  - 通过 `build/deploy-unified-26c60.sh` 备份 GPT 与原 `/boot/EFI/UniXNU` 至 `build/esp-backup/pre-dev-26c60-unified-*`，调用 `deploy-esp.sh --esp /boot --kc-profile 26C60` 写入全部产物与 `dev` `config/unixnu.toml`（单条 `macOS 27`，`340 / 1023` B，放行 `/usr/libexec/dasd`），保留 `BootOrder` 不变、仅设一次性 `BootNext` 并完成 SHA-256 校验；
+  - 严格单卷读写挂载 macOS Data 卷（`vol=1`），备份并更新两处 `libx1e_npu_skel.so`（旧件 `.before-dev-unified`），同步 4 份文档至 macOS 仓库（`501:20`），`sync` / `umount` / `blockdev --flushbufs` 后重挂只读回读校验全部逐字节一致并安全卸载。
   - **部署并冷启进入 macOS 后核对项**：
     1. 重启后 Wi-Fi 无需开关自动秒连，且 `sysctl debug.x1e_wifi_awdl_dp_mode` 为 `0`；
     2. `sysctl debug.x1e_gpu_preempt debug.x1e_gpu_xring_sync debug.x1e_cpu_freq_gov` 恢复 `1 / 1 / 4`，`X1EHud` 正常匹配档位而非「自定」，Antigravity 无闪烁；
