@@ -353,6 +353,22 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      - **醒后稳定性与全栈复核（✅ `实测` PASS）**：第 5 轮唤醒后亮屏持续观察 >20 s 零重启、零卡死（`WindowServer` `Ss`、`47 °C / 3428 RPM`、无 `panic-*.ips`）；压测后 `x1e-ane-stat`（`stage=11 glinkUp=1 invOk=35 invErr=0 calls=9 err=0`）、`x1e_npu_bench --w8a8-small`（`rc=0 max_err=0.000756`）、Wi-Fi 5 GHz（`5765 MHz, RSSI -46, err=0`）、NVRAM（`ready=1 banks=2 errs=0 lastGen=109`）、EAN（`rw=1 loaded=2 fails=0`）全绿。
    - **下一步动作**：执行 `§3.2` 第二步——免改 ESP 安全热测原生深睡（`sysctl -w debug.x1e_sleep_enable=1 debug.x1e_sleep_max=180` 后离电合盖 2–3 分钟开盖复核全驱动睡眠统计与 NPU）。
 
+### 3.10 首次 `x1e-sleep=1` 热测深睡重启记录与分层隔离方案（2026-12-20 19:49–19:56，实测）
+- **热测前置与硬件探通（`19:49:13`，`实测` PASS）**：
+  - 执行 `sysctl -w debug.x1e_sleep_enable=1 debug.x1e_sleep_max=180`（未改 `/boot` ESP），随后读取 `machdep.x1e_rpmh_tcs` 触发 `x1e_s2idle_hw_setup()`；
+  - 确认睡前基线与全部硬件探通：`machdep.x1e_sleep` 由冷启态 `lid=-1 pdc=3/0` 切为 `enable=1 max_s=180 lid=1 pwrkey=0 kbd=1 tpad=1 psci=1/0x10001 pd=4 rpmh=0x42/flushed pdc=3/0x30000`；`drv2 ok=1`、`cmddb parsed=1`、`pdc mapped=1 attached=1`、`qtmr m=1 att=1`、`psci_pd ready=1 mode=4`、`smem found=4`；`x1e-lidd.log` 记录 `kernel native clamshell/sleep active -> yielding`；睡前离电 `89% / 6816 mAh / 8122 mV`。
+- **实测结果（❌ 发生重启，未完成正常唤醒）**：
+  - 唤醒回到桌面后实测 `kern.boottime = 2026-12-20 19:54:33`，`machdep.x1e_sleep` 已重置为 `enable=0 count=0`、各驱动 `sleep_ok=0 wake_ok=0`；无 `panic-*.ips`；
+  - **精确日志时间线（`实测`）**：
+    - `19:49:15–19:53:01`：`WindowServer` 持续采样实时变化环境光（`ambient lux=18.6 -> 33.2 -> 31.2`，确认该时段盖子仍处于打开状态），`wifi.log` 每 30 s、`launchd.log.1` 每 10 s 均持续活跃，`powermanagement/2026.12.20.asl` 在此期间无 `Display is turned off` / `Entering Sleep`；
+    - `19:53:53.333`：`launchd.log.1` 最后一条记录，此后系统中断；
+    - `19:54:33.668`（精确间隔 **`40.3 s`** ≈ `x1e-panic-wait=25 s` + ~15 s UEFI/DarwinBoot 冷启）：自动重启并按默认 `BootOrder`（`0003`）直接回进安全的 `x1e-sleep=0` macOS，导致 iSC 480 KiB 环被本次新开机覆盖（缺少崩溃内核栈）。
+- **根因假设与下一步分层隔离方案（`推断` + 待实测）**：
+  - 疑似触发点包括：① `WillSleep` 驱动协调器/某外设 `IOPower` 挂起或恢复路径；② 当前 `config/unixnu.toml` 含 `x1e-sleep-psci-osi=0` 时直接进入 `pd_mode=4`（`PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND`）或 `RPMh DRV2` TCS 刷写冲突。
+  - **下一步低风险分层隔离（开盖可视 `pmset sleepnow` + `max_s=30`）**：
+    1. 先降级为纯 Retention 零 RPMh 模式：`sysctl -w debug.x1e_sleep_pd_mode=0 debug.x1e_sleep_rpmh_mask=0 debug.x1e_sleep_max=30 debug.x1e_sleep_enable=1`，读取 `machdep.x1e_rpmh_tcs` 后执行**开盖 `pmset sleepnow`**（30 s 自动醒；若发生 Panic 则 `x1e-panic-wait=25` 会在亮屏直接显示完整白字 Panic 栈，且重启时可按 F12 进 Omarchy Linux 抓 iSC 日志）；
+    2. 若 `pd_mode=0 / rpmh_mask=0` 顺利唤醒，再逐级递增 `rpmh_mask=0x42` → `pd_mode=1..4`（并评估是否需移除 `x1e-sleep-psci-osi=0`）。
+
 ---
 
 ## 4. 关联生态小工具（待补充仓库地址）
