@@ -212,10 +212,51 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
   - `config/unixnu.toml`：`375/1023 B`，SHA-256 `9ffbdea34743758605dc2d9ff8c3ae14b4f030c85dfb8269eb8cf2de2588bbbd`；
   - 宿主机回归全绿：`test_check_bootargs_len.py`、`tools/macos`（11/11）、`test_gpu_slumber`、`test_gpu_dcvs`、`test_sleep_board_power`（ASan+UBSan）。
-- **下一轮 macOS 实机待验项**：
-  1. 确认 `kern.bootargs` 生效（`machdep.x1e_cpuidle` 显示 `level=0 osi=0`）；
-  2. 离电下检查 `debug.x1e_audio_status`（`vphx`、`paRec`、`diag=5000000`）并复跑 `audio_route_check.py` 确认扬声器发声恢复；
-  3. 复跑 `pmset displaysleepnow`（~15–30 s）与**合盖 3–5 分钟开盖**，复核 `debug.x1e_gpu_slumber_stats` 是否回到 `fail=0 / ~5 ms` 且无 `WindowServer` 卡死。
+- **下一轮 macOS 实机待验项（已于 17:09–17:30 实机验毕，见 `§3.7`）**：
+  1. ✅ 确认 `kern.bootargs` 生效（`machdep.x1e_cpuidle` 显示 `level=0 osi=0 core_ok=0`）；
+  2. ❌ 离电（`16–18% / 6955 mV`）复测 `audio_route_check.py` 仍无声，但定位到 `8cc560d` 两个精确代码缺陷（`VPHX_SYS_EN_STATUS (0x3501)` 实测为 `3` 而非 `2` 导致 `CONFIG_2S` 全段跳过；`recoverWsa884xPa` `1.5 ms` 等待过短致假阳性 `paRec=44/0`）；
+  3. ❌ `pmset displaysleepnow` 18 s 实测现场捕获 `WindowServer` 卡死真相（彻底排除 CPUIdle/PSCI OSI 与 `XnuDisplay` 亮屏阶段，实锤为息屏后 400 ms 内 `X1EAdreno` 内核态单核 100% `sys` 死循环持锁导致全桌面进程 `STAT=U` 阻塞，详见 `§3.7`）。
+
+### 3.7 `8cc560d`（KC `9a11f817`）macOS 实机复测与 `WindowServer` 挂死现场取证（2026-12-20 17:09–17:30，实测 + 代码审计）
+
+1. **项 ① 启动参数与 CPUIdle / PSCI OSI 隔离（✅ `实测` PASS）**：
+   - `kern.bootargs` 已含 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`；
+   - `machdep.x1e_cpuidle`：`level=0 psci=1 osi=0 disarmed=0 core_ok=0 cl0_ok=0 cl1_ok=0 wfi_fb=0 denied=0 err=0(0) holds=0 limit_us=0`（开机至实测全程 `0` 次 `PSCI_CPU_SUSPEND`）。
+   - **排除意义**：即便在 `cpuidle=0` 且 `osi=0` 下，`§3.6` 同款 `WindowServer` 挂死仍在下方 `§3.7.3` 完整复现，**100% 排除 CPUIdle / PSCI OSI 为息屏卡死根因**。
+
+2. **项 ② WSA8845 2S 供电修复与音频回环（❌ `实测` FAIL，精确定位 2 处实现缺陷）**：
+   - 实测环境：离电 `16–18%`、`Voltage=6955 mV`（`ExternalConnected=No`）。
+   - `python3 tools/perf-suite/audio_route_check.py`：**FAIL（`RC=1`）**，3 轮 `997/1399/997 Hz` `writes=52, reads=51..52, nonzero_periods=44..46`，但 `ratio=0.97 / 1.07 / 0.39`（`detected=false`）。
+   - `debug.x1e_audio_status` 关键实测遥测：
+     - 开机自检（`/var/log/x1e-audio-init.log` 第 56 行）：`diag=5020000/5020000/5020000/5020000 vphx=3/3/3/3 paRec=4/0`；
+     - 播放态（`spkHw=1`）：`amp=8020010f/8020020f/8020010f/8022020f diag=5020000/5020000/5020000/5000000 vphx=3/3/3/3 paRec=20/0`；
+     - 复测后（`spkHw=0`）：`diag=5020000/5020000/5020000/5020000 vphx=3/3/3/3 paRec=44/0`。
+   - **根因定位（`实测` + 代码核对）**：
+     1. **主因 — `supplyCfg == 2u` 条件写死导致 `CONFIG_2S` 与 `ANA_WO_CTL_0 |= 0xC0` 全段未执行**：本机 4 颗 WSA8845 读取 `VPHX_SYS_EN_STATUS (0x3501)` 实测全部返回 **`0x03`**（`vphx=3/3/3/3`，即 `VPHX_SYS_EN` 两位 `0b11` 全置位，与 `ANA_WO_CTL_0[7:6] = 0xC0` 对应）；而 `X1EAudioEngine.h:1051` 与 `:1069` 写死 `if (supplyCfg == 2u)`，导致 2S UVLO / DAC_VCM / 低电 OCP 屏蔽以及 `0x3504 |= 0xC0` **全部跳过**，芯片仍跑在 1S 默认阈值下并于 `6.955 V` 持续触发 `err0=0x02`；须放宽为 `supplyCfg >= 2u`（或 `(supplyCfg & 0x03u) >= 2u`）。
+     2. **次因 — `recoverWsa884xPa()` 1.5 ms 采样过短致假阳性 `paRec=44/0`**：`enableSpeakersHardware()` 复位重试循环仅 `IODelay(1500)` 即判 `err0 == 0` 计为恢复成功，而 PA FSM 实际在 2–5 ms 后才爬升至触发 UVLO（播放态采样正好抓到最后遍历的第 4 颗功放尚处于中间态 `sta0=0x22 / diag=5000000`，而前 3 颗已重锁 `sta0=0x20 / diag=5020000`）；须将重试等待拉长至 `IOSleep(5)`–`IOSleep(8)` 并核查 `PA_FSM_STA0` 已达稳态，同时 `reenable=false` 预清不应计入有效恢复成功次数。
+
+3. **项 ③ `pmset displaysleepnow`（18 s）与 GPU Slumber / `WindowServer` 挂死现场取证（❌ `实测` 复现，锁定内核现场）**：
+   - **精确时间线（`实测`）**：
+     - `17:13:39.466`：执行 `pmset displaysleepnow`（PID 2486）；
+     - `17:13:39.474`：`IOMFBDisplay` 完成 `display_id=1 current_state=off`，DPU 暂停（`paused=1 pause_ok=1`）、eDP 进入 D3（`d3=1`）；
+     - `17:13:39.480`：DCVS 线程（`[0:12a]`）进入 Slumber #1（`HFI[PREPARE_SLUMBER]`）；
+     - `17:13:39.496–631`：线程 `[0:2c50]` 触发 Slumber 唤醒 #1，**热唤醒仍失败**（`fail=1(pd=0,pu=1,ring=0,err=5)`，存在 `128 ms` HFI 超时 + 回滚间隔），靠冷重载兜底恢复（`cold=1, max_wake_us=138455`）；
+       - 顺带发现 `8cc560d` 的 HFI 响应环校验小退化：GMU 每条 3-dword ACK 后固定带 1 个 `0x0` 填充字（`r=3 w=4`、`r=7 w=8`、`r=11 w=12`...），新增 `rDwords == 0u` 判错分支会在**每次** HFI 调用刷出 `corrupt rsp hdr=0x0 -> resync` 假告警（需将 `rh == 0u` 单独视作 1-dword 填充跳过，仍保留 `msgs < rsz` 防死循环上限）；
+     - `17:13:39.699`：DCVS 线程（`[0:12a]`）进入 Slumber #2 并刷新 `NativeAdrenoGpuPublished`（停留在 `X1EGpuSlumberEntries=2, X1EGpuSlumberWakes=1, X1EGpuGxPowered=No, X1EGpuFreqMHz=0, X1EGpuDcvsFailedVotes=2`）；
+     - `17:13:39.707–708`：`[0:2c50]` 完成 Slumber 唤醒 #2，**热唤醒通过**（`wakes=2, warm=1, last_wake_us=4208` = `4.2 ms`, `slumber=0, gx=1, cur_mhz=300`）；
+     - `17:13:39.711`：DCVS 线程（`[0:12a]`）发 `HFI[DCVS_VOTE]`——**此后 15+ 分钟内 `X1EAdrenoProbe` 彻底静默（0 条内核日志）**；
+     - `17:13:39.870`：`WindowServer[167:2bb]` 在构建锁屏 `space 19` 输出最后一条 `order window: 9a` 后**永久卡死**；
+     - `17:13:42.510` 触控板唤醒（`powerd` 下发 `requestDisplayState: state 2, uuid 3`，`WindowServer[167:50c8]` 收到但主线程 `2bb` 无法调度）与 `17:13:57` `caffeinate -u -t 2` 均无法点亮屏幕（`paused=1 resume_ok=0`）；`17:14:05` 检测到合盖（`debug.x1e_lid_open=0`）。
+   - **活跃系统现场取证（`实测`，Shell/Wi-Fi/NVMe 全存活，核心证据链完整）**：
+     - **`ps -axo pid,stat,comm` & `ps -M 167`**：`WindowServer`（PID 167，仅主线程 `2bb`）、`loginwindow`（PID 170）与 `ControlCenter`（PID 1093）全部永久卡在 **`STAT = U`（不可中断内核睡眠）**；
+     - **`sample 1093 1`（`ControlCenter` 实采调用栈）**：100% 阻塞在 **`RB::RenderFrame::~RenderFrame() -> NativeAdrenoMetalV2::nm_v2_batch_commit_with_seeds -> backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport::call_tunnel -> IOConnectCallStructMethod -> mach_msg2_trap`**，直接坐实所有桌面图形进程全部堵死在 `NativeAdrenoUserClient` 内核入口；
+     - **IORegistry vs `sysctl` 撕裂**：`NativeAdrenoGpuPublished` 15+ 分钟未再刷新（停留在 Slumber Entry #2 的 `Wakes=1 / GxPowered=No / FreqMHz=0`），而无锁原子读取 `debug.x1e_gpu_slumber_stats` 始终停在 `entries=2 wakes=2 slumber=0 gx=1 cur_mhz=300`（既未再进 Slumber #3，也未刷新 2 s 周期遥测），证明 **`gpuDcvsThread` (`0x12a`) 同样被卡死或正是持锁死循环线程**；
+     - **`top` & Mach `host_processor_info` 分核采样**：`kernel_task` 持续占 **`102.0%` CPU**，精确为 **单核 `CPU 9` 持续 `100.0% sys`**（`ticks=[0, 152, 0, 0]`，100 Hz 时钟中断正常计数证明 **IRQs 处于开启状态**；其余 11 核 `98–100% idle`，直接排除 `CPU 0` 上的 SPI 300 硬中断风暴）。
+   - **根因审计与下一步取证/修复动作（`推断`）**：
+     - 完整审计 `tools/stage1-kc/native-gpu/` 全部锁与循环：`hfiSendAndWaitAck`、`wakeFromSlumberLocked`、`x1eGpuSubmitIbs`、`x1eGpuWaitFence`、`gCp.ptLock`、`gScanLock`、`gCp.statusLock` 均已有明确上界或为叶子锁；**在持 `gCp.lock` 且开中断状态下唯一未设迭代上限的忙等循环是 `X1EAdrenoCp.cpp:490` 的 `readAlwaysOnRawLocked()`（`do { hi1=...; lo=...; hi2=...; } while (hi1 != hi2);`）**——该函数恰好在 `enterSlumberLocked():1610`（设置 `slumbering=true` 与 `slumberEntries++` 之前，与 `entries=2, wakes=2, slumber=0, gx=1` 严丝合缝）以及 `x1eGpuReadTimestamp():2776` 中被调用；
+     - **强关机前/后操作建议**：
+       1. 若本机尚有免密/终端 `sudo` 权限，强关机前可先跑 `sudo spindump 0 2 -o /tmp/kernel-spin.txt` 直接抓取 `CPU 9` 内核态 PC，100% 坐实死循环函数；
+       2. 强关机后**先选 Omarchy Linux** 拉取 iSC 日志（`sudo bash ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh build/xnu-crash-$(date +%Y%m%d-%H%M%S).log`），并一并修复：① `X1EAudioEngine.h` 放宽 `supplyCfg >= 2u` + 拉长 `recoverWsa884xPa` 等待至 8 ms；② `X1EAdrenoCp.cpp` 给 `readAlwaysOnRawLocked()` 增加有限次上界（如 64 次）并加超时告警日志；③ `X1EAdrenoGmu.cpp` 区分 `rh == 0u` 1-dword 填充字与真正畸形头、并继续排查 Slumber Wake #1 `err=5`（`128 ms` 超时）根因。
 
 ---
 
