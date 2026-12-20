@@ -110,6 +110,29 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
    - 确认 BIOS `Flip to Boot = Disabled` 后在 Linux 侧追加 `x1e-sleep=1 x1e-gpu-slumber=1` 并重跑 `deploy-esp.sh`（或按需先在当前环境补测 `pmset displaysleepnow` 复核 GPU Slumber 热唤醒）；先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；
    - 若发生黑屏/卡死，按红线第一时间强关机进 Omarchy Linux 拉取 `/dev/nvme0n1p8` iSC 日志，并从 `build/esp-backup/UniXNU-20261220-143704` 一键回滚 ESP。
 
+### 3.3 第一步首测期间硬卡死排查记录（2026-12-20 15:07，实测 + 代码审计）
+- **实测时间线（默认 `x1e-sleep=0`，未触发任何睡眠）**：
+  - `14:56:35`：`exp/deep-sleep-pr29`（KC `fe9d493c`）首次冷启进 macOS；`pmset -g log` 证实整次启动周期 `Sleep/Wakes since boot: 0`（无合盖、无睡眠，未执行 `PSCI_SYSTEM_SUSPEND` / `MHI M3` / `eDP D3` / `GDSC` 关断）。
+  - `15:02:15`：`BambuStudio` (PID 1571) 发生独立用户态 `SIGABRT`（`wxWindowBase::DestroyChildren` 释放非法指针），随后重开（PID 1699）。
+  - `15:06:44.420`：`/var/log/wifi.log` 记录 `airportd` 最后一次 30 s 心跳。
+  - `15:07:03.643`：启动 `Antigravity` (PID 1908)，与 `BambuStudio` (1699)、`Dia` (1273) 并发运行；`15:07:06.459` `WindowServer` 仍有正常 `nmv2-pass-emit submits=28928`；`15:07:07.911` `/var/log/com.apple.xpc.launchd/launchd.log.1` 最后落盘（预约 `15:07:17` 重启 `prngseedd` 未发生）。
+  - `15:07:14.790`：`~/Library/Logs/Antigravity/main.log` 写入 `[AutoUpdater] Up to date`，证实此时 CPU/Wi-Fi/NVMe 仍存活。
+  - `15:07:22` / `15:07:24`：`/var/db/diagnostics/Persist/000000000000017e.tracev3` 与 `Special/000000000000011c.tracev3` 最后修改时间；**此后全机彻底僵死**，无 `panic-*.ips`、无 `shutdown_stall`。
+  - `15:08:50`：强关机并直接重进 macOS（`disk0s8 reloading after unclean unmount`）。
+- **取证受限说明（实测）**：
+  - 无 `panic-*.ips`；Unified Log 中 `PID 0` 内核日志自 `14:57:33` 后未触发落盘 chunk 刷新；因强关机后直接重进 macOS，iSC 尾部 480 KiB 日志环（`X1ELOG01`）已被新开机覆盖，**缺乏直接内核现场栈**。
+- **代码差异审计与嫌疑排序（实测状态 + 推断）**：
+  1. **首要嫌疑（`推断`）— `0046` 在 `x1e-sleep=0` 下默认开启运行态 CPUIdle + PSCI OSI 模式**：
+     - `实测`：即便未配 `x1e-sleep=1`，`0046` 仍在 `EARLY_BOOT` 强制切入 PSCI `OSI` 模式（`osi=1`）并默认启用 `machdep.x1e_cpuidle_level=1`（核心级 `PSCI_CPU_SUSPEND 0x00000004`）；本次开机 ~9 分钟内 `core_ok=7,581,383`（约 **1.3–1.4 万次/秒** `smc #0` 陷入 Gunyah EL2 / QTEE EL3），是相对旧稳态 `fa66157`（纯 `WFI`）在亮屏态变动最大、执行频次最高的内核路径。
+     - 隔离建议：可先在线降级 `sudo sysctl -w machdep.x1e_cpuidle_level=0` 观察；彻底屏蔽（含禁止早启切 `OSI`）须在启动参数加 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`。
+  2. **次要嫌疑（`推断`）— 并发重 GPU 负载与 Slumber / `GpuPtArena`**：
+     - 僵死发生在 `BambuStudio` + `Dia` + 刚启动 `Antigravity` (Electron/Chromium GPU) 并发约 20 s 内；审计 `c534c38` 的 `GpuPtArena<8192>::pagePhys` 堆分配未见越界或 `sizeof` 缺陷，当前 `debug.x1e_gpu_slumber_stats` 为 `mode=1, fail=0`，但无 klog 无法完全排除瞬时 GPU 挂死。
+  3. **低嫌疑 / 已排除项（实测 + 审计）**：
+     - `SnapI2CHID` `ReportQueue` 重构与 6 路 SMMU `0x68` (`TLBIALLNSNH`) 经审计逻辑正确，当前触控板运行 `44,565` 步进 `0` 异常；
+     - 排除过热（当前 `debug.x1e_ec_temp=43°C`、`debug.x1e_ec_fan=3374 RPM`）与 OOM（32 GB 内存充足、`swap=0`，`15:10:51` 的 `JetsamEvent` 发生在重启之后）。
+- **下次如复现的强取证动作**：
+  - 强关机后**先选 Omarchy Linux 启动**，立刻执行 `sudo bash ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh build/xnu-crash-$(date +%Y%m%d-%H%M%S).log` 拉取 iSC 环最后内核日志再定因。
+
 ---
 
 ## 4. 关联生态小工具（待补充仓库地址）
