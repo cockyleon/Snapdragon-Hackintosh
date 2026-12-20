@@ -26,11 +26,12 @@
 
 ## 二、活跃待办（`docs-dev/todo/`）
 
-> **当前无 P0 / P1 阻塞项**：原 P1 任务 `T02`（NPU `SIGKILL`/W8A8/`GEMM_FP16 1024³`）与 `T03`（上游 `5057ceb` 统一 `26C60` KC / GPU Slumber / NPU 全栈）已于 2026-12-20 全部实机闭环并归档至 `docs-dev/archive/`。
+> **日用稳态无阻塞项**：原 `T02`（NPU 全算子）与 `T03`（上游 `5057ceb` 统一 `26C60` KC / GPU Slumber / NPU 全栈）已于 2026-12-20 全部实机闭环并归档至 `docs-dev/archive/`。当前新重点为评估移植上游 PR #29 深度睡眠（`T06`）与合入上游 `6ba03ad` 硬件修复（`T05`）。
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P2** | `T05` | 上游 `sqlsec/main` 新提交（`5057ceb..f3b09b6`）精选合入 | Linux → macOS | ✅ 推荐合 `6ba03ad` | 待排期：`6ba03ad` 含 SMMU 6 驱 `TLBIALLNSNH (0x68)`、SnapI2CHID 并发队列/PTP、`mockfs` 类型号修复；`f3b09b6`（Photos XR）/ `335271f`（紧凑菜单栏）按需评估 | [05-upstream-sync-f3b09b6.md](todo/05-upstream-sync-f3b09b6.md) |
+| **P1** | `T06` | 上游 PR #29（`iicto` 原生深度睡眠 `PSCI_SYSTEM_SUSPEND` + RPMh + PDC）移植评估 | Linux → macOS | ✅ 需重编 XNU + KC | 已拉取 `refs/pull/29/head` (`5828986`)：同机型上游实测纯深睡 `0.53–0.62 W`、整晚 9h06m 0 误醒、开盖 `0.225 s`；待在 Linux 独立分支核对与 `dev`（`9a8a522` GPU / Wi-Fi / 480 KiB NVMe / CDSP）冲突后合入实测（另待用户提供 `iicto` 监控小工具仓库地址） | [06-deep-sleep-pr29-iicto.md](todo/06-deep-sleep-pr29-iicto.md) |
+| **P2** | `T05` | 上游 `sqlsec/main` 新提交（`5057ceb..f3b09b6`）及社区 PR 精选合入 | Linux → macOS | ✅ 推荐合 `6ba03ad` | 待排期：`6ba03ad` 含 SMMU 6 驱 `TLBIALLNSNH (0x68)`、SnapI2CHID 并发队列/PTP、`mockfs` 类型号修复；另含 PR #26 启动参数校验、PR #30 OLED 圆角屏可选试用 | [05-upstream-sync-f3b09b6.md](todo/05-upstream-sync-f3b09b6.md) |
 | **P2** | `T04` | 802.1X 企业网定向快切耗时补测与杂项清理 | macOS | ❌ 无 | 待企业网现场实测一次快切耗时，另清理根目录 2 个旧 `S2Idle-*` 临时文件 & 决定是否对齐 `main` | [04-wifi-8021x-fast-switch-retest.md](todo/04-wifi-8021x-fast-switch-retest.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
@@ -40,7 +41,8 @@
 
 | 优先级 | 任务 ID | 任务名称 | 暂缓原因 | 任务文档 |
 | :---: | :--- | :--- | :--- | :--- |
-| **P3** | `B01` | S2Idle 阶段 2–4 深度睡眠 | 阶段 1 已通；阶段 2 卡死于 `WillSleep` 协调器触发看门狗 panic，已停测转长线 | [01-s2idle-stage2-4-sleep.md](backlog/01-s2idle-stage2-4-sleep.md) |
+| **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游处于实验性独立构建（已通三口冷启/CL0/XDomain/雷电网桥 3.189 Gbps），代码尚未合入公开仓库或日用 KC，待开源后第一时间评估 | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
+| **P3** | `B01` | 早期 S2Idle 阶段 2–4 深度睡眠（已转 `T06`） | 阶段 1 已通，阶段 2 卡死于 `WillSleep`；现已转向评估上游 PR #29 完整方案（见 `T06`） | [01-s2idle-stage2-4-sleep.md](backlog/01-s2idle-stage2-4-sleep.md) |
 | **P3** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo） | 需防重置同口活动 USB 3.0；日常可用纯 C-to-HDMI/DP（`mux=2`）绕过 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |
 

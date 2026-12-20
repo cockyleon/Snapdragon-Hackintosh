@@ -40,6 +40,12 @@ updated: 2026-12-20
 5. **`f3b09b6`（Photos XR 零平面 554 缩略图修复 + NEON 554 编解码）**：面向 `v59` 前端且默认关闭（`X1E_PHOTOS_XR=1` 手动开启，仅针对 Color LCD 模式下「照片」App 所有照片/按月/按年缩略图）。若日常使用「照片」App 存在 Color LCD 缩略图异常再合入并重编 `NativeAdrenoMetalV2.bundle`。
 6. **`335271f`（`tools/macos/compact_menubar.py`）**：将 26C60 菜单栏从 `45 pt` 缩至 `35 pt` 并保留 85% 缩小版灵动岛（改 `Assets.car`，无需重签可执行文件）。本机已启用 `dynamic_island.py` 彻底隐藏空闲黑胶囊，按个人审美决定是否引入。
 
+### C. 同期社区公开 PR 附带盘点（`refs/pull/25..30/head`，SSH 已拉取）
+- **PR #29（`iicto` 原生深度睡眠，`5828986`）**：高价值大特性，已单独拆为 **[T06](06-deep-sleep-pr29-iicto.md)**；
+- **PR #26（`dumike`，`74ed690`）**：`tools/check-bootargs-len.py`（部署前强制校验启动参数 `<= 1023 B`），零冲突低风险，可在合并 `6ba03ad` 时顺手带入；
+- **PR #30（`PrestarLin`，`a614f51`）**：`tools/macos/rounded-corners`（`X1ERoundedCorners`，纯 Swift OLED 圆角屏幕遮罩，免改系统文件/内核、截屏自动隐藏），可随时在 macOS 独立编译试用；
+- **PR #27 / #28（`Dr_Black`）**：`X1ESoftwareAES` ECB/CTR + `X1EHubResume` + `X1EEAN` SysCfg 与 `NativeMetal` 回移/跨环同步 opt-in（与本机 `dev` `X1EEAN`/`USB`/`xring_sync` 有重叠，待上游评审合入 `main` 后再按需比对）。
+
 ---
 
 ## 2. 建议执行顺序（下次 Linux 构建窗口）
