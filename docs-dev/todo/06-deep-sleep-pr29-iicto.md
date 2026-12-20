@@ -384,9 +384,37 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
     - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`verify_26c60.py` 全绿），SHA-256 `4437ff814863997f87683681ef09c038d5e8465be65788afc8ec8a97a8929b0d`（已确认内含 `imsi_mask=` 新遥测字符串）；
     - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `22b354336401cad83e262865d286c66877ee8d2a96c92d5d46dae3d4f938dda4`；
     - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、`tools/macos`（11/11）、ASan+UBSan（`test_sleep_board_power`、`test_gpu_slumber`、`test_gpu_dcvs`）。
+  - **下一步回 macOS 复测（已于 20:32–20:43 实测完成，见 `§3.12`）**：
+    1. ✅ `pd_mode=0 / rpmh_mask=0` 与 `pd_mode=0 / rpmh_mask=0x42` 两轮 30 s 睡眠唤醒均 100% 通过，Wi-Fi 醒后 22 ms 恢复（`imsi_mask=0`）并自动连网；
+    2. ❌ 推进至 `pd_mode=1 / rpmh_mask=0x42` 时触发 `context switch with PAN disabled @pcb.c:507`（已由 iSC 环 100% 坐实并落盘修复，见 `§3.12`）。
+
+### 3.12 `4437ff81` 三轮分层实测验收、`pd_mode=1` 缺 `PAN` 崩溃定位与跳板修复（2026-12-20 20:32–20:55，实测 + 已重编部署待复测）
+- **iSC 内核日志环（`seq=166`, 3,078 行，`4437ff81` KC，`实测`）完整复现三轮睡眠**：
+  1. **第 1 轮（`pd_mode=0, rpmh_mask=0, max_s=30`）— ✅ PASS（Wi-Fi 修复验收通过）**：
+     - 睡眠 `28.272 s` 后经键盘按键干净唤醒（`reason=keyboard, polls=140`），`[x1e-wifi] setPowerState(kOn): done in 22 ms (was_m3=1 radio_on=1 imsi_mask=0)` -> `connect done: 0 (port authorized, en0 link up)`，彻底验证 `ba31f56` 根治醒后 Wi-Fi 锁死；
+  2. **第 2 轮（`pd_mode=0, rpmh_mask=0x42, max_s=30`）— ✅ PASS（RPMh DRV2 TCS 隔离通过）**：
+     - `[x1e-rpmh] suspend 2: flushed mask=0x42 s=11 w=11 wakers=0 disarm=1`，`30.079 s` 定时器干净唤醒（`polls=149`），全部驱动与 Wi-Fi（`22 ms, imsi_mask=0, en0 link up`）正常恢复，**正式排除 RPMh `0x42` 刷写异常**；
+  3. **第 3 轮（`pd_mode=1, rpmh_mask=0x42, max_s=20`）— ❌ 睡死/重启（iSC 100% 捕获 Panic 原文）**：
+     - 进入 `IOCPUSleepKernel enter (x1e s2idle)` -> `[x1e-sleep] suspend 3 enter (lid=1 kbd=1 tpad=1 max_s=20 poll=200 ms)` 后，直接落盘：
+       `panic(cpu 0 caller 0xfffffff00a0f3780): context switch with PAN disabled @pcb.c:507`（符号化确认 caller 为 `_machine_switch_context+0x17c`）；
+     - **关键正面验证**：该 Panic 发生在 `x1e_s2idle_loop()` 结束并执行 `thread_bind(prev); thread_block(THREAD_CONTINUE_NULL);` 时（早于 `[x1e-sleep] suspend 3 woke` 打印，且此时屏幕仍关闭导致表现如"睡死"），**实证 CPU 0 在 `pd_mode=1`（`PSCI_CPU_SUSPEND 0x40000004`）下已真实经历了 EL3 断电并通过 `_x1e_psci_pd_resume` 冷唤醒跳板（MMU=OFF → V=P idmap → 高地址 KVA → 恢复寄存器与 GICR → 跑满 20 s 轮询并唤醒 11 次核）全链路走通**。
+- **代码根因（[0046-x1e-deep-sleep-psci-rpmh-pdc.patch](../../patches/xnu-x1e/0046-x1e-deep-sleep-psci-rpmh-pdc.patch) 内 `osfmk/arm64/x1e_psci_pd.s`）**：
+  1. ARMv8.1+ CPU 经 PSCI PowerDown 复位冷唤醒后，硬件会将 `PSTATE.PAN` 清零；XNU 原生 `arm_init_cpu()` / `arm_init_idle_cpu()` 在入口首行均显式执行 `__builtin_arm_wsr("pan", 1)`（`msr PAN, #1`），而自研跳板 `_x1e_psci_pd_resume` 恢复 `SCTLR_EL1`（`SPAN=0` 仅在异常入口自动置位 PAN，写 `SCTLR_EL1` 本身不置位 `PSTATE.PAN`）后从未执行 `msr PAN, #1`，导致返回 C 层并首次上下文切换时必然命中 `pcb.c:507` 断言；
+  2. 顺带排查发现 `_x1e_psci_pd_suspend` 保存了 `AMAIR_EL1`（`X1E_CTX_AMAIR`），但 `_x1e_psci_pd_resume` 仅恢复了 `MAIR_EL1` 遗漏了 `AMAIR_EL1`。
+- **修复落盘与新 KC 重编验收（2026-12-20 20:52–20:54，实测 PASS）**：
+  - **代码修改（`osfmk/arm64/x1e_psci_pd.s` 同步回写 `0046-x1e-deep-sleep-psci-rpmh-pdc.patch`）**：
+    1. 在 `_x1e_psci_pd_resume` 恢复 `MAIR_EL1` 处同步以 `ldp` 恢复 `AMAIR_EL1`；
+    2. 在 `L_x1e_pd_virt_resume` 完成 `TTBR0`/`SCTLR`/`tlbi vmalle1` 后、返回 C 层前，按 `ID_AA64MMFR1_EL1[23:20]` 运行时探测 `FEAT_PAN` 并执行 `msr PAN, #1; isb`（零 ABI/结构体变动，同时覆盖 `pd_mode=1/2/3` 主次核、`pd_mode=4` 回退路径及 `pd_test=1/2`）。
+  - **重编产物与机器码/离线校验（`X1E_KC_PROFILE=26C60` 完整内核+KC 重编，PASS）**：
+    - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`verify_26c60.py` 全绿），SHA-256 `5a8ea384eadd7f2bf630e97e808cd4acfc4d10af244065f9a1f953ee528306e4`；反汇编 `kernel-x1e-kc.macho` 及字节码检索最终 `kc-x1e.macho`（offset `0x3102398`）均确认包含 `d518a30a (msr AMAIR_EL1, x10)` 与 `d5380729 / d3545d29 / b4000069 / d500419f (msr PAN, #0x1) / d5033fdf (isb)`；
+    - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `fc0c031a98cc6604a94e8ab86f5be747ea273afd9873e6e69184247ffa48e8f0`；
+    - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+    - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+    - `config/unixnu.toml`：`375/1023 B`，SHA-256 `9ffbdea34743758605dc2d9ff8c3ae14b4f030c85dfb8269eb8cf2de2588bbbd`；
+    - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_sleep_board_power`、`0046` 补丁 hunk 零差异校验。
   - **下一步回 macOS 复测**：
-    1. 复跑 `pd_mode=0 / rpmh_mask=0 / max_s=30` 开盖 `pmset sleepnow`，核对唤醒后 Wi-Fi 自动恢复连网且 `sysctl -b debug.x1e_wifi_sleep_stats | tr -d '\0'` 显示 `irq_masked=0 imsi_mask=0x0 wake_ok=1`、`irq` 计数持续递增；
-    2. 确认 Wi-Fi 全绿后，按原计划逐级推进 `rpmh_mask=0x42` → `pd_mode=1..4` 分层定位 `19:53` 深睡重启原因。
+    1. 直接复测 `pd_mode=1 / rpmh_mask=0x42 / max_s=20` 开盖 `pmset sleepnow`，确认顺利唤醒且 `machdep.x1e_sleep` 中 `pd=1/<pd_ok>/>0`；
+    2. 依次推进 `pd_mode=2`（全 12 核簇级 PowerDown）→ `pd_mode=3`（系统级 `0x4200c354`）→ `pd_mode=4`（原生 `PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND`，若再遇异常立刻按 F12 进 Omarchy Linux 抓 iSC 环）。
 
 ---
 

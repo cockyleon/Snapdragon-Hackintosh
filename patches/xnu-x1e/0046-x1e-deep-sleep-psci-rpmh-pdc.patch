@@ -1709,7 +1709,7 @@
 +#endif /* _ARM64_X1E_PSCI_PD_H_ */
 --- /dev/null
 +++ b/osfmk/arm64/x1e_psci_pd.s
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,481 @@
 +/*
 + * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
 + * SPDX-License-Identifier: APSL-2.0
@@ -2034,9 +2034,10 @@
 +	/* 条 1 (纯红 y=12): 已到达 _x1e_psci_pd_resume 物理入口 */
 +	X1E_PD_FB_BAR x0, 12, 0x2222, 0xFFFF
 +
-+	/* 1. 恢复 MAIR_EL1 及开 MMU 前所需合法栈指针 SP_EL1 / SP_EL0（对齐 start_cpu） */
-+	ldr	x9, [x0, #X1E_CTX_MAIR]
++	/* 1. 恢复 MAIR_EL1 / AMAIR_EL1 及开 MMU 前所需合法栈指针 SP_EL1 / SP_EL0（对齐 start_cpu） */
++	ldp	x9, x10, [x0, #X1E_CTX_MAIR]
 +	msr	MAIR_EL1, x9
++	msr	AMAIR_EL1, x10
 +	ldp	x10, x11, [x0, #X1E_CTX_SP_EL0]
 +	mov	sp, x11			/* 当前 SPSel=1 -> SP_EL1 */
 +	msr	SP_EL0, x10
@@ -2151,6 +2152,14 @@
 +	tlbi	vmalle1
 +	dsb	ish
 +	isb
++
++	/* 7b. 恢复 PSTATE.PAN=1（ARMv8.1+ CPU 断电冷复位后硬件清零 PAN，未恢复会在首次上下文切换触发 pcb.c:507 panic） */
++	mrs	x9, ID_AA64MMFR1_EL1
++	ubfx	x9, x9, #20, #4
++	cbz	x9, L_x1e_skip_pan
++	msr	PAN, #1
++	isb
++L_x1e_skip_pan:
 +
 +	/* 8. 恢复浮点寄存器、通用寄存器及原始 SP_EL0 / SP_EL1 / SPSel */
 +	ldp	d8,  d9,  [x2, #X1E_CTX_D8]
