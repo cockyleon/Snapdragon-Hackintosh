@@ -166,10 +166,12 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   - `实测`：自 `T03` 闭环（`c67cd04`）至当前 `fe9d493c` KC 仅含 `be43233`（T05）与 `c534c38`（T06）；`tools/stage1-kc/native-audio/` 仅两处运行期路径变更（`X1EAudioEngine.h:850` SMMU `0x78 -> 0x68` 与 `setWsaRailsPower()` 加 `X1ERpmhLockGuard`），`X1EAudio.driver`（12-14）与 `qcadsp8380.mbn`（12-14）均未变；其他 5 路 SMMU 驱动无 SID 冲突。
   - **嫌疑 1（首要，`推断`）— WSA8845 `PA_FSM_ERR0 (0x3438)=0x02` 锁存且驱动无自愈复位**：`enableSpeakersHardware()` 仅写 `PA_FSM_EN=1`/`PDM_WD_CTL=1`，不清除 `0x3438` 也不拉低/恢复 LPI GPIO 12/13（`sd-n`）或重跑 `initWsa884xChip()`；一旦首次播放因 `0046` 默认开启运行态 CPUIdle（~1.3–1.4 万次/秒 `PSCI_CPU_SUSPEND`）导致 SoundWire/PDM 时序抖动或电池瞬态保护触发 `err0=0x02`，即使随后在线降级 `machdep.x1e_cpuidle_level=0` 也无法解除已锁存的硬件故障态。
   - **嫌疑 2（次要，`推断`）— `be43233`（6 路 SMMU `0x68`）或 `0046` 早启 PSCI `OSI` 在 `VPU33`/`CDSP` 初始化后的隐性影响**：需通过下方 A/B 隔离确认。
+- **重启复测结果（2026-12-20 16:07–16:09，Boot #55，`实测`）**：
+  - 本次离电冷启（电池 `44% / 7425 mV`、`ExternalConnected=No`），**在用户未播放任何音频前**，`/var/log/x1e-audio-init.log` 第 55 行开机自检（`wr=57/53`、`pcmNZ=0`、`bsw=2/2`）即直接报出 **`diag=5020000/5020000/5020000/5020000`**；手动设 `machdep.x1e_cpuidle_level=0` 后（此前开机阶段 `core_ok` 已执行 `1,695,955` 次 `PSCI_CPU_SUSPEND`），`audio_route_check.py` 仍 **FAIL**（`ratio=0.84 / 0.99 / 1.12`、`amp=8020010f`、`diag=5020000`）。
+  - 结合社区 Yoga Slim 7x (83ED) Linux 同款故障特征（完全一致的 `PA_FSM_EN=0x01 / PA_FSM_STA0=0x20 / PA_FSM_ERR_COND0=0x02`）以及本机电压/电量序列（Boot #53 94% `5000000` → Boot #54 87% 开机 `5000000`、降至 79%/7792 mV 后 `5020000` → Boot #55 44%/7425 mV 开机直接 `5020000`，且旧 KC 历史上亦出现过 6 次开机 `5020000`），新增关键假设（`推断`）：**可能与离电低电压下 WSA8845 `VPHX / VBAT / BOP` 保护触发直接相关，或与开机阶段尚未关闭的 `0046` `cpuidle_level=1` 相关**。
 - **下一步最小隔离验证（待执行）**：
-  1. 绕过 CoreAudio/HAL 测内核直发 750 Hz 音调并观察 `diag`：`sudo sysctl -w debug.x1e_audio_ctrl=1`（同时查看 `sysctl -b debug.x1e_audio_status | tr -d '\0'`）。
-  2. 重启清掉功放锁存态后，**立刻**先跑 `sysctl -w machdep.x1e_cpuidle_level=0` 再跑 `python3 tools/perf-suite/audio_route_check.py`（核对是否与 `0046` CPUIdle 相关，并看开机直测时 `diag` 是否仍跳变 `5000000 -> 5020000`）。
-  3. 若干净重启且 `cpuidle_level=0` 下依然 `diag=5020000` 无声，可回滚 `build/esp-backup/UniXNU-20261220-143704` 做 `c67cd04` vs `fe9d493c` A/B 对照，并在 `X1EAudioEngine.h` 考虑补充 `0x3438` 故障检测与 `PA_FSM` / `sd-n` 自愈逻辑。
+  1. **优先做零编译 10 秒电源验证**：插上 USB-C 充电器（抬高 2S 电池/VPHX 电压）试播；若仍锁存则**插着电重启一次**，观察 `/var/log/x1e-audio-init.log` 与 `audio_route_check.py` 是否立即回到 `diag=5000000` 并恢复声音（直接区分是离电低电压 BOP 保护还是内核回归）。
+  2. **若插电重启仍 `diag=5020000` 无声**：再切 Linux，在 `config/unixnu.toml` 追加 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`（彻底屏蔽开机阶段 CPUIdle）验证，或回滚 `build/esp-backup/UniXNU-20261220-143704` 做旧 KC vs `fe9d493c` A/B 对照，并在 `X1EAudioEngine.h` 补充 `PA_FSM_ERR_COND0 (0x3438)` 故障复位与 `BOP2_PROG (0x3004)` 核查。
 
 ### 3.5 `pmset displaysleepnow`（DPU/eDP D3 + GPU Slumber）实测记录（2026-12-20 16:01，实测 + 代码定位）
 - **实测数据（`16:01:37.965` 息屏 → `16:01:54.207` 亮屏，约 16.2 s，亮屏正常无卡死）**：
