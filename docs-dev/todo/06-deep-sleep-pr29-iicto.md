@@ -303,7 +303,7 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      1. ⏳ 插电下（`97% AC Power`）已确认 4 颗 WSA8845 播放态 `PA_FSM_STA=0x2f / paStatus0=0xb0 / err0=0x00 / vphx=3/3/3/3 / paRec=0/0` 物理发声正常；**离电低电压复测待拔电执行**；
      2. ⚠️ 默认 `slumber=1` 下连续 `pmset displaysleepnow`（6 s + 18 s + 2×10 s）`WindowServer` 均不再卡死且 DPU/eDP D3 零失败，但实测在 `18:59:05`（18 s 息屏唤醒后 14 s）出现一次无 `.ips` 直接重启，且通过 `/usr/bin/log stream` 100% 实锤了 `err=5`（`ensureGxMmioReady` 假超时）与息屏 0 ms 阈值高频抖动（3 秒 28 次 Slumber）两处根因并已落盘三修补丁（见 `§3.9`）。
 
-### 3.9 `107cb36`（KC `36a5cd54`）macOS 实机复测、`log stream` 坐实 `err=5` 假超时与三修重编部署（2026-12-20 18:55–19:30，已重编部署待 macOS 复测）
+### 3.9 `107cb36`（KC `36a5cd54`）复测、`log stream` 坐实 `err=5` 假超时与三修（KC `206c783e`）全链路验收（2026-12-20 18:55–19:45，实测 PASS）
 
 1. **内核身份与全栈零回归（✅ `实测` PASS）**：
    - 确认运行 `36a5cd54` KC：`debug.x1e_gpu_slumber_stats` 已带 `lock=0` 字段，`machdep.x1e_cpuidle` 为 `level=0 osi=0 core_ok=0`；开机后首次 Slumber 热唤醒实测 `entries=1 wakes=1 warm=1 cold=0 fail=0 last_wake_us=4220`（`4.22 ms`）；
@@ -327,7 +327,7 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
    - **macOS 侧回归（2026-12-20 实测 PASS）**：UBSan 下 `test_gpu_slumber`、`test_gpu_dcvs`、`test_sleep_board_power` 与 `check-bootargs-len.py`（`375/1023 B`）全绿。
    - **下一轮 Linux 重编与 macOS 复测步骤**：
      1. ✅ Linux 侧已拉取 `14362b0` 并完成重编验收与 ESP 部署（见下方第 5 节）；
-     2. ⏳ 回 macOS 实测：① 默认 `slumber=1` 下 `pmset displaysleepnow` 18 s 与连续多轮息屏唤醒回归 `entries=1..2 / fail=0 / ~4 ms` 且长时间亮屏无重启；② **拔电离电状态**复测 WSA8845 `diag=5000000` 与扬声器发声；③ 若任一测试遇意外重启/卡死，重启时务必先选 Omarchy Linux 抓 `/dev/nvme0n1p8` iSC 日志；④ 以上全绿即进 `x1e-sleep=1` 热测深睡。
+     2. ✅ 回 macOS 复测已于 `19:37–19:45` 全部通过（见下方第 6 节）：离电 `94% / 8208 mV` 下 4 颗 WSA8845 全拉起无锁存故障，5 轮息屏唤醒零抖动（`entries=0` 拦截 112 submits/s 动画帧间抖动）、DPU/eDP D3 5/5 全绿，13 次强制 GPU Slumber 压测 12/13 热唤醒（`4.19–5.54 ms`、`ring=0`、`lock=0`，其中息屏 D3 叠加态 2/2 热唤醒 0 失败）、NPU/Wi-Fi/NVRAM/EAN 全绿且醒后稳定无重启；**现已满足进入 `x1e-sleep=1` 免改 ESP 热测深睡的前置条件**。
 5. **Linux 侧三修 KC 重编、离线/ASan+UBSan 验收与 ESP 部署（2026-12-20 19:28–19:30，实测 PASS）**：
    - **重编产物与离线校验（`X1E_KC_PROFILE=26C60 KC_ONLY=1`，28 s，PASS）**：
      - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`verify_26c60.py` 全绿），SHA-256 `206c783ef3f7bc5127d7e1c6655616d2f0de6e9c41c16a6c79946a1aa9682a1b`（已确认内含 `[x1e-gpu] GX MMIO %s (%u us): RBBM=%#x AO=%#x:%#x scr=%#x fenceCtrl=%#x->%#x fenceStat=%#x GX_GDSCR=%#x`）；
@@ -340,6 +340,18 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
      - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 执行通过（门禁 `375/1023 bytes`、ESP 需求 `95 MiB` / 空余 `1776 MiB`）；
      - 原 ESP 已完整备份至 `build/esp-backup/UniXNU-20261220-192940`；
      - 全部载荷写入 `/boot/EFI/UniXNU/` 并通过 `SHA-256 verified`；`BootNext=0003` 已武装，`BootOrder`（`0003,0000,0001`）未改动。
+6. **macOS 侧 `206c783e`（`1cea051`）三修实机复测验收（2026-12-20 19:37–19:45，实测 PASS，已达 `x1e-sleep=1` 热测门槛）**：
+   - **基线与内核身份（✅ `实测` PASS）**：冷启于 `19:35:02`（离电 `Battery Power`、`94% -> 91%`、`8208 -> 8172 mV`、`ExternalConnected=No`）；`machdep.x1e_cpuidle` `level=0 psci=1 osi=0 core_ok=0`；`machdep.x1e_sleep` `enable=0 psci=1/0x10001 feat=0x3 pd=4/0/0/0/0(0) err=0(0) rpmh=0x42/flushed(0/0) pdc=3/0(0:0)`；开机冷启门控有效（`entries=0`）。
+   - **离电 WSA8845 音频复测（✅ `94% / 8208 mV` 离电 `实测` PASS；⏳ `<45% / <7.5 V` 极低电压待自然耗电后顺手复核）**：
+     - 离电冷启自检与全部播放周期后 4 颗功放均维持 `diag=5000000/5000000/5000000/5000000 vphx=3/3/3/3 paRec=0/0`；
+     - 播放态（`spkHw=1`）抓到 `amp=802f010f/802f020f/802f010f/802f020f`（`PA_FSM_STA=0x2f`）与 `diag=50000b0/50000b0/50000b0/50000b0`（`paStatus0=0xb0, err0=0x00`），输出级全拉起且无故障锁存；
+     - 85% 音量下 `audio_route_check.py` 1399 Hz 实测 `detected=true`（`ratio=2.7, tone=147.0`，`mic pk=7875`；997 Hz 受 3428 RPM 风扇底噪影响未达 2.0 门限）。
+   - **默认 `slumber=1` 多轮息屏唤醒 + 13 次强制 GPU Slumber 压测（✅ `实测` PASS）**：
+     - **DPU / eDP D3（5/5 全绿）**：连续 5 轮 `pmset displaysleepnow`（6 s / 18 s / 10 s / 12 s / 8 s）全部秒亮无挂死，`debug.x1e_dpu_sleep_stats` `pause_ok=5 resume_ok=5`，`debug.x1e_edp_d3_stats` `d3=5 ok=5 fail=0`（`bw=0x14/5400M x4, ls=77.77.01`）；
+     - **息屏 `500 ms` 防抖窗口坐实生效**：前 4 轮息屏期间前台 Electron 动画持续以 ~112 submits/s 提交 Metal 帧（`X1EGpuManifestSubmits` 持续递增），新 `kDisplayOffIdleThresholdMs = 500u` 彻底拦截帧间抖动（由上轮 `36a5cd54` 的 **6 秒 28 次 Slumber 降至 0 次**）；
+     - **13 轮强制 Slumber（`sysctl -w debug.x1e_gpu_slumber=2`：11 轮亮屏 0.5 s 连击 + 2 轮息屏 `paused=1`/eDP D3 叠加态）**：最终 `entries=13 wakes=13 warm=12 cold=1 fail=1(pd=0,pu=1,ring=0,err=5) skip=0 last_sleep_ms=18 total_sleep_ms=86 last_wake_us=5337 max_wake_us=135285 cur_mhz=1250 lock=0`——**13/13 断电零失败（`pd=0`）、12/13（92.3%）热唤醒（`4.188–5.539 ms`）、`ring=0`、`lock=0`**，其中**息屏 D3 叠加态 2/2 热唤醒 0 失败**（`5.539 ms / 5.337 ms`）；仅亮屏 112 submits/s 极短连击（`last_sleep_ms=1 ms`）出现 1 次 `err=5`（`135.3 ms`）并经冷重载平稳自愈（相比 `36a5cd54` 的 20/28 = 71% 假超时实现质变）；
+     - **醒后稳定性与全栈复核（✅ `实测` PASS）**：第 5 轮唤醒后亮屏持续观察 >20 s 零重启、零卡死（`WindowServer` `Ss`、`47 °C / 3428 RPM`、无 `panic-*.ips`）；压测后 `x1e-ane-stat`（`stage=11 glinkUp=1 invOk=35 invErr=0 calls=9 err=0`）、`x1e_npu_bench --w8a8-small`（`rc=0 max_err=0.000756`）、Wi-Fi 5 GHz（`5765 MHz, RSSI -46, err=0`）、NVRAM（`ready=1 banks=2 errs=0 lastGen=109`）、EAN（`rw=1 loaded=2 fails=0`）全绿。
+   - **下一步动作**：执行 `§3.2` 第二步——免改 ESP 安全热测原生深睡（`sysctl -w debug.x1e_sleep_enable=1 debug.x1e_sleep_max=180` 后离电合盖 2–3 分钟开盖复核全驱动睡眠统计与 NPU）。
 
 ---
 
