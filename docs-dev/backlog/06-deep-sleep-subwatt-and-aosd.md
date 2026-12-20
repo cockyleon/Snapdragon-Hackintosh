@@ -65,3 +65,20 @@ updated: 2026-12-21
 ### 第三梯队（低风险锦上添花，再省 `~0.05 – 0.1 W`）：延长 QTMR 切片或真停 SBSA GWDT
 - 当前每 `30 s` 触发一次常电 QTMR 唤醒 CPU 0 喂 45 s SBSA GWDT（整晚 8 小时约 960 次短暂唤醒）；
 - 在 `efed29c` 已修正 SBSA GWDT 控制帧基址（`0x1C840000`）的前提下，可评估睡前写 `WCS=0` 真正暂停看门狗（或将 `WOR` / QTMR 切片拉长至 3–5 分钟），进一步降低睡眠期唤醒次数。
+
+---
+
+## 4. 亮屏续航耗电排查实测（2026-12-21 00:32–00:37，`实测` 抓出 3 大元凶）
+
+- **亮屏耗电实测**：`00:18:24`（`75% / 46.69 Wh`）→ `00:32:40`（`69% / 42.80 Wh`），14m16s 轻载亮屏（`113 nits`）平均功耗 **`16.3 W`**（对应 62 Wh 有效容量约 `2–3.8 h`）。
+- **已锁定 3 个核心电老虎（全部 `实测`）**：
+  1. **`WallpaperAerialsExtension`（动态航拍壁纸）触发 `x1e-vt-encoderd` 2 路 `hvc1` 解码会话卡死空转**：
+     - `/var/log/x1e-vt-encoderd.log` 记录 `23:40:13` / `23:41:38` `pid=1295 (WallpaperAerialsExtension)` 开启 2 路 `hvc1` 解码后队列满死（`[x1e-vt-dec] dfrm reject state started=1 stop=0 fault=0 q=8 cnt=8800`）且未关闭；
+     - `ps -M 260` 实证 2 条线程持续卡在内核态 `U`（合计 **`8.3%` CPU**、40 分钟烧掉 `3m42s` 纯内核时间），同时使 `VPU33` 长期处于 `[READY (SW_ON) 481MHz]` 且 `shared->vpuActiveCount > 0` 触发 `X1EAdrenoGmu.cpp:1522` `mediaBusy=true`，**顺带把 DDR 带宽长期锁死在 `X1EGpuBwIdx = 7`**！
+     - **临时绕过**：macOS 系统设置将动态航拍壁纸改为**静态壁纸**（并重启/重载 `x1e-vt-encoderd`）；**根治**：在 `x1e-vt-encoderd` 解码侧为 `q=8` 连续拒帧加超时自毁与退避，避免卡死会话泄漏 `vpuActiveCount`。
+  2. **`config/unixnu.toml` 残留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`**：
+     - 此前 §3.6 排查 `WindowServer` 卡死时临时加入（§3.7 已 100% 排除 CPUIdle 嫌疑），导致 12 核亮屏态零核心断电（`level=0, core_ok=0`）；
+     - 00:35 免 `sudo` 在线执行 `sysctl -w machdep.x1e_cpuidle_level=1`，2 分钟内平稳执行 **`851,267` 次核心级 `PSCI_CPU_SUSPEND` 断电（`err=0`）**；后续切 Linux 建议从 `unixnu.toml` 移除 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，恢复完整 `osi=1 + level=2`（核心 + 集群断电）。
+  3. **GPU 默认 `compute_boost=11`（`1250 MHz`）+ `dcvs_target=35%` 过于激进**：
+     - 15–16% 轻载下 GPU 长期锁在 `OPP 11 (1250 MHz) / BW 8`；
+     - 在线调整 `debug.x1e_gpu_compute_boost=0 debug.x1e_gpu_anim_opp=3 debug.x1e_gpu_dcvs_swap_opp=2 debug.x1e_gpu_dcvs_target=65` 后，GPU 降至 `OPP 6 (800 MHz)`、GPU 温度降 `-2.7 °C`（`46.7 -> 44.0 °C`）、EC 温度 `44 -> 42 °C`（进一步压低 `BW 7` 需先清除上面卡死的 `VPU33` 会话）。
