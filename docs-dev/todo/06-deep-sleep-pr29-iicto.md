@@ -369,6 +369,25 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
     1. 先降级为纯 Retention 零 RPMh 模式：`sysctl -w debug.x1e_sleep_pd_mode=0 debug.x1e_sleep_rpmh_mask=0 debug.x1e_sleep_max=30 debug.x1e_sleep_enable=1`，读取 `machdep.x1e_rpmh_tcs` 后执行**开盖 `pmset sleepnow`**（30 s 自动醒；若发生 Panic 则 `x1e-panic-wait=25` 会在亮屏直接显示完整白字 Panic 栈，且重启时可按 F12 进 Omarchy Linux 抓 iSC 日志）；
     2. 若 `pd_mode=0 / rpmh_mask=0` 顺利唤醒，再逐级递增 `rpmh_mask=0x42` → `pd_mode=1..4`（并评估是否需移除 `x1e-sleep-psci-osi=0`）。
 
+### 3.11 `pd_mode=0 / rpmh_mask=0` 分层隔离实测通过与 `X1EWifi` 醒后 Wi-Fi 锁死修复（2026-12-20 20:00–20:30，实测 + 已重编待复测）
+- **分层隔离实测（`206c783e` KC，`debug.x1e_sleep_pd_mode=0 debug.x1e_sleep_rpmh_mask=0 max_s=30`，`实测`）**：
+  - **好消息 — 整机 30 s 睡眠与全外设唤醒链路首次打通**：iSC 日志实测 `PreSleep`（HID 3 总线、GPU `slumber=1 gxPowered=0`、USB DWC3 `halted_mask=0x7`、GCC GDSC `mode=3 collapsed=0x3ff03 to=0`、Audio `parked=1 rails_off=1`、NVMe ASPM `cur_ps=4`、BT `parked=1`、Wi-Fi `radio_off=1 m3=1 parked=1`）全部成功进入 `IOCPUSleepKernel (x1e s2idle)`，`30.090 s` 后由定时器干净唤醒（`polls=149`）；`PostWake` 全外设（GDSC `restored=0x3ff00 to=0`、USB `restored_mask=0x7`、GPU `ResumeFromSystemSleep wake=1` 且全程 `fail=0/tmo=0`、eDP `D0+Retrain rc=0`、HID、Audio `rail=0x7`、BT、NVMe ASPM）全部正常恢复，无卡死、无重启，**证明 `19:53` 重启并非驱动 `IOPower` 协调器所致，问题隔离至 `RPMh / pd_mode=4` 层**。
+  - **暴露缺陷 — 醒后 Wi-Fi 自动关闭且无法重新开启（`实测` 100% 定位）**：
+    - iSC 日志显示 Wi-Fi 进退 MHI M3 与 PCIe4 ASPM 均正常（`MHI M3 entered -> MHI M3 exited to M0`, `ASPM exit restored`, `mhi ee=2 state=2`），硬件 WCN7850 仍在运行（CE3 `hp=108 tp=108` 已消费 WMI 命令，CE2 status ring `hp=104` 已写回 17 条响应），但驱动 `cached-hp=36` 停滞、`irq=1/36821 msi=33899` 永久冻结，WMI credits 归零导致每次 `WMI_PDEV_SET_PARAM (16387)` 超时 `-11`（`wmi_stuck()` 继而触发 `mhi_force_rddm_mode()`、`radio request failed: -11`）。
+    - **代码根因（[X1EWifi.cpp](../../tools/stage1-kc/native-wifi/X1EWifi.cpp) 三处联动缺陷）**：
+      1. `msiIrq()` 在检测到 `gWifiParkRequested != 0 || gWifiSuspended != 0` 时写入 `gDbi.w32(0x82C, 0xffffffffu)` 屏蔽全部 32 路 DWC PCIe iMSI Group 0 中断，但 `setPowerState(kOn)` **从未将 `0x82C` 清回 `0`**；
+      2. `setPowerState(kOn)` 先重新开启了 GIC SPI 141（INTID 173）、退 M3 并开射频，直到函数末尾才将 `gWifiSuspended` 清为 `0`，导致唤醒后第一条 MSI 冲进 `msiIrq()` 即命中 `gWifiSuspended == 1` 并当场把 `0x82C` 永久锁死为 `0xffffffffu`；
+      3. `setPowerState(kOff/kOn)` 仅检查 `st.state == NW_STA_OFF` / `!= NW_STA_OFF` 等待射频切换，而 `nw_wifi_power()` 会同步改写 `status.state`（真正异步执行看 `nw_wifi_teardown_pending()`），导致循环 0 ms 假退出。
+- **修复落盘与新 KC 重编验收（2026-12-20 20:27，实测 PASS）**：
+  - **代码修改（[X1EWifi.cpp](../../tools/stage1-kc/native-wifi/X1EWifi.cpp)）**：① 引入独立原子标志 `gWifiIrqMasked` 与 `gWifiSuspended` 解耦，`msiIrq()` 仅以 `gWifiIrqMasked` 判断是否抑制中断；② `setPowerState(kOff)` 停放 worker 后显式置 `gWifiIrqMasked=1`、写 `0x82C=0xffffffffu` 并关 SPI 141；③ `setPowerState(kOn)` 在开 SPI 141 之前先清 `gWifiIrqMasked=0`、完整恢复 DWC iMSI `0x820/0x824/0x828/0x82C=0` 并读回冲刷，再清 `0x830` 残留与开中断，并在解除停放前排队退 M3；④ 进睡/醒后射频等待改为结合 `!nw_wifi_teardown_pending()`；⑤ 在 `debug.x1e_wifi_sleep_stats` 与 `setPowerState(kOn)` 日志新增 `irq_masked` / `imsi_mask` 遥测。
+  - **Linux 重编与离线/单测验收（`X1E_KC_PROFILE=26C60 KC_ONLY=1`，28 s，PASS）**：
+    - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`verify_26c60.py` 全绿），SHA-256 `4437ff814863997f87683681ef09c038d5e8465be65788afc8ec8a97a8929b0d`（已确认内含 `imsi_mask=` 新遥测字符串）；
+    - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `22b354336401cad83e262865d286c66877ee8d2a96c92d5d46dae3d4f938dda4`；
+    - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、`tools/macos`（11/11）、ASan+UBSan（`test_sleep_board_power`、`test_gpu_slumber`、`test_gpu_dcvs`）。
+  - **下一步回 macOS 复测**：
+    1. 复跑 `pd_mode=0 / rpmh_mask=0 / max_s=30` 开盖 `pmset sleepnow`，核对唤醒后 Wi-Fi 自动恢复连网且 `sysctl -b debug.x1e_wifi_sleep_stats | tr -d '\0'` 显示 `irq_masked=0 imsi_mask=0x0 wake_ok=1`、`irq` 计数持续递增；
+    2. 确认 Wi-Fi 全绿后，按原计划逐级推进 `rpmh_mask=0x42` → `pd_mode=1..4` 分层定位 `19:53` 深睡重启原因。
+
 ---
 
 ## 4. 关联生态小工具（待补充仓库地址）

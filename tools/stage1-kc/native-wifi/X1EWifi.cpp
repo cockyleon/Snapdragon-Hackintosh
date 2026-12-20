@@ -130,6 +130,7 @@ volatile uint32_t gWifiDriverReady = 0u;
 volatile uint32_t gWifiParkRequested = 0u;
 volatile uint32_t gWifiWorkerParked = 0u;
 volatile uint32_t gWifiSuspended = 0u;
+volatile uint32_t gWifiIrqMasked = 0u;
 volatile uint32_t gWifiEnteredM3 = 0u;
 volatile uint32_t gWifiSleepOk = 0u;
 volatile uint32_t gWifiWakeOk = 0u;
@@ -642,8 +643,7 @@ uint64_t gMsiRouter = 0;
 
 void msiIrq(void *)
 {
-    const bool sleeping = (__atomic_load_n(&gWifiParkRequested, __ATOMIC_ACQUIRE) != 0u) ||
-                          (__atomic_load_n(&gWifiSuspended, __ATOMIC_ACQUIRE) != 0u);
+    const bool masked = (__atomic_load_n(&gWifiIrqMasked, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t status = gDbi.r32(0x830);
     if (status) {
         gDbi.w32(0x830, status); // W1C: drop level line before EOI
@@ -651,7 +651,7 @@ void msiIrq(void *)
         __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
         __atomic_fetch_or(&gMsiIrqBits, status, __ATOMIC_RELAXED);
         __atomic_add_fetch(&gMsiIrqCount, 1ULL, __ATOMIC_RELAXED);
-    } else if (!sleeping) {
+    } else if (!masked) {
         const uint32_t empty = gMsiIrqEmpty + 1u;
         gMsiIrqEmpty = empty;
         if (empty > 100000u) {
@@ -660,7 +660,7 @@ void msiIrq(void *)
             gMsiStormFallback = true;
         }
     }
-    if (sleeping) {
+    if (masked) {
         gDbi.w32(0x82C, 0xffffffffu);
         return;
     }
@@ -1403,16 +1403,19 @@ int wifiSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
         return EPERM;
     nw_wifi_m3_info m3 = {};
     (void)nw_wifi_m3_state(&m3);
-    char buf[320];
+    char buf[384];
+    const uint32_t imsiMask = gDbi.va ? gDbi.r32(0x82C) : 0xffffffffu;
     int n = snprintf(
         buf, sizeof(buf),
-        "mode=%u ready=%u suspended=%u parked=%u in_m3=%u sleep_ok=%u wake_ok=%u cancel=%u "
+        "mode=%u ready=%u suspended=%u parked=%u irq_masked=%u imsi_mask=%#x in_m3=%u sleep_ok=%u wake_ok=%u cancel=%u "
         "m3_state=%u m3_ent=%u m3_exit=%u m3_fail=%u m3_err=%d mhi_dev=%u mhi_pm=%#x "
         "last_sleep_ms=%llu last_wake_ms=%llu",
         __atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gWifiDriverReady, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gWifiSuspended, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gWifiWorkerParked, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWifiIrqMasked, __ATOMIC_ACQUIRE),
+        imsiMask,
         __atomic_load_n(&gWifiEnteredM3, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gWifiSleepOk, __ATOMIC_RELAXED),
         __atomic_load_n(&gWifiWakeOk, __ATOMIC_RELAXED),
@@ -1915,7 +1918,7 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
         for (uint32_t waited = 0; waited < 1500u; waited += 10u) {
             nw_wifi_status st = {};
             nw_wifi_status_get(&st);
-            if (st.state == NW_STA_OFF) {
+            if (st.state == NW_STA_OFF && !nw_wifi_teardown_pending()) {
                 radioStopped = true;
                 break;
             }
@@ -1965,13 +1968,18 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
             }
         }
         __atomic_store_n(&gWifiEnteredM3, m3Ok ? 1u : 0u, __ATOMIC_RELEASE);
-        // 4. 停放 worker 线程并屏蔽 GIC SPI 141，彻底消除休眠期间的 BAR0 访问与中断干扰
+        // 4. 停放 worker 线程并屏蔽 DWC iMSI + GIC SPI 141，彻底消除休眠期间的 BAR0 访问与中断干扰
         __atomic_store_n(&gWifiParkRequested, 1u, __ATOMIC_RELEASE);
         wifiWake();
         for (uint32_t waited = 0; waited < 500u; waited += 10u) {
             if (__atomic_load_n(&gWifiWorkerParked, __ATOMIC_ACQUIRE) != 0u)
                 break;
             IOSleep(10);
+        }
+        __atomic_store_n(&gWifiIrqMasked, 1u, __ATOMIC_RELEASE);
+        if (gDbi.va) {
+            gDbi.w32(0x82C, 0xffffffffu);
+            (void)gDbi.r32(0x82C);
         }
         if (__atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE)) {
             (void)armcpu_spi_set_enabled(32u + kWifiMsiSpi, false);
@@ -1991,13 +1999,29 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
         return kIOPMAckImplied;
     }
 
-    // kOn: 严格逆序唤醒（解屏 SPI141 -> 解除停放 -> 退 M3 回 M0 -> 开射频 -> 开 AWDL）
+    // kOn: 严格逆序唤醒（恢复 ASPM -> 清中断屏蔽标志并恢复 DWC iMSI 0x820..0x82C -> 解屏 SPI141 -> 解除停放 -> 退 M3 回 M0 -> 开射频 -> 开 AWDL）
     if (__atomic_load_n(&gWifiSuspended, __ATOMIC_ACQUIRE) == 0u)
         return kIOPMAckImplied;
     const uint64_t t0 = pNowMs();
-    // Campaign B2: 唤醒第一顺序先恢复 PCIe4 ASPM 寄存器，再解屏 SPI141 并退出 MHI M3
+    // Campaign B2: 唤醒第一顺序先恢复 PCIe4 ASPM 寄存器，再解除 iMSI/SPI141 屏蔽并退出 MHI M3
     wifiAspmExitSleep();
     x1epower::markQuiesced(x1epower::kQuiesceWifi, false);
+    // 必须在重新开启 DWC iMSI / GIC SPI 141 之前清零 gWifiIrqMasked，避免首个唤醒 MSI 误触发 0x82C 永久自屏蔽
+    const bool wasM3 = __atomic_exchange_n(&gWifiEnteredM3, 0u, __ATOMIC_ACQ_REL) != 0u;
+    if (wasM3) {
+        nw_wifi_m3_request(0);
+    }
+    __atomic_store_n(&gWifiIrqMasked, 0u, __ATOMIC_RELEASE);
+    uint32_t imsiMaskRb = 0xffffffffu;
+    if (gDbi.va) {
+        if (gMsiAddr) {
+            gDbi.w32(0x820, gMsiAddr);
+            gDbi.w32(0x824, 0u);
+        }
+        gDbi.w32(0x828, 0xffffffffu);
+        gDbi.w32(0x82C, 0u);
+        imsiMaskRb = gDbi.r32(0x82C);
+    }
     if (__atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE)) {
         if (gDbi.va) {
             const uint32_t stale = gDbi.r32(0x830);
@@ -2008,11 +2032,7 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
         }
         (void)armcpu_spi_set_enabled(32u + kWifiMsiSpi, true);
     }
-    const bool wasM3 = __atomic_exchange_n(&gWifiEnteredM3, 0u, __ATOMIC_ACQ_REL) != 0u;
     __atomic_store_n(&gWifiParkRequested, 0u, __ATOMIC_RELEASE);
-    if (wasM3) {
-        nw_wifi_m3_request(0);
-    }
     wifiWake();
     if (wasM3) {
         nw_wifi_m3_info m3 = {};
@@ -2030,20 +2050,23 @@ IOReturn X1EWifi::setPowerState(unsigned long powerStateOrdinal, IOService *what
     }
     nw_wifi_power(1);
     wifiWake();
-    for (uint32_t waited = 0; waited < 1500u; waited += 10u) {
+    bool radioStarted = false;
+    for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
         nw_wifi_status st = {};
         nw_wifi_status_get(&st);
-        if (st.state != NW_STA_OFF)
+        if (!nw_wifi_teardown_pending()) {
+            radioStarted = (st.state != NW_STA_OFF);
             break;
+        }
         IOSleep(10);
     }
     x1e_wifi_awdl_radio_power(1);
     __atomic_store_n(&gWifiSuspended, 0u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gWifiWakeOk, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gWifiLastWakeMs, pNowMs() - t0, __ATOMIC_RELEASE);
-    xlog("setPowerState(kOn): done in %llu ms (was_m3=%d)\n",
+    xlog("setPowerState(kOn): done in %llu ms (was_m3=%d radio_on=%d imsi_mask=%#x)\n",
          static_cast<unsigned long long>(__atomic_load_n(&gWifiLastWakeMs, __ATOMIC_RELAXED)),
-         wasM3 ? 1 : 0);
+         wasM3 ? 1 : 0, radioStarted ? 1 : 0, imsiMaskRb);
     return kIOPMAckImplied;
 }
 
