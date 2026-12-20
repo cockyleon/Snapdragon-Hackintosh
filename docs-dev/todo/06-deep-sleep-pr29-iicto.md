@@ -476,7 +476,36 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
     - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_sleep_board_power`。
   - **ESP 部署验收（2026-12-20 22:34 实测 PASS）**：
     - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 通过（备份至 `build/esp-backup/UniXNU-20261220-223422`，`SHA-256 verified`，`BootNext=0003`，`BootOrder=0003,0000,0001` 未改动）。
-  - **下一步回 macOS 复测**：直接按阶梯开盖复测 `pd_mode=2`（`rpmh_mask=0x42, max_s=20`）→ `pd_mode=3` → `pd_mode=4`（原生 `PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND`）。
+  - **下一步回 macOS 复测（已于 `22:40–22:55` 全阶实机验收通过，见 `§3.16`）**：直接按阶梯开盖复测 `pd_mode=2`（`rpmh_mask=0x42, max_s=20`）→ `pd_mode=3` → `pd_mode=4`（原生 `PSCI_CPU_OFF + PSCI_SYSTEM_SUSPEND`）。
+
+### 3.16 `c62ed45e` KC `pd_mode=2 → 3 → 4` 原生深度睡眠全阶实机通关验收（2026-12-20 22:39–22:56，实测 PASS）
+- **内核身份与开机基线（✅ `实测` PASS）**：
+  - `kern.uuid=6DC300DE-DC82-31DE-A948-19B9B5A01F2B`（与 `c62ed45e` KC 逐字节一致），`kern.boottime=2026-12-20 22:37:34`，AC 供电 `33% -> 37%`；
+  - `x1e-cdsp-npu-boot.sh` 再次稳定完成 `VPU quiet after login, starting CDSP -> transport ready`（`npud online`, `stage=11 glinkUp=1 invOk=26 invErr=0`），NVRAM（`lastGen=123 errs=0`）、EAN（`fails=0`）、Wi-Fi 5 GHz（`5180 MHz, 1729.6 Mbps, err=0`）全绿；
+  - 实测前置技巧：未配 `x1e-sleep=1` 时须先读取 `machdep.x1e_rpmh_tcs` 触发 `x1e_s2idle_hw_setup()`（`psci_pd: ready=1`），再写 `sysctl -w debug.x1e_sleep_pd_mode=<N>`，否则首次直接写会返回 `value is not available`。
+- **三阶连续开盖 `pmset sleepnow`（`rpmh_mask=0x42 / max_s=20`）实机结果（✅ 全阶 PASS）**：
+  1. **`pd_mode=2`（22:40:29 → 22:41:15，全 12 核 `PSCI_CPU_SUSPEND` PowerDown，✅ PASS）**：
+     - `machdep.x1e_sleep`：`count=1 aborts=0 last_reason=timer(5) last_ms=20201 ok=111 pd=2/111/0/0/0(0) err=0(0) rpmh=0x42/flushed(11/11)`，`psci_pd: ok=111 inl=0 den=0 err=0(0)`（100% 坐实 `b28714a` 的 `at s1e1r + PAR_EL1` 栈顶保护彻底修复次核 Data Abort）；
+     - 全外设零错恢复：GPU Slumber `warm=1 fail=0 (4.464 ms)`、Wi-Fi `m3_ent=1 m3_exit=1 imsi_mask=0 (34 ms)`（醒后 `5765 MHz / 960.7 Mbps / err=0`）、DPU/eDP D3 `1/1`、GDSC `coll=0x3ff03 rest=0x3ff00 to=0`、NVMe/USB/BT/Audio 均 `1/1`；醒后 NPU 回归 `x1e_npu_bench --w8a8-small` `rc=0 max_err=0.000756`。
+  2. **`pd_mode=3`（22:42:05 → 22:42:50，系统级 `sys_st=0x4200c354`，✅ PASS）**：
+     - `machdep.x1e_sleep`：`count=2 aborts=0 last_reason=timer(5) last_ms=20000 total_ms=40201 ok=221 ss3=99/0 pd=3/221/0/0/0(0) err=0(0) rpmh=0x42/flushed(11/11)`，`psci_pd: ok=221 inl=0 den=0 err=0(0)`（99 次系统级 PowerDown 0 失败）；
+     - 全外设恢复：GPU Slumber `warm=2 fail=0 (4.610 ms)`、Wi-Fi `2/2 (32 ms, imsi_mask=0, 5180 MHz / 1297.1 Mbps)`、DPU/eDP D3 `2/2`、GDSC `2/2 to=0`、NVMe/BT/Audio `2/2`；醒后 NPU `calls=356 err=0`、`x1e_npu_bench --w8a8-small` `rc=0 max_err=0.000756`（期间短时风扇 `3816 RPM / 46 °C` 实查为后台 `ReportCrashService 69%` 处理常规 `sirittsd`/`axassetsd` 日志所致，非内核异常）。
+  3. **`pd_mode=4`（22:52:31 → 22:53:16，原生 `PSCI_CPU_OFF` + `PSCI_SYSTEM_SUSPEND` + PDC + QTMR，✅ PASS）**：
+     - **`machdep.x1e_sleep`**：`count=3 aborts=0 last_reason=timer(5) last_ms=20029 total_ms=60230 ok=222 ss3=99/0 pd=4/222/0/0/0(0) err=0(0) rpmh=0x42/flushed(11/11) pdc=3/0x30000(0:0)`；
+     - **核心硬件断电实锤（`machdep.x1e_rpmh_tcs`）**：
+       - **`smem_now`：`apss(c=1,ms=19998)`**（`20,029 ms` 睡眠窗口内 **APSS 整簇硬件真实断电 `19,998 ms`，占比 `99.85%`**！）；
+       - **`pdc`**：`arms=1 last_mask=0x4 wakes(lid=0,spmi=0,qtmr=1) qtmr(m=1,att=1,slices=1)`（PDC 武装与常电 QTMR 定时唤醒首次实机闭环）；
+       - **`x1e-rpmh`**：`flushes=3 last=flushed(s=11,w=11,disarm=1,busy=0,amc=0,foreign=0,wakers=0)`；
+     - **全栈醒后零回归验证（✅ PASS）**：
+       - Wi-Fi：`sleep_ok=3 wake_ok=3 m3_ent=3 m3_exit=3 m3_fail=0 imsi_mask=0 last_wake_ms=33`，自动重连 `5765 MHz / RSSI -46 / 864.8 Mbps / err=0`；
+       - CDSP / NPU：**跨整簇 APSS 断电后完全存活**——`x1e-ane-stat` `stage=11 glinkUp=1 invOk=386 invErr=0`、`npud online hmx=1 mhz=1401 vtcm=8192KB`、`calls=360 err=0`、`x1e_npu_bench --w8a8-small` `rc=0 max_err=0.000756`；
+       - 显示 / GPU / 外设 / 存储：DPU `pause_ok=3 resume_ok=3`、eDP D3 `d3=3 ok=3 fail=0`、Board GDSC `sleeps=3 coll=0x3ff00 rest=0x3ff00 to=0`、GPU Slumber `entries=3 wakes=3`（整簇断电后 1 次 `err=5` 冷重载 `140.9 ms` 自愈，`lock=0, gx=1`）、NVMe/BT/Audio `3/3`、NVRAM `lastGen=124 errs=0`、EAN `fails=0`、VPU33 `st=20 err=0`、EC `42 °C / 3406 RPM`。
+- **附带观察到的 2 处低危细节（待后续顺手复核，不阻塞合盖长睡实测）**：
+  1. `debug.x1e_usb_sleep_stats` 在第 2、3 轮睡眠后显示 `sleep_ok=3 wake_ok=1 halted_mask=0 c0(gctl=0,p2=0,p3=0)`（第 1 轮正常恢复 `wake_ok=1` 后，后两轮 `gDwc3SleepSave[i].saved` 未置位导致 `x1eUsbPostWake()` 未自增 `wake_ok`；待插 U 盘/扩展坞复核连睡 2 次后 USB 热插拔是否正常）；
+  2. 33% 刚插电冷启时 `debug.x1e_audio_status` 初始自检仍带 `diag=5020000`（`paRec=0/0`，未触发播放态复位）；待离电低电压时单独播音验证 `recoverWsa884xPa()` 与 `CONFIG_2S` 恢复路径。
+- **下一步动作**：
+  - 当前已将 `debug.x1e_sleep_max` 复归 `0`（保持 `enable=1 / pd_mode=4 / rpmh_mask=0x42` 免改 ESP 热态），可直接做**离电真实合盖深睡（5–15 分钟或更长）→ 开盖唤醒**验证 Lid PDC 138 唤醒耗时、整机功耗压降与长时间跨深睡时钟精度；
+  - 若离电合盖长睡实测通过，即可将 `x1e-sleep=1 x1e-gpu-slumber=1` 固化至 `config/unixnu.toml`（并决定是否保留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`），合并 `exp/deep-sleep-pr29` 回 `dev` 闭环 `T06`。
 
 ---
 
