@@ -205,6 +205,8 @@ constexpr uint32_t kChanBand6Ghz = 0x2000u;
 bool gAssocModern;
 bool gJoinPending;
 bool gDriverAvailablePosted;
+bool gDriverAvailableOnPowerOn;
+bool gClientSeen;
 unsigned gScanCursor, gScanning, gResultsShown;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
@@ -298,6 +300,12 @@ int post_event(uint32_t code, const void *payload, size_t length)
     if (code != kEvScanDone || error)
         log("a80211: event %u (%u bytes) -> %d\n", code, static_cast<unsigned>(length), error);
     return error;
+}
+void post_driver_available()
+{
+    driver_availability_event ev{};
+    ev.available = 1;
+    post_event(kEvDriverAvailable, &ev, sizeof ev);
 }
 void post_link(bool up)
 {
@@ -1127,6 +1135,8 @@ int apple80211(bool set, apple80211req &rq)
                     gLinkSuppressed = false;
                     x1e_wifi_awdl_radio_power(1);
                     x1e_wifi_wake();
+                    if (!__atomic_exchange_n(&gDriverAvailableOnPowerOn, true, __ATOMIC_ACQ_REL))
+                        post_driver_available();
                     post_event(kEvPowerChanged, nullptr, 0);
                     return 0;
                 }
@@ -1148,6 +1158,7 @@ int apple80211(bool set, apple80211req &rq)
                 gRsnIeOverrideLen = 0;
                 gAssocResult = kAssocFailed;
                 __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+                __atomic_store_n(&gDriverAvailableOnPowerOn, false, __ATOMIC_RELEASE);
                 nw_wifi_disconnect();
                 post_link_down(false, 0);
                 log("a80211: radio off (%s)\n", board ? "the board's join pauses until power on" : "no board join");
@@ -1158,6 +1169,8 @@ int apple80211(bool set, apple80211req &rq)
             nw_wifi_power(on);
             x1e_wifi_awdl_radio_power(on ? 1 : 0);
             x1e_wifi_wake();
+            if (on && !__atomic_exchange_n(&gDriverAvailableOnPowerOn, true, __ATOMIC_ACQ_REL))
+                post_driver_available();
             post_event(kEvPowerChanged, nullptr, 0);
             return 0;
         }
@@ -1310,11 +1323,8 @@ int apple80211(bool set, apple80211req &rq)
             for (const unsigned bit : kExtraCaps)
                 out.raw[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
         }
-        if (!__atomic_exchange_n(&gDriverAvailablePosted, true, __ATOMIC_ACQ_REL)) {
-            driver_availability_event ev{};
-            ev.available = 1;
-            post_event(kEvDriverAvailable, &ev, sizeof ev);
-        }
+        if (!__atomic_exchange_n(&gDriverAvailablePosted, true, __ATOMIC_ACQ_REL))
+            post_driver_available();
         return answer_bytes(rq, out.raw, kCardCapsBytes);
     case kPhyMode: { // {version, supported, active}: 0x2 a, 0x4 b, 0x8 g, 0x10 n, 0x80 ac, 0x100 ax (W8)
         w[0] = 1;
@@ -1448,6 +1458,7 @@ int handle(unsigned long cmd, apple80211req &rq, bool viaClient)
 {
     if (cmd != X1E_SIOCGA80211 && cmd != X1E_SIOCSA80211)
         return EOPNOTSUPP;
+    __atomic_store_n(&gClientSeen, true, __ATOMIC_RELEASE);
     const uint32_t len = rq.req_len;
     const int32_t val = rq.req_val;
     const bool set = cmd == X1E_SIOCSA80211;
@@ -1485,10 +1496,13 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_a80211_log, CTLTYPE_OPAQUE | CTLFLA
 
 extern "C" void x1e_a80211_driver_available(void)
 {
-    driver_availability_event ev{};
-    ev.available = 1;
-    __atomic_store_n(&gDriverAvailablePosted, true, __ATOMIC_RELEASE);
-    post_event(kEvDriverAvailable, &ev, sizeof ev);
+    // X1EWifi now attaches via IO80211InterfaceRole (~4 s) well before BSD assigns en0
+    // and airportd launches (~28-31 s). Only mark gDriverAvailablePosted once a userspace
+    // Apple80211 client has actually bound; otherwise airportd misses event 55 and aborts
+    // every Auto-Join with error 37 (DriverUnavailable).
+    if (__atomic_load_n(&gClientSeen, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&gDriverAvailablePosted, true, __ATOMIC_RELEASE);
+    post_driver_available();
 }
 
 extern "C" void x1e_a80211_init(void)
@@ -1642,8 +1656,10 @@ extern "C" void x1e_a80211_post_wake(void)
     post_link_down(true, 1);
     if (pending)
         post_association_result();
+    __atomic_store_n(&gDriverAvailableOnPowerOn, true, __ATOMIC_RELEASE);
+    post_driver_available();
     post_event(kEvPowerChanged, nullptr, 0);
-    log("a80211: post_wake link_down + power_changed posted\n");
+    log("a80211: post_wake link_down + driver_available + power_changed posted\n");
 }
 
 extern "C" void x1e_a80211_link_update(const nw_wifi_status *status)

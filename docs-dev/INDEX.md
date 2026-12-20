@@ -30,7 +30,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | 🔧 `168470ce` KC 已部署 `/boot` ESP 待复测 | 已完成 00:54 冻屏 iSC 根因定位（GPU CP 卡死+30s 超时窗口，与 `platform-name` 无关）；已合入 A1–A4（`platform-name`/`IORTC`/Wi-Fi #33/FastRPC 收口）与 GPU 抓现场/快速自愈（10s 兜底），完成 `26C60` KC (`168470ce`) 重编、`/boot` ESP 部署与双端仓库对齐，待进 macOS 实机验收 | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
+| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | 🔧 待 Linux `KC_ONLY=1` 重编 Wi-Fi `event 55` 修复 | `168470ce` 实机验收：**A1(`platform-name`)/A2(`IORTC`)/A4(FastRPC)/AWDL/GPU 基线全绿**（零 Siri 崩溃）；定位并修复 A3 角色匹配提前至 `4.4 s` 触发 `x1e_a80211_driver_available()` 毒化 `gDriverAvailablePosted` 致 `airportd` 报 `DriverUnavailable(37)` 不自动连网回归，已落盘 `X1EApple80211.cpp` 待 Linux 重编 KC 复测 | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---

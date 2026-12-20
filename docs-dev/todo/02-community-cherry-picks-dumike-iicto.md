@@ -1,7 +1,7 @@
 ---
 id: T02
 title: 社区精选借鉴（dumike/yoga-83ed-macos-handoff + iicto/X1EAudio-MicNS & X1EControlBar）
-status: deployed-pending-macos-verify
+status: verified-with-wifi-fix-pending-kc-rebuild
 priority: P2
 env: macos + linux
 needs_kc_rebuild: true
@@ -120,7 +120,28 @@ updated: 2026-12-21
    - 二进制特征串全命中：`ArmDTPlatform: platform-name unavailable`、`IORTC`、`IO80211InterfaceRole`、`IO80211VirtualInterfaceRole`、`WaitFence(IRQ) FAST HANG`、`fast-rbbm-hang-irq`、`fast-fence-stall`、`x1e-gpu-hang-ms`；
    - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`405/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_gpu_slumber` & `test_sleep_board_power`。
 
-### 5.3 进 macOS 后验收清单
-1. **平台与 Siri（A1 + A2）**：核对 `ioreg -p IODeviceTree -d 1 -l | grep platform-name`（应为 `"x1e80100"`）、`ioreg -l -w0 -p IOService -n IOResources | grep IOResourceMatched` 含 `"IORTC"`；打开「系统设置 → Siri」不闪退，观察 `~/Library/Logs/DiagnosticReports/` 无新增 `sirittsd` / `axassetsd` / `SiriPreferenceExtension` 崩溃；
-2. **Wi-Fi 与 FastRPC（A3 + A4）**：验证冷启自动连网、深睡唤醒自动重连与 AWDL 正常挂载，传感器 `debug.x1e_fastrpc_status` 保持 `st=5 run=1 err=0`；
-3. **GPU 与用户态项**：正常日用观察 GPU 稳定性（若偶发卡死，确认 0.5–10 s 内自动软复位恢复并记录 `WaitFence(IRQ) FAST HANG` 故障寄存器）；按需在 macOS 终端安装已编好的 `X1EAudio-MicNS` / `x1e-battery-set` / `x1e-vt-encoderd`。
+### 5.3 进 macOS 实机验收结果（2026-12-21 01:21–01:28，`168470ce` / `kern.uuid=E8697A6E-F0DB-3B5B-8404-59E58BFA82B4`）
+1. **平台与 Siri（A1 + A2，`实测` ✅ PASS）**：
+   - `ioreg -p IODeviceTree -d 2 -l` 确认根节点 `K114cAP` 含 `"platform-name" = <"x1e80100">`；
+   - `ioreg -r -d 1 -l -w0 -c IOResources` 确认 `"IOResourceMatched"` 含 `"IORTC"` 且 `"IORTC" = "IOService"`；
+   - `SiriPreferenceExtension`、`axassetsd`、`assistantd` 均正常拉起，`01:21:37` 开机后 `~/Library/Logs/DiagnosticReports/` 与 `/Library/Logs/DiagnosticReports/` **零新增** `sirittsd` / `axassetsd` / `SiriPreferenceExtension` / `assistantd` 崩溃报告。
+2. **FastRPC、AWDL 与其余基线模块（A4 + 回归，`实测` ✅ PASS）**：
+   - `debug.x1e_fastrpc_status`：`st=5 run=1 open=1 reg=1 smmu=1 cb=71 tx=3215 rx=3214 calls=3210 ok=656 miss=3 wr=533 ram=294 err=0`，`X1ESensors` `act=1 req=202 respOk=202 respErr=0 cname="tcs3408"`；
+   - AWDL（`findAwdlEthernet()` 角色匹配）：`debug.x1e_wifi_awdl_stats` `started=1 attached=1 power=1 sync=1 drv_en=1 services=7 coex2g=0`，`wifip2pd` 正常接管 `awdl0`；
+   - 其余基线全绿：蓝牙 `BCM_4355` `State: On`、音频 `X1EAudioStatus st=70 err=0 paRec=0/0`、90 Hz 显示 `Underrun=0`、CPU `gov=4`、深睡配置 `x1e_sleep_enable=1 pd_mode=4`、GPU Slumber `mode=1 fail=0`、`x1e_gpu_xring_stats to=0`、`check-bootargs-len.py` `405/1023 B`。
+3. **A3（`X1EWifi.cpp` 角色匹配）引发的 Wi-Fi 未第一时间自动连网回归（`实测` ❌ 复现并 100% 根因闭环，已落盘修复待 Linux 重编 KC）**：
+   - **现象（`实测`）**：开机登录桌面后 Wi-Fi 未第一时间自动连接，延迟约 `74 s`（开机 `31.5 s` 网卡就绪，直至 `91.7 s` 触发 60 秒兜底后台扫网、`105.1 s` 才完成关联与 DHCP）。
+   - **完整证据链（`debug.x1e_wifi_a80211_log` + `/usr/bin/log show --last boot` `airportd`）**：
+     1. 改动前（`3fd40792`），`X1EWifi.cpp::findX1EEthernet()` 匹配 `IOInterfaceName == "en0"`，会在 `IOSleep(1000)` 中阻塞至 BSD 分配 `en0`（约 `t = 31.5 s`，此时 `airportd` 已于 `t = 28.2 s` 启动并就绪）；
+     2. 改动后（`8078358`），`findX1EEthernet()` 改按 `IO80211InterfaceRole == "Infrastructure"` 匹配（`X1EEthernet::start()` 早在 BSD 分配 `en0` 前 27 秒即已发布），导致 `ethAttach()` 在 **`t = 4.163 s`** 立刻返回，`worker` 随即拉起射频并在 **`t = 4.418 s`** 调用 `x1e_a80211_driver_available()`：
+        - `4.418 a80211: event 55 (248 bytes) -> 0` 发向空内核（早于 `airportd` 启动 `24 s`、早于 `en0` 挂入 BSD `27 s`）；
+        - 同时把 **`gDriverAvailablePosted` 永久置为 `true`**；
+     3. 至 `t = 31.487 s`（`01:22:05.256`）`airportd` 发现 `en0` 并首次查询 `kCardCaps`（`req 2 uc get type 12`）时，`X1EApple80211.cpp:1313` 见 `gDriverAvailablePosted == true` 直接跳过补发 `event 55`（`APPLE80211_M_DRIVER_AVAILABLE`），后续 `power set 1`（`31.654 s`）亦未补发；
+     4. 整次开机期间 `airportd` 从未收到 `event 55`，`CWFAutoJoinManager` 永久停留在 `DriverUnavailable` 状态：`01:22:05.516`（开机）、`01:22:25.548`/`25.694`（用户登录）、`01:23:20.312`（连网后）乃至 `01:25:21.369`（开机 4 分钟后）**每一次 Auto-Join 全部被秒拒**：
+        `AUTO-JOIN: Auto-join aborted (requeued=0, cancelled=0, error=(37 'driver not available'), reason=DriverUnavailable)`（若直接深睡唤醒同样会命中 `DriverUnavailable`）。
+   - **已落盘修复（[X1EApple80211.cpp](../../tools/stage1-kc/native-wifi/X1EApple80211.cpp)，保留 A3 角色匹配抗漂移优势）**：
+     1. 新增 `gClientSeen`（首次进入 `handle()` 置位）：`x1e_a80211_driver_available()` 在 `gClientSeen == false`（开机 `t = 4.4 s` 早于 `airportd`）时不再提前置位 `gDriverAvailablePosted`，避免毒化后续 `kCardCaps` 补发；
+     2. 新增 `gDriverAvailableOnPowerOn`（`power set 0` 清零）：`case kPower` 打开射频（`on == true`，含幂等 `already on` 分支，此时 `airportd` 已 100% 完成 `interfaceAdded` 与 `keventMonitor` 注册）与 `x1e_a80211_post_wake()` 均确保随 `kEvPowerChanged` 一并发送 `kEvDriverAvailable`（`event 55`），同时覆盖冷启、`airportd` 重启与深睡唤醒三条路径。
+   - **下一步（切 Linux 跑 `KC_ONLY=1` 一趟闭环）**：
+     - `KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh && python3 tools/stage1-kernel/verify_stage1.py && sudo bash tools/deploy-esp.sh --esp /boot`；
+     - 回 macOS 复测冷启 Wi-Fi 秒级自动连网（确认 `airportd` 零 `DriverUnavailable`、`debug.x1e_wifi_a80211_log` 在 `31.x s` 出现 `event 55`）及一次短深睡唤醒自动重连，全绿后即可将 A1–A4 与 GPU 快速自愈汇入 `docs-dev/done/`。
