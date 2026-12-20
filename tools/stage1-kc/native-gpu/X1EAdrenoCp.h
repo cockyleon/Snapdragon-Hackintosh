@@ -148,7 +148,6 @@ struct X1EGpuSlumberStats {
 };
 void     x1eGpuGetSlumberStats(X1EGpuSlumberStats *out);
 bool     x1eGpuIsSlumbering();
-bool     x1eGpuHoldGxForClientTest();
 bool     x1eGpuTryEnterSlumber(bool forceWaitIdle);
 X1ESlumberEnterResult x1eGpuTryEnterSlumberEx(bool forceWaitIdle);
 bool     x1eGpuWakeFromSlumber();

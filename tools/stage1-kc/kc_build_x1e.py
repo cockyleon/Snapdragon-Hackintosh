@@ -15,6 +15,58 @@ SEGADDRS_JSON = Path(os.environ.get("SEGADDRS_JSON", str(ROOT / "build/xnu-x1e/s
 spec = importlib.util.spec_from_file_location("kc_build", DVM / "scripts/kc-build.py")
 source = spec.loader.get_data(spec.origin).decode()
 source = source[: source.rindex("\nmain()")]
+
+# Use best-fit gap placement for native kext segments so smaller kexts fill small
+# freed holes instead of fragmenting the large ~50-166 KiB __DATA gaps needed by
+# X1EGopDisplay, X1EAdrenoProbe, and X1ECdspNpu.
+_FIRST_FIT_ALLOC = """        def allocate(segment, size, align):
+            low, high = regions[segment]
+            cursor = low
+            for start, end in sorted(used):
+                if end <= cursor:
+                    continue
+                if start >= cursor + size:
+                    break
+                cursor = (max(cursor, end) + align - 1) // align * align
+            if cursor + size > high:
+                gaps, at = [], low
+                for start, end in sorted(used) + [(high, high)]:
+                    if start > at:
+                        gaps.append(min(start, high) - at)
+                    at = max(at, end)
+                raise SystemExit(f'no room for a {size:#x}-byte native kext {segment} (largest gap {max(gaps, default=0):#x})')
+            used.append((cursor, cursor + size))
+            return NEW_BASE + cursor"""
+
+_BEST_FIT_ALLOC = """        def allocate(segment, size, align):
+            low, high = regions[segment]
+            best = None
+            at = low
+            gaps = []
+            for start, end in sorted(used) + [(high, high)]:
+                if end <= at:
+                    continue
+                gap_end = min(start, high)
+                if gap_end > at:
+                    gaps.append(gap_end - at)
+                    aligned = (at + align - 1) // align * align
+                    if aligned + size <= gap_end:
+                        waste = (gap_end - at) - size
+                        if best is None or waste < best[0]:
+                            best = (waste, aligned)
+                at = max(at, end)
+                if at >= high:
+                    break
+            if best is None:
+                raise SystemExit(f'no room for a {size:#x}-byte native kext {segment} (largest gap {max(gaps, default=0):#x})')
+            cursor = best[1]
+            used.append((cursor, cursor + size))
+            return NEW_BASE + cursor"""
+
+if _FIRST_FIT_ALLOC not in source:
+    raise SystemExit("kc_build_x1e.py: expected allocate() block not found in kc-build.py")
+source = source.replace(_FIRST_FIT_ALLOC, _BEST_FIT_ALLOC, 1)
+
 module = importlib.util.module_from_spec(spec)
 sys.modules["kc_build"] = module
 sys.path.insert(0, str(DVM / "scripts"))

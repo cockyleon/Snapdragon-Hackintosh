@@ -54,6 +54,7 @@ bool     x1eGmuIsGxPowered();
 bool     x1eGmuIsHfiReady();
 void     x1eGmuPreSystemSleep();
 void     x1eGmuPostSystemWake();
+bool     x1eGmuSystemSleepGateClocks(bool sleep);
 
 struct X1EGpuFuseInfo {
     bool     fuseReadOk;
@@ -80,6 +81,7 @@ extern volatile int32_t gX1EGpuComputeBoost;
 extern volatile int32_t gX1EDdrBwFloor;
 extern volatile int32_t gX1EGpuSlumberMode;
 extern volatile int32_t gX1EGpuSlumberMs;
+extern volatile int32_t gX1EGpuSleepClkGate;
 extern volatile int32_t gX1EGpuOcMaxOpp;
 extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 

@@ -16,6 +16,7 @@
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
 #include "X1EPlatformShared.h"
+#include "../native-display/X1EPowerContract.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -29,8 +30,6 @@
 
 extern "C" {
 extern bool x1e_sleep_enabled(void);
-extern uint32_t x1e_sleep_get_stage(void);
-extern void x1e_sleep_checkpoint(const char *step);
 extern const uint8_t x1e_sqe_fw[];
 extern const uint32_t x1e_sqe_fw_size;
 extern const uint8_t x1e_zap_fw[];
@@ -293,8 +292,8 @@ struct GpuPtArena {
     IOBufferMemoryDescriptor *md = nullptr;
     IOMemoryMap *ncMap = nullptr;
     uint64_t *base = nullptr;
-    uint64_t pagePhys[MaxPages];
-    int16_t *hashIdx = nullptr; // heap-allocated in init() to keep kext __DATA compact
+    uint64_t *pagePhys = nullptr; // heap-allocated in init() to keep kext __DATA compact
+    int16_t *hashIdx = nullptr;   // heap-allocated in init() to keep kext __DATA compact
     uint32_t used = 0;
     uint64_t l2Blocks = 0;
 
@@ -319,6 +318,11 @@ struct GpuPtArena {
         if (!ncMap) return false;
         base = reinterpret_cast<uint64_t *>(ncMap->getVirtualAddress());
         memset(base, 0, MaxPages * 4096u);
+        if (!pagePhys) {
+            pagePhys = static_cast<uint64_t *>(IOMallocData(MaxPages * sizeof(uint64_t)));
+            if (!pagePhys) return false;
+        }
+        memset(pagePhys, 0, MaxPages * sizeof(uint64_t));
         if (!hashIdx)
             hashIdx = static_cast<int16_t *>(IOMallocData(kHashCap * sizeof(int16_t)));
         if (hashIdx) {
@@ -1591,11 +1595,6 @@ static X1ESlumberEnterResult enterSlumberLocked(bool forceWaitIdle)
         __atomic_add_fetch(&gCp.slumberBusySkips, 1ULL, __ATOMIC_RELAXED);
         return X1ESlumberEnterResult::kBusySkip;
     }
-
-    // Recheck under the CP lock after any drain that dropped it. This also
-    // covers a stale DCVS decision and explicit force-entry requests.
-    if (x1eGpuHoldGxForClientTest())
-        return X1ESlumberEnterResult::kBusySkip;
 
     gCp.savedAlwaysOnTicks = readAlwaysOnRawLocked();
     gCp.slumberEnterUs = nowUs();
@@ -3028,11 +3027,6 @@ void x1eGpuGetSlumberStats(X1EGpuSlumberStats *out)
     out->maxWakeUs         = __atomic_load_n(&gCp.slumberMaxWakeUs, __ATOMIC_RELAXED);
 }
 
-bool x1eGpuHoldGxForClientTest()
-{
-    return x1e_slumber::holdGxForClientTest(x1e_sleep_enabled(), x1e_sleep_get_stage());
-}
-
 bool x1eGpuIsSlumbering()
 {
     return __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
@@ -3066,35 +3060,39 @@ bool x1eGpuWakeFromSlumber()
 
 void x1eGpuPrepareForSystemSleep()
 {
-    const bool hold = x1eGpuHoldGxForClientTest();
-    if (hold)
-        x1e_sleep_checkpoint("gpu-pre");
-    x1eGmuPreSystemSleep();
-    if (!gCp.ready || !gCp.lock)
-        return;
-    x1eGpuFlushPendingTlb();
-    IOLockLock(gCp.lock);
-    __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
-    // Keep the submission gate and DCVS pause paired even when GX stays on.
-    if (hold) {
-        const bool asleep = x1eGpuIsSlumbering();
-        IOLockUnlock(gCp.lock);
-        x1e_sleep_checkpoint(asleep ? "gpu-already-asleep" : "gpu-skip-collapse");
+    if (!gCp.ready || !gCp.lock) {
+        x1eGmuPreSystemSleep();
         return;
     }
+    /* 先阻断外部提交并通知 GMU DCVS 停手，再单线程刷新 TLB、关断 GX 并门控非保留时钟 */
+    __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
+    x1eGmuPreSystemSleep();
+    const uint64_t t0 = mach_absolute_time();
+    x1eGpuFlushPendingTlb();
+    IOLockLock(gCp.lock);
     const bool ok = (enterSlumberLocked(true) == X1ESlumberEnterResult::kEntered);
+    bool clkGated = false;
+    if (ok) {
+        clkGated = x1eGmuSystemSleepGateClocks(true);
+    }
     IOLockUnlock(gCp.lock);
-    IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d gxPowered=%d\n",
-          ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
+    uint64_t elapsedNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &elapsedNs);
+    if (ok) {
+        x1epower::markQuiesced(x1epower::kQuiesceGpu, true);
+    } else {
+        (void)x1epower::cancelSystemSleep("X1EAdreno", "gpu-slumber-failed");
+    }
+    IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d clkGate=%d gxPowered=%d (%llu ms)\n",
+          ok ? 1 : 0, clkGated ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0, elapsedNs / 1000000ULL);
 }
 
 void x1eGpuResumeFromSystemSleep()
 {
-    const bool hold = x1eGpuHoldGxForClientTest();
-    if (hold)
-        x1e_sleep_checkpoint("gpu-post");
+    x1epower::markQuiesced(x1epower::kQuiesceGpu, false);
     if (gCp.ready && gCp.lock) {
         IOLockLock(gCp.lock);
+        (void)x1eGmuSystemSleepGateClocks(false);
         bool ok = wakeFromSlumberLocked();
         __atomic_store_n(&gCp.systemSleepBlocked, false, __ATOMIC_RELEASE);
         IOLockUnlock(gCp.lock);
@@ -3102,6 +3100,4 @@ void x1eGpuResumeFromSystemSleep()
               ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
     }
     x1eGmuPostSystemWake();
-    if (hold)
-        x1e_sleep_checkpoint(x1eGpuIsSlumbering() ? "gpu-wake-failed" : "gpu-post-done");
 }

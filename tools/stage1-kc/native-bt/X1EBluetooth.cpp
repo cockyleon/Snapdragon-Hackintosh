@@ -33,6 +33,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include "../native-display/X1EPlatformShared.h"
+#include "../native-display/X1EPowerContract.h"
 
 extern "C" {
 #include "X1EGeniUart.h"
@@ -42,6 +43,7 @@ extern "C" {
 void thread_set_thread_name(thread_t th, const char *name);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 extern volatile uint64_t x1e_bt_h4_pacfix_count;
 }
 
@@ -140,14 +142,15 @@ struct BtState {
     uint32_t irqWindowCount = 0;
     uint32_t workerPending = 0;
     uint32_t lastOpenGen = 0;
-
-    // S2Idle sleep/wake quiesce state
-    volatile uint32_t b2LoopActive = 0;
-    volatile uint32_t sleepRequested = 0;
-    volatile uint32_t workerParked = 0;
-    IONotifier *sleepNotifier = nullptr;
-    uint64_t sleepEntries = 0;
-    uint64_t sleepWakes = 0;
+    // M3: 系统睡眠停放与电源树遥测
+    volatile uint32_t sleepMode = 1u;
+    volatile uint32_t parkReq = 0u;
+    volatile uint32_t workerParked = 0u;
+    volatile uint32_t suspended = 0u;
+    volatile uint64_t sleepOk = 0;
+    volatile uint64_t wakeOk = 0;
+    volatile uint64_t lastSleepMs = 0;
+    volatile uint64_t lastWakeMs = 0;
     uint64_t sleepParkTimeouts = 0;
 
     // Backpressure staging for host RX frames when /dev/cu.BLTH FIFO is temporarily full
@@ -324,19 +327,19 @@ void wakeWorker()
 
 void btTtyWakeCb(void *)
 {
-    if (!__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE))
         wakeWorker();
 }
 
 void btTtyOpenCb(void *, uint32_t)
 {
-    if (!__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE))
         wakeWorker();
 }
 
 void btCoexNotifyCb(uint32_t)
 {
-    if (!__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE))
         wakeWorker();
 }
 
@@ -362,66 +365,8 @@ void btUartIrq(void *)
         __atomic_store_n(&gBt.irqStormFallback, true, __ATOMIC_RELEASE);
     }
 
-    if (!__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE))
         wakeWorker();
-}
-
-void btResumeFromSleep()
-{
-    if (__atomic_exchange_n(&gBt.sleepRequested, 0u, __ATOMIC_ACQ_REL) != 0u) {
-        __atomic_add_fetch(&gBt.sleepWakes, 1ULL, __ATOMIC_RELAXED);
-        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gBt.sleepRequested)));
-        wakeWorker();
-    }
-}
-
-IOReturn btSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
-                            void *messageArgument, vm_size_t)
-{
-    switch (messageType) {
-    case kIOMessageCanSystemSleep:
-        if (messageArgument)
-            acknowledgeSleepWakeNotification(messageArgument);
-        return kIOReturnSuccess;
-    case kIOMessageSystemWillSleep: {
-        __atomic_store_n(&gBt.sleepRequested, 1u, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&gBt.sleepEntries, 1ULL, __ATOMIC_RELAXED);
-        wakeWorker();
-        bool canTouchGeni = true;
-        if (__atomic_load_n(&gBt.b2LoopActive, __ATOMIC_ACQUIRE) != 0u) {
-            bool parked = false;
-            for (int i = 0; i < 200; i++) {
-                if (__atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE) != 0u) {
-                    parked = true;
-                    break;
-                }
-                IOSleep(1);
-            }
-            if (!parked) {
-                __atomic_add_fetch(&gBt.sleepParkTimeouts, 1ULL, __ATOMIC_RELAXED);
-                // Avoid concurrent RMW on GENI registers while worker is still active;
-                // worker disables RX IRQ itself as soon as it reaches the park point.
-                canTouchGeni = false;
-            }
-        }
-        if (canTouchGeni && gBt.se6.va && gBt.uart.initialized)
-            x1e_geni_uart_set_rx_irq(&gBt.uart, false);
-        if (messageArgument)
-            acknowledgeSleepWakeNotification(messageArgument);
-        return kIOReturnSuccess;
-    }
-    case kIOMessageSystemWillPowerOn:
-        btResumeFromSleep();
-        if (messageArgument)
-            acknowledgeSleepWakeNotification(messageArgument);
-        return kIOReturnSuccess;
-    case kIOMessageSystemWillNotSleep:
-    case kIOMessageSystemHasPoweredOn:
-        btResumeFromSleep();
-        return kIOReturnSuccess;
-    default:
-        return kIOReturnSuccess;
-    }
 }
 
 int h4EmitToUart(void *, const uint8_t *data, size_t len)
@@ -683,15 +628,14 @@ void runB2Loop()
     uint8_t rxChunk[512];
     uint8_t txChunk[512];
 
-    __atomic_store_n(&gBt.b2LoopActive, 1u, __ATOMIC_RELEASE);
-
     for (;;) {
-        if (__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) != 0u) {
+            /* M3: 系统睡眠期停放蓝牙工作线程，彻底停止触碰 GENI UART MMIO 与 200 ms 定时轮询 */
             x1e_geni_uart_set_rx_irq(&gBt.uart, false);
             __atomic_store_n(&gBt.workerParked, 1u, __ATOMIC_RELEASE);
-            while (__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE) != 0u) {
-                assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gBt.sleepRequested)), THREAD_UNINT);
-                if (__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE) == 0u) {
+            while (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) != 0u) {
+                assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gBt.parkReq)), THREAD_UNINT);
+                if (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) == 0u) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
                     break;
                 }
@@ -751,7 +695,7 @@ void runB2Loop()
         if (didWork)
             continue;
 
-        if (__atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE) != 0u)
+        if (__atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE) != 0u)
             continue;
 
         if (gBt.irqAttached && !__atomic_load_n(&gBt.irqStormFallback, __ATOMIC_ACQUIRE)) {
@@ -1025,16 +969,48 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.h4.stats.coex_scan_clamped, gBt.h4.stats.coex_reconfigs,
         gBt.h4.stats.last_scan_int_eff, gBt.h4.stats.last_scan_win_eff,
         gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw,
-        __atomic_load_n(&gBt.sleepRequested, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gBt.parkReq, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gBt.sleepEntries, __ATOMIC_RELAXED),
-        __atomic_load_n(&gBt.sleepWakes, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBt.sleepOk, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBt.wakeOk, __ATOMIC_RELAXED),
         __atomic_load_n(&gBt.sleepParkTimeouts, __ATOMIC_RELAXED));
     if (n < 0)
         n = 0;
     if (static_cast<size_t>(n) > sizeof(buf))
         n = static_cast<int>(sizeof(buf));
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n));
+}
+
+int btSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val < 0 || val > 1)
+        return EINVAL;
+    __atomic_store_n(&gBt.sleepMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return 0;
+}
+
+int btSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    char buf[192] = {};
+    snprintf(buf, sizeof(buf),
+             "mode=%u susp=%u parked=%u irq_att=%u sleep_ok=%llu wake_ok=%llu last_sleep_ms=%llu last_wake_ms=%llu",
+             __atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gBt.suspended, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE),
+             gBt.irqAttached ? 1u : 0u,
+             static_cast<unsigned long long>(__atomic_load_n(&gBt.sleepOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gBt.wakeOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gBt.lastSleepMs, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gBt.lastWakeMs, __ATOMIC_RELAXED)));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
 } // namespace
@@ -1049,6 +1025,12 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_vsc_rule, CTLTYPE_STRING | CTLFLAG_RW
                   nullptr, 0, vscRuleSysctl, "A", "X1E Bluetooth H4 VSC rule table");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_trace_data, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, traceDataSysctl, "I", "X1E Bluetooth H4 trace ACL/SCO/ISO frames");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_sleep_mode,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, btSleepModeSysctl, "I", "X1E M3: Bluetooth sleep quiesce mode (0=off, 1=park+mask-irq)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_bt_sleep_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, btSleepStatsSysctl, "A", "X1E M3: Bluetooth sleep quiesce telemetry");
 
 class X1EBluetooth : public IOService {
     OSDeclareDefaultStructors(X1EBluetooth)
@@ -1068,6 +1050,13 @@ public:
         sysctl_register_oid(&sysctl__debug_x1e_bt_stats);
         sysctl_register_oid(&sysctl__debug_x1e_bt_vsc_rule);
         sysctl_register_oid(&sysctl__debug_x1e_bt_trace_data);
+        sysctl_register_oid(&sysctl__debug_x1e_bt_sleep_mode);
+        sysctl_register_oid(&sysctl__debug_x1e_bt_sleep_stats);
+
+        uint32_t btSleepMode = 1u;
+        if (PE_parse_boot_argn("x1e-bt-sleep-mode", &btSleepMode, sizeof(btSleepMode)) && btSleepMode <= 1u) {
+            __atomic_store_n(&gBt.sleepMode, btSleepMode, __ATOMIC_RELEASE);
+        }
 
         PE_parse_boot_argn("x1e-bt", &gBt.mode, sizeof(gBt.mode));
         PE_parse_boot_argn("x1e-bt-baud", &gBt.targetBaud, sizeof(gBt.targetBaud));
@@ -1089,35 +1078,72 @@ public:
             x1e_bt_tty_init(btTtyWakeCb, btTtyOpenCb, btlogC, nullptr);
         }
 
-        if (gBt.mode >= 2 && !gBt.sleepNotifier)
-            gBt.sleepNotifier = registerPrioritySleepWakeInterest(btSleepWakeHandler, nullptr, nullptr);
-
         thread_t th = THREAD_NULL;
         if (kernel_thread_start(workerThread, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL)
             thread_deallocate(th);
         else
             x1ebt_log("failed to start worker thread\n");
 
+        const IOReturn pmRc = x1epower::join(this);
+        x1ebt_log("IOPower tree join -> %#x (sleep-mode=%u)\n",
+                  pmRc, __atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE));
         return true;
     }
 
     void stop(IOService *provider) override
     {
-        if (gBt.sleepNotifier) {
-            gBt.sleepNotifier->remove();
-            gBt.sleepNotifier = nullptr;
-        }
-        btResumeFromSleep();
+        PMstop();
         IOService::stop(provider);
     }
 
-    void free() override
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override
     {
-        if (gBt.sleepNotifier) {
-            gBt.sleepNotifier->remove();
-            gBt.sleepNotifier = nullptr;
+        (void)whatDevice;
+        if (__atomic_load_n(&gBt.sleepMode, __ATOMIC_ACQUIRE) == 0u || gBt.mode < 4u)
+            return kIOPMAckImplied;
+
+        if (powerStateOrdinal == x1epower::kOff) {
+            if (__atomic_load_n(&gBt.suspended, __ATOMIC_ACQUIRE) != 0u)
+                return kIOPMAckImplied;
+            const uint64_t t0 = btNowMs(nullptr);
+            __atomic_store_n(&gBt.parkReq, 1u, __ATOMIC_RELEASE);
+            if (!__atomic_exchange_n(&gBt.workerPending, 1u, __ATOMIC_ACQ_REL))
+                thread_wakeup(reinterpret_cast<event_t>(&gBt.workerPending));
+            for (uint32_t w = 0u; w < 300u; w += 5u) {
+                if (__atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE) != 0u)
+                    break;
+                IOSleep(5);
+            }
+            if (__atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE) == 0u)
+                __atomic_add_fetch(&gBt.sleepParkTimeouts, 1ULL, __ATOMIC_RELAXED);
+            if (gBt.irqAttached) {
+                (void)armcpu_spi_set_enabled(X1E_UART14_INTID, false);
+            }
+            __atomic_store_n(&gBt.suspended, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gBt.sleepOk, 1ULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&gBt.lastSleepMs, btNowMs(nullptr) - t0, __ATOMIC_RELEASE);
+            x1epower::markQuiesced(x1epower::kQuiesceBt, true);
+            x1ebt_log("setPowerState(kOff): done in %llu ms (parked=%u)\n",
+                      static_cast<unsigned long long>(__atomic_load_n(&gBt.lastSleepMs, __ATOMIC_RELAXED)),
+                      __atomic_load_n(&gBt.workerParked, __ATOMIC_ACQUIRE));
+            return kIOPMAckImplied;
         }
-        IOService::free();
+
+        if (__atomic_load_n(&gBt.suspended, __ATOMIC_ACQUIRE) == 0u)
+            return kIOPMAckImplied;
+        const uint64_t t0 = btNowMs(nullptr);
+        x1epower::markQuiesced(x1epower::kQuiesceBt, false);
+        if (gBt.irqAttached) {
+            (void)armcpu_spi_set_enabled(X1E_UART14_INTID, true);
+        }
+        __atomic_store_n(&gBt.parkReq, 0u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gBt.parkReq)));
+        __atomic_store_n(&gBt.suspended, 0u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gBt.wakeOk, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&gBt.lastWakeMs, btNowMs(nullptr) - t0, __ATOMIC_RELEASE);
+        x1ebt_log("setPowerState(kOn): done in %llu ms\n",
+                  static_cast<unsigned long long>(__atomic_load_n(&gBt.lastWakeMs, __ATOMIC_RELAXED)));
+        return kIOPMAckImplied;
     }
 };
 

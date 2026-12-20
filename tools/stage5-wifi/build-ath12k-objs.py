@@ -31,6 +31,7 @@ AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 ENTERPRISE_PATCH = ROOT / "patches/drivers/Ath12kWifi-8021x-enterprise.patch"
 TOPLEVEL_PATCH = ROOT / "patches/drivers/Ath12kWifi-control-toplevel.patch"
 FAST_JOIN_PATCH = ROOT / "patches/drivers/Ath12kWifi-fast-join-scan.patch"
+M3_SLEEP_PATCH = ROOT / "patches/drivers/Ath12kWifi-x1e-m3-sleep.patch"
 
 resource = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).strip()
 FLAGS = [
@@ -483,7 +484,8 @@ def patch_8021x_enterprise():
     # W15: persistent SSID->freq cache, multi-channel join hints, non-6GHz fast fallback, and 8 s RPC timeout.
     d_stack = apply_src_patch_stack([ENTERPRISE_PATCH, FAST_JOIN_PATCH])
     d_top = apply_src_patch(TOPLEVEL_PATCH)
-    return hashlib.sha256(f"{d_stack}:{d_top}".encode()).hexdigest() if (d_stack or d_top) else ""
+    d_m3 = apply_src_patch(M3_SLEEP_PATCH)
+    return hashlib.sha256(f"{d_stack}:{d_top}:{d_m3}".encode()).hexdigest() if (d_stack or d_top or d_m3) else ""
 
 
 def bridge_signature(source, extra):
