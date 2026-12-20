@@ -39,4 +39,5 @@
   - 合入上游 `335271f`（`tools/macos/compact_menubar.py` + `test_compact_menubar.py`，修复 macOS `/var -> /private/var` 软链路径后 `tools/macos` 11/11 PASS）；
   - 严格按 APFS 单卷串行规则在 `vol=0` 还原原版 `MenuBarAgent`（`b0e2bce2...`）并部署紧凑菜单栏 `Assets.car`（`84b77ba3...`）；macOS 实测 `NSScreen.main` 顶部菜单栏精确为 **`topInset=35.0 pt`**（原 `45 pt`），原版灵动岛运行正常；
   - 合入社区 PR #30（`tools/macos/rounded-corners`）：`test_geometry.swift` 15/15 PASS，已签名安装 `/Applications/X1ERoundedCorners.app`，实测四角 OLED 圆角遮罩生效且全屏截屏无黑边（`sharingType = .none`）；
+  - **开机自启排错记录（2026-12-20 实测）**：`tools/macos/rounded-corners/install.sh --launch` 仅一次性启动 App，不会自动写入 `~/Library/LaunchAgents/com.x1e.roundedcorners.plist`，导致重启后圆角消失；已按 `main.swift` `installAutostart()` 规范写入 `~/Library/LaunchAgents/com.x1e.roundedcorners.plist`（`RunAtLoad=true`、`ProcessType=Interactive`）并 `launchctl bootstrap`，实测 `launchctl list` 托管正常且 `CGWindowListCopyWindowInfo` 确认 `圆角屏幕` 遮罩窗口在线（`1472×920`、`layer=1000`、`sharing=0`）；
   - **回退备份**：原版 `MenuBarAgent` 在 `build/dynamic-island/orig-backup/`，原版 `Assets.car` 在 `build/compact-menubar/original/Assets.car`，原 trustcache 在 `build/efi-old-backups/kc-x1e.macho.trustcache.bak-20261219-pre-island`。
