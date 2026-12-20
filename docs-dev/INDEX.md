@@ -30,7 +30,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P1** | `T06` | 上游 PR #29（`iicto` 原生深度睡眠 `PSCI_SYSTEM_SUSPEND` + RPMh + PDC）移植评估 | Linux → macOS | ✅ 已重编 `26C60` KC | 离线编译与全套回归通过（分支 `exp/deep-sleep-pr29`）：`0038` 复原上游 + `0045 mockfs` + `0046 deep-sleep` 全量重编 `26C60` KC (`fe9d493c...`)，`verify_26c60`/`verify_stage1` 与全套 ASan/UBSan 单测全绿；待确认备份并部署 `/boot` 跑第一步 `x1e-sleep=0` 零回归与第二步 `x1e-sleep=1` 深睡实测 | [06-deep-sleep-pr29-iicto.md](todo/06-deep-sleep-pr29-iicto.md) |
+| **P1** | `T06` | 上游 PR #29（`iicto` 原生深度睡眠 `PSCI_SYSTEM_SUSPEND` + RPMh + PDC）移植评估 | Linux → macOS | ✅ 已部署 `/boot`（`x1e-sleep=0` 首测） | 已编译验证并部署至 `/boot`（分支 `exp/deep-sleep-pr29`，原 ESP 备份至 `UniXNU-20261220-143704`，`BootNext=0003`）：`26C60` KC (`fe9d493c...`) 含 `0045 mockfs` + `0046 deep-sleep`，全套离线校验与 ASan/UBSan 单测全绿；待重启进 macOS 完成第一步 `x1e-sleep=0` 零回归后开启第二步深睡实测 | [06-deep-sleep-pr29-iicto.md](todo/06-deep-sleep-pr29-iicto.md) |
 | **P2** | `T05` | 上游 `sqlsec/main` 新提交（`5057ceb..f3b09b6`）及社区 PR 精选合入 | Linux → macOS | ✅ 已含于 `T06` 统一重编 | 离线合入通过（`dev`）：已合 `335271f`、`6ba03ad`（6 路 SMMU `0x68` / `SnapI2CHID` 队列与 PTP / `0045 mockfs`）、PR #26 门禁与 PR #30 `X1ERoundedCorners` 圆角工具，单测全绿；`vol=0` 已还原原版灵动岛并写入 `335271f` 紧凑菜单栏 `Assets.car`（只读校验一致），待进 macOS 实测 | [05-upstream-sync-f3b09b6.md](todo/05-upstream-sync-f3b09b6.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 

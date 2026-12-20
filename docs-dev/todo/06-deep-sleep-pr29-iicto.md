@@ -88,10 +88,20 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   - `verify_26c60.py`、`verify_stage1.py`、`check-bootargs-len.py`（`1 entries, 340/1023 B`）全通过；已核对 `kc-x1e.macho` 含 `0045` (`vfs_conf.o`)、`0046` (`x1e_sleep_pd_mode`/`x1e_sleep_rpmh_mask`/`x1e_sleep_pdc_mode`/`x1e_pdc_arm_single_pin`) 与 `MHI M3 entered`；
   - 宿主机 ASan/UBSan 回归全绿：`test_sleep_board_power`、`test_yoga_ec`、`test_clamshell_policy`、`test_cpufreq_policy`、`test_display_pacing`、`test_apple_smc`、`test_fastrpc_sensors`、`test_adreno_abi`、`test_gpu_dcvs`、`test_gpu_slumber`、`test_scanout_fences`、`test_nvram_chrp`、`test_ean_store`、`test_hid_lock_order`（含 TSan）、`test_tlmm_hid_irq`、`test_trackpad`、`test_bt_h4_coex`（409 项）、`tools/cdsp-npu/tests/run-host.sh`（41 项）、`tools/macos`（11 项）、`test_check_bootargs_len.py`。
 
-### 3.2 待执行：备份 ESP 与两步上机验收（安全渐进）
-1. **备份并部署 ESP（待用户确认）**：部署 `X1E_KC_PROFILE=26C60` 产物至 `/boot/EFI/UniXNU`（`deploy-esp.sh` 自动备份既有 `/boot/EFI/UniXNU` 至 `build/esp-backup/`，不改 `BootOrder`）。
-2. **第一步（默认 `x1e-sleep=0` 零回归验收）**：`config/unixnu.toml` 默认不含 `x1e-sleep=1`（即 `x1e-sleep=0`），先确认冷启直达桌面（零卡 `X1EBacklight`）、35 pt 紧凑菜单栏 + 85% 灵动岛目视正常、`lsvfs` 秒出、6 路 SMMU 正常、GPU Slumber `pmset displaysleepnow` 仍 `fail=0`、Wi-Fi 自动秒连、NVRAM 完整、CDSP NPU + 实况文本正常；
-3. **第二步（开启 `x1e-sleep=1 x1e-gpu-slumber=1` 实测深睡）**：在确认 BIOS `Flip to Boot = Disabled` 后追加启动参数并部署，先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；若发生黑屏/卡死，按红线第一时间强关机进 Linux 拉取 `/dev/nvme0n1p8` iSC 日志并一键回滚备份的 ESP。
+### 3.2 ESP 部署记录与两步上机验收清单（安全渐进）
+1. **备份并部署 ESP（2026-12-20 14:37 实测已完成）**：
+   - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 执行通过（自动触发 PR #26 门禁：`OK: unixnu.toml: 1 entries checked, max 340/1023 bytes`）；
+   - 原 ESP 完整备份至 `build/esp-backup/UniXNU-20261220-143704`；
+   - `/boot/EFI/UniXNU/` 全部载荷与 `unixnu.toml`（`83b2d855...`）SHA-256 逐字节一致；`BootNext=0003` 已武装，`BootOrder`（`0003,0000,0001`）未改动。
+2. **第一步（当前已部署：默认 `x1e-sleep=0` 零回归验收，待重启进 macOS 实测）**：
+   - 冷启直达桌面（零卡 `X1EBacklight`）；
+   - 目视复核原版灵动岛 + `335271f` 35 pt 紧凑菜单栏（85% 灵动岛）效果；
+   - 运行 `lsvfs` 复核 `0045 mockfs` 类型号修复（`vfs.generic.maxtypenum` 降至 ~29）；
+   - 复核 6 路 SMMU（音频/摄像头/CDSP/FastRPC/USB/VPU）、触控板/键盘、GPU Slumber（`pmset displaysleepnow` `fail=0`）、Wi-Fi 自动秒连、NVRAM 完整、CDSP NPU + 实况文本；
+   - 按需执行 `bash tools/macos/rounded-corners/install.sh` 编译试用 PR #30 OLED 圆角遮罩。
+3. **第二步（开启 `x1e-sleep=1 x1e-gpu-slumber=1` 实测深睡，待第一步通过后执行）**：
+   - 确认 BIOS `Flip to Boot = Disabled` 后追加启动参数并重跑部署；先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；
+   - 若发生黑屏/卡死，按红线第一时间强关机进 Omarchy Linux 拉取 `/dev/nvme0n1p8` iSC 日志，并从 `build/esp-backup/UniXNU-20261220-143704` 一键回滚 ESP。
 
 ---
 
