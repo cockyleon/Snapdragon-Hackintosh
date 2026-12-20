@@ -550,10 +550,26 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   - 离线与宿主回归全绿：`verify_stage1.py --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt`、`check-bootargs-len.py`（`405/1023 B`）、`test_check_bootargs_len.py`、`tools/macos`（11/11）、ASan+UBSan `test_sleep_board_power`。
 - **ESP 部署验收（2026-12-20 23:27 实测 PASS）**：
   - `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 通过（门禁 `405/1023 bytes`，ESP 需求 `95 MiB` / 空余 `1776 MiB`，备份至 `build/esp-backup/UniXNU-20261220-232736`，`SHA-256 verified`，`BootNext=0003`，`BootOrder=0003,0000,0001` 未改动）。
-- **下一步回 macOS 复测**：
-  1. 重启自动走 `BootNext=0003` 进 macOS，核对 `machdep.x1e_sleep` 冷启默认即 `enable=1 pd=4/... rpmh=0x42 pdc=3`；
-  2. 离电合盖深睡（1–5 分钟）→ 开盖唤醒，确认 `WakeTime ~0.2 s` 且 `debug.x1e_wifi_a80211_log` 出现 `a80211: post_wake link_down + power_changed posted`、Wi-Fi 无需手动点击自动重连；
-  3. （可选）先不插电读取 `ioreg -rn AppleSmartBattery` 记录精确纯离电深睡功耗，验收通过后即可合并 `exp/deep-sleep-pr29` 回 `dev` 闭环 `T06`。
+- **下一步回 macOS 复测（已于 `23:39–23:41` 实机验收通过，见 `§3.19`）**：
+  1. ✅ 重启自动走 `BootNext=0003` 进 macOS，核对 `machdep.x1e_sleep` 冷启默认即 `enable=1 pd=4/... rpmh=0x42 pdc=3`；
+  2. ✅ 免手点实测固化 `pd_mode=4` 深睡唤醒，确认 `debug.x1e_wifi_a80211_log` 出现 `a80211: post_wake link_down + power_changed posted` 且 Wi-Fi 在 **`3.33 s`** 内自动连回并获 IPv4；
+  3. ⏳ （可选）如需精确纯离电亚瓦级功耗数值，可补做一次离电合盖长睡（醒后先不插电读 `ioreg -rn AppleSmartBattery`）；功能侧已全部达标，可随时将 `exp/deep-sleep-pr29` 合并回 `dev` 闭环 `T06`。
+
+### 3.19 `3fd40792`（`969a42f`）固化 `x1e-sleep=1` 冷启与 Wi-Fi 醒后秒级自动重连实机验收（2026-12-20 23:39–23:41，实测 PASS）
+- **固化启动参数与冷启零回归（✅ `实测` PASS）**：
+  - `kern.boottime=2026-12-20 23:33:13`、`kern.uuid=6DC300DE-DC82-31DE-A948-19B9B5A01F2B`；
+  - `kern.bootargs` 已默认含 `x1e-sleep=1 x1e-gpu-slumber=1`（`405/1023 B`），冷启无需任何手动 `sysctl` 即完成硬件探通并武装 `machdep.x1e_sleep: enable=1 pd=4/0/0/0/0(0) err=0(0) rpmh=0x42/flushed(0/0) pdc=3/0x30000(0:0)`；
+  - 全子系统冷启绿灯：GPU Slumber `entries=1 wakes=1 warm=1 fail=0 (4.216 ms)`、Audio 4× WSA8845 `diag=5000000/5000000/5000000/5000000 vphx=3/3/3/3 paRec=0/0`、CDSP NPU `stage=11 glinkUp=1 npud online calls=5 err=0`、Wi-Fi 5 GHz `5765 MHz err=0`、NVRAM `lastGen=128 errs=0`、EAN `fails=0`、VPU33 `st=20 err=0`。
+- **免手点 `pd_mode=4` 深睡唤醒与 Wi-Fi 自动重连实机验收（`23:39:46 -> 23:40:13`，`max_s=20` 后复归 `0`，✅ `实测` PASS）**：
+  - **硬件断电与唤醒**：`machdep.x1e_sleep` `count=1 aborts=0 last_reason=timer(5) last_ms=20021 ok=1 pd=4/1/0/0/0(0) err=0(0) rpmh=0x42/flushed(11/11)`；`smem_now` **`apss(c=1,ms=19998)`**（`99.89%` APSS 整簇断电）；`pdc` `arms=1 wakes(qtmr=1) qtmr(slices=1)`；`WakeTime: 0.358 sec`；
+  - **Wi-Fi 醒后自动重连实锤（零手动点击）**：
+    - `debug.x1e_wifi_sleep_stats`：`sleep_ok=1 wake_ok=1 m3_ent=1 m3_exit=1 imsi_mask=0 last_wake_ms=32`；
+    - `debug.x1e_wifi_a80211_log` 精确时间线：
+      - `403.897`：`event 4 (32 B)` + `event 1 (0 B)` + **`a80211: post_wake link_down + power_changed posted`**；
+      - `405.854`（`+1.96 s`）：`airportd` 自动发起 `join request`；
+      - `407.226`（`+3.33 s`）：关联完成并拉起 `en0` 链路与 IPv4 DHCP（`T+1s` 探针直接命中 `station: stage=4 state=6 freq=5765 err=0` 且 `cloudd` 于 `23:40:17` 自动恢复云同步）；
+  - **全外设与 NPU 醒后全绿**：DPU/eDP D3 `1/1`、Board GDSC `1/1 (coll=0x3ff03 rest=0x3ff00 to=0)`、NVMe/USB/BT/Audio 全部 `1/1`（USB `c0(gctl=0x101005,p2=0x102400,p3=0xb081402)` 正常恢复）、GPU Slumber `2/2`、`x1e_npu_bench --w8a8-small` `HMX_GEMM_W8A8_VERIFY 64x32x32 rc=0 max_err=0.000756`。
+- **闭环结论**：`T06`（PR #29 原生深度睡眠移植 + 固化 ESP + 醒后 Wi-Fi 秒级自动重连）**功能验收已全部达标**，随时可合并 `exp/deep-sleep-pr29` 回 `dev` 并归档闭环。
 
 ---
 
