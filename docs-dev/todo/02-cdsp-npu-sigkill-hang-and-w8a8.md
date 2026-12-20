@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: sigkill-and-idle-pass-w8a8-and-m8-bounds-deployed-awaiting-macos
+status: subtasks-a-b-passed-on-unified-dev-fp16-1024-open
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -209,3 +209,21 @@ bash tools/cdsp-npu/verify-w8a8.sh
 - **改动（Linux 实测）**：在统一合并 `69c2099` 的 `dev` 分支上，向 `tools/cdsp-npu/npu_skel.c` `case 8u` 补齐 `pra[1..n_in].buf.nLen` 长度校验（ABI 版本由 `0x00010017` 升至 `0x00010018`），同步合入 `v10j` 的 `npu_hmx.h` / `npu_hmx_ops.h` / `npu_graph.h` / `x1e_npu.h`（W8A8 `:cm` 64×32 分块、`x1e_vstoreu_bytes` 越界防护与 `X1E_NPU_W8A8_FLAG_SCALAR_UNPACK` 诊断开关）。
 - **离线验证（实测）**：`libx1e_npu_skel.so`（SHA-256 `e83df2d5ed0cd3b3623de93b25cd6dbaab1a75adceb11b3e4b40d0d6ff73be74`）两段 LOAD 均 `0x1000` 对齐且 RX/RW 不重叠；`run-host.sh`、`run-dwconv3-qemu.sh`（103 项）、`test_w8a8_tiles.c`（ASan/UBSan 4 组）与 Hexagon QEMU `test_w8a8_store.c` 保护页测试全通过。
 - **部署与待验**：已单卷 `vol=1` 备份原件（`.before-dev-unified`）并替换 `/usr/local/lib/dsp/libx1e_npu_skel.so` 与 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/dsp/libx1e_npu_skel.so`，卸载刷盘后只读回读校验一致；下次冷启动待 `org.x1e.cdsp-npu` + `com.x1e.npud` 自动就绪后，可复验 W8A8 精度/吞吐及短缓冲触发 `-3` 拒绝保护（不致 `0x8000040d`）。
+
+### 2026-12-20 macOS 统一 `dev` `26C60` KC + ABI `0x00010018` 实机验收（子任务 A & B 均通过；另定位上游 `GEMM_FP16 1024³` 异常）
+
+**结论（实测）**：在统一 `dev` `26C60` KC（编译时间 `2026-12-20 01:17:40 CST`）与两处 DSP 载荷（SHA-256 均核对为 `e83df2d5ed0cd3b3623de93b25cd6dbaab1a75adceb11b3e4b40d0d6ff73be74`，ABI `0x00010018`，tag `0x7631306a` `"v10j"`）上，**子任务 A（`SIGKILL` 回收 + 15 s 空闲）与子任务 B（Method 8 长度保护 + `HMX_GEMM_W8A8` 精度与吞吐）全部验收通过**；另在完整 `--no-leak-test` 中复现上游 `5057ceb` `GEMM_FP16 1024×1024×1024(f=0/1)` 触发 `0x8000040d`。
+
+| 实测项 | 之前基线（第十六/十七轮） | 本轮统一 `dev` + ABI `0x00010018`（实测） | 结果 |
+| --- | --- | --- | :---: |
+| `W8A8 64×32×32`（`--w8a8-scalar`） | `max_err=0.799629` / 十七轮 `0x8000040d` | `rc=0 max_err=0.000756 C[0..2]=[-0.055 -0.061 0.145]`，后置 ECHO `rc=0` | ✅ |
+| `W8A8 64×32×32`（`--w8a8-small` HVX） | 十七轮 `m=62` 故障 `0x8000040d` | `rc=0 max_err=0.000756 C[0..2]=[-0.055 -0.061 0.145]`，与标量一致，后置 ECHO `rc=0` | ✅ |
+| `W8A8 1024×1024×1024`（`--w8a8-only`） | `avg=113.92 ms (18.9 GOPS) err=0.098000` | `rc=0 avg=15.08 ms (142.4 GOPS) sample_err=0.014000`（提速 7.55×，误差与软件模型一致），后置 ECHO `rc=0` | ✅ |
+| Method 8 短缓冲拒绝（3 组：缺 `A_U8` 1 MiB vs 2 MiB、短 `C` 2 KiB vs 4 KiB、短 `w_scales` 64 B vs 128 B） | `5057ceb` 触发 `0x8000040d` 杀崩 User PD | 3/3 均返回 `rc=-3`，每次调用后 `ECHO` 均 `rc=0`，`x1e-npud` 零异常 | ✅ |
+| 直连 User PD 15 s 空闲（`--idle-only`） | 十八轮 500 ms 超时 `-60` | `x1e_npu_open 24.93 ms`，15 s 空闲后二次 ECHO `rc=0 (0x486e444d)`，`idle_rc=0` | ✅ |
+| 直连 User PD `SIGKILL`（`--kill-only`） | 十六轮 `?E+` 永久死锁 | `SIGKILL reaped in 2051.00 ms`，`kill_rc=0`，无 `?E+` 残留，无泄漏 `X1ECdspUserClient`，`invErr=0` | ✅ |
+
+- **额外发现（实测 + 源码推断）**：
+  - 在 `irq=1 / coherent=1` 下通过 `x1e-npud` 运行完整 `/usr/local/bin/x1e_npu_bench --no-leak-test`：`ECHO 1000x`（`197.8 us/call`）、`GEMM_FP16 256³`（`rc=0`, `93.39 GFLOPS`, `max_err=0.00777`）、`GEMM_Q4_0 4×256×512`（`rc=0`, `max_err=0.000007`）均通过；但随后 **`GEMM_FP16 1024×1024×1024(f=0)` 与 `(f=1)` 分别耗时 `11.36 ms / 8.85 ms` 并返回 `rc=-2147482611 (0x8000040d)`**，继而后续算子报 `rc=39` / `-60` 并令该周期 `x1e-npud` 的 User PD 失效（与此前 `5057ceb` `irq=0/coherent=0` 直连实测现象完全一致，排除 `coherent=0` 假说）。
+  - **异常重启取证（实测 + 推断）**：上述 `GEMM_FP16 1024³` 触发 `0x8000040d` 令 `x1e-npud` User PD 失效并中止 `x1e_npu_bench`（`09:22:29`）后约 1 分钟，系统发生**非正常重启**（`last` 记录 `09:14 - crash (00:10)`；`pmset` 确认 `displaysleep=0` 且本周期零睡眠事件；`/var/log/x1e-aned.log` 末条停在 `t=1012.687 s ≈ 09:23:39`；`/var/log/system.log` 随后于 `09:24:25` 记录新 `BOOT_TIME`，`kern.boottime=09:24:30`，间隔 ~46 s 与 `x1e-panic-wait=25` + UEFI 引导吻合）。因自动重进 macOS 覆盖了 iSC klog 环且 `/Library/Logs/DiagnosticReports` 无 `.panic` 文件，未能取得具体 panic 栈；**推断**高度疑似与 `GEMM_FP16 1024³` 击穿 DSP User PD 后 `x1e-npud`/`x1e-aned`/内核 CDSP 通道残留错误状态有关。后续若需在 macOS 复现定位该问题，触发异常重启后须第一时间进 Omarchy Linux 拉取 iSC 日志，并避免在日常会话中执行 `GEMM_FP16 1024³`。
+  - **推断（待 Linux 核查）**：`dev` 十六轮旧版 `npu_hmx_ops.h` 曾稳定通过 `GEMM_FP16 1024³`，上游 `5057ceb` 将 `x1e_hmx_gemm_f16_core()` 的 `M_blk` 上限由 `512` 提至 `1024`、`X1E_HMX_N_CAP` 由 `512` 提至 `2048`、`K_blk` 上限由 `1024` 提至 `2048`，使 `1024³` 单 pass 占用 `6 MiB + 4 KiB` VTCM 并一次锁定执行 `32×32×32` tile；建议在 Linux 侧核查该路径在 `1024³` 的 VTCM/tile 边界或 HMX 锁/超时行为（已通过重启验证复归干净状态，`x1e-npud` + `x1e-aned` 当前在线健康）。
