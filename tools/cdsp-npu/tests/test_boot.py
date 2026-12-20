@@ -10,7 +10,20 @@ SCRIPT = (Path(__file__).resolve().parents[1] / 'boot.sh').read_text()
 MOCK = r'''
 clock=0
 sleep() { clock=$((clock + $1)); }
-pgrep() { [ "$clock" -ge 2 ]; }
+pgrep() {
+    case "$1 $2" in
+        '-x WindowServer') [ "$clock" -ge 2 ] ;;
+        '-x Dock') [ "$clock" -ge "$login" ] && [ "$clock" -lt "$logout" ] ;;
+        *) return 1 ;;
+    esac
+}
+stat() {
+    if [ "$clock" -ge "$login" ] && [ "$clock" -lt "$logout" ]; then
+        echo "$console_user"
+    else
+        echo "root"
+    fi
+}
 sysctl() {
     case "$1 $2" in
         '-w '*)
@@ -22,7 +35,12 @@ sysctl() {
             esac ;;
         '-n debug.x1e_vpu_status')
             [ "$clock" -ge "$ready" ] && [ "$clock" -lt "$stop" ] || return 1
-            echo "st=20 err=0 cb=72 sysErr=$err rst=0" ;;
+            if [ "$clock" -lt "$busy_until" ]; then
+                enc=$clock
+            else
+                enc=$busy_until
+            fi
+            echo "st=20 err=0 cb=72 sysErr=$err rst=0 enc=$enc dec=0" ;;
         '-n debug.x1e_cdsp_fw') echo 1 ;;
         '-n debug.x1e_cdsp_pas')
             if [ "$clock" -ge "$change" ]; then echo 7; else echo "$pas"; fi ;;
@@ -38,8 +56,9 @@ sysctl() {
 
 class BootTest(unittest.TestCase):
     def invoke(self, job=BOOT, success=False, **kwargs):
-        env = dict(ready=4, stop=900, change=900, err=0, pas=0, link=1, root=5,
-                   irq=0, coherent=0, reject='')
+        env = dict(login=2, logout=1200, console_user='music', ready=4,
+                   busy_until=0, stop=1200, change=1200, err=0, pas=0,
+                   link=1, root=5, irq=0, coherent=0, reject='')
         env.update(kwargs)
         program = SCRIPT.replace('exec /usr/local/bin/x1e-npud', 'echo launched; exit 0')
         result = subprocess.run(['/bin/sh', '-c', MOCK + program, job],
@@ -51,24 +70,39 @@ class BootTest(unittest.TestCase):
 
     def test_cold_boot(self):
         self.assertEqual(self.invoke(success=True), [
-            'write debug.x1e_cdsp_fw=1 at 63', 'write debug.x1e_cdsp_pas=2 at 63',
-            'write debug.x1e_cdsp_irq=1 at 63', 'write debug.x1e_cdsp_coherent=1 at 63'])
+            'write debug.x1e_cdsp_fw=1 at 57', 'write debug.x1e_cdsp_pas=2 at 57',
+            'write debug.x1e_cdsp_irq=1 at 57', 'write debug.x1e_cdsp_coherent=1 at 57'])
         self.assertEqual(self.invoke(ready=77, success=True)[1],
-                         'write debug.x1e_cdsp_pas=2 at 80')
+                         'write debug.x1e_cdsp_pas=2 at 87')
         self.assertEqual(self.invoke(ready=185, success=True)[1],
-                         'write debug.x1e_cdsp_pas=2 at 188')
+                         'write debug.x1e_cdsp_pas=2 at 195')
+
+    def test_delayed_login_and_vpu_busy(self):
+        # Delayed unlock at t=55 must settle 45s after login + 10s quiet VPU
+        self.assertEqual(self.invoke(login=55, busy_until=70, success=True)[1],
+                         'write debug.x1e_cdsp_pas=2 at 110')
+        # Active VPU sessions ticking past t=100 delay PAS until 10s after busy ends
+        self.assertEqual(self.invoke(login=55, busy_until=105, success=True)[1],
+                         'write debug.x1e_cdsp_pas=2 at 115')
+        # Never boot if user never logs in or console stays at loginwindow
+        self.assertFalse(self.invoke(login=601))
+        self.assertFalse(self.invoke(console_user='loginwindow'))
+        self.assertFalse(self.invoke(console_user='root'))
+        # Never boot if user logs out right as VPU becomes quiet
+        self.assertFalse(self.invoke(logout=57))
 
     def test_no_pas_replay(self):
         for pas in ('', 1, 7, 10, -1):
             self.assertFalse(self.invoke(pas=pas))
-        self.assertFalse(self.invoke(change=62))
+        self.assertFalse(self.invoke(change=56))
         self.assertFalse(self.invoke(success=True, pas=11, irq=1, coherent=1))
         self.assertEqual(len(self.invoke(reject='debug.x1e_cdsp_pas=2')), 2)
 
     def test_video_timeout_or_loss(self):
-        self.assertFalse(self.invoke(ready=361))
+        self.assertFalse(self.invoke(ready=350))
+        self.assertFalse(self.invoke(busy_until=400))
         self.assertFalse(self.invoke(err=1))
-        self.assertFalse(self.invoke(stop=62))
+        self.assertFalse(self.invoke(stop=56))
 
     def test_transport_and_npud(self):
         for key in ('root', 'link'):

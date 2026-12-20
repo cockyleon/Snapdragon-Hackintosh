@@ -434,6 +434,21 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
   - 离线与宿主回归全绿：`verify_stage1.py`、`check-bootargs-len.py`（`375/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_sleep_board_power`。
 - **低优先级延后项（待 `pd_mode=1..4` 全通后再处理）**：`_x1e_psci_pd_resume` 返回时恢复调用前 `DAIF`（避免长期屏蔽 SError/Debug）；`x1e_gicr_wake_current_cpu()` 断电唤醒路径去掉 `ICPENDR0=~0` 以保留唤醒源统计。
 
+### 3.14 21:59 实机解锁后 15 秒硬重启取证与 `boot.sh` 登录后 VPU 静默门禁修复（2026-12-20 22:02–22:20，离线测试 6/6 通过并已部署至 macOS Data 卷）
+- **实测现场（`a67aca17` KC，iSC 环 `seq=30` 共 3,428 行 + `/private/var/log/system.log`）**：
+  - `21:59:23` 冷启、`21:59:45` `launchd` 启动（`[x1e-sleep] init: enable=0`，全程未调用 `x1e_s2idle_hw_setup()`，新改 SBSA GWDT 基址与 `_x1e_psci_pd_resume` 一行未执行；无任何 XNU panic 与 DiagnosticReports 崩溃报告）；
+  - `22:00:40`（开机第 55 秒）用户输入密码解锁（`loginwindow[173]: USER_PROCESS: 173 console` / `Got first unlock`），桌面自启项随即拉起 `VPU33` 4K 硬解/硬编会话（`sid=0x105` → `sid=0x106` → `sid=0x107`）；
+  - `22:00:53–22:00:55`（解锁后约 13–15 秒）：`org.x1e.cdsp-npu`（`/usr/local/libexec/x1e-cdsp-npu-boot.sh`）从开机起算的 `sleep 60` 到期（iSC 第 3405–3411 行可见 `sysctl[1195..1200]` + `sleep[1198]`），下发 `debug.x1e_cdsp_fw=1` / `debug.x1e_cdsp_pas=2`；iSC 最后 17 行定格在 `[x1e-cdsp] GLINK poller thread started` + `SCM cmd=7 pas=18/37` 与 `[x1e-vpu33] mapDMA (12638 segs) / Session opened sid=0x107 3840x2160 AVC` 并发碰撞瞬间，紧接着 CDSP PAS 触碰应用侧 SMMU / PAS 触发 SoC 无 panic 硬重启（`/var/log/x1e-cdsp-npu-boot.log` 仍停留在 `20:33`；且 `21:24:28 → 21:25:26` 同为开机 58 秒解锁触发同一时间窗）。
+- **根因定位（`实测` 确认，与 `efed29c` 睡眠补丁无关）**：
+  - 原 [tools/cdsp-npu/boot.sh](../../tools/cdsp-npu/boot.sh) 将 `sleep 60` 放在系统未登录阶段，且未校验 `VPU33` 是否处于空闲静默期；当用户在登录界面停留约 45–60 秒后解锁，桌面应用集中打开 `VPU33` 会话时 `sleep 60` 恰好到期拉起 CDSP PAS，导致应用侧 SMMU / PAS 并发冲突硬重启。
+- **修复与验证（免重编 KC）**：
+  - 加固 [tools/cdsp-npu/boot.sh](../../tools/cdsp-npu/boot.sh)（SHA-256 `e138bc17c45228627d7144ee553e30e6141e708802e04203be8098942ddee62a`）：
+    1. 新增 `desktop_ready()`：必须先等到 `WindowServer`、`Dock` 均运行且 `/dev/console` 属主为真实登录用户（非空/`root`/`loginwindow`/`_windowserver`），最多等待 600 s（超时不启动 PAS）；
+    2. 登录后再固定 `sleep 45` 避开解锁后 15–20 s 的桌面自启与 `VPU33` 集中拉起高峰；
+    3. 新增 `wait_vpu_quiet 300 10`：要求 `debug.x1e_vpu_status` 满足 `st=20 err=0 ... sysErr=0` **且连续 10 秒整串快照（含 `enc=`/`dec=` 计数）零变化**，并复核 `desktop_ready` 与 `cdsp_pas == 0` 后才下发 `cdsp_pas=2`；`x1e-npud-launch.sh` 同步放宽等待至 600 s。
+  - 更新 [tools/cdsp-npu/tests/test_boot.py](../../tools/cdsp-npu/tests/test_boot.py) 覆盖延迟 55 s 登录、登录后 VPU 活跃计数跳动阻塞、未登录/退出登录拒启等用例；`sh -n` 与 `unittest` 6/6 PASS（含 `t03/test_start.py`）。
+  - 同步写入 macOS Data 卷 `/usr/local/libexec/x1e-cdsp-npu-boot.sh` 与 `/usr/local/libexec/x1e-npud-launch.sh`（`0:0 0755`），`a67aca17` KC 与 `/boot` ESP 保持不变。下一步：重启进 macOS，验证解锁后稳定进入桌面并按 `§3.12` 复测 `pd_mode=1..4`。
+
 ---
 
 ## 4. 关联生态小工具（待补充仓库地址）
