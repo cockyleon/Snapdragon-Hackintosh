@@ -14,7 +14,7 @@
   - **2026-12-20 开机卡 `X1EBacklight` / Slumber 唤醒死锁根治**：新增 `hasUserActivity` 门控禁止首笔用户态 GPU 提交前提前进 Slumber；`OOB GPU_SET` 后强制放行 `kGmuAhbFenceCtrl = 0` 并轮询确认 `RBBM_STATUS != 0`；严禁在 `GX_GDSCR=ON` 时直接复位 GMU CM3（避免 `PwrI` / `HFI[CORE_FW_START] TIMEOUT` 死循环），CP 初始化失败先尝试原位 `RBBM_SW_RESET` 再干净下电 GX 后冷重试；
   - 吸收上游 Issue #15：`TimeoutDead` 复位 Ring 0，仅在 `SMMU CB0_FSR != 0` 或恢复失败时递增 `gCp.faults`，根治 `NativeMetal` `StaleGeneration` 锁死 `WindowServer`；
   - 日常默认固化零闪烁静音档：`preempt=1`、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`（`preempt=3` 已定位为 Ring 1 Level-1 抢占切换/缓存失效导致 Electron 闪烁，已正式淘汰为非默认；按需可通过菜单栏 `X1EHud.app` 免密切换 5 档）。
-- **实测结论**：`debug.x1e_gpu_slumber_stats` `fail=0(pd=0,pu=0,ring=0,err=0)`，Geekbench 7 Metal ~19k–21k 零 GPU reset。
+- **实测结论**：`9a8a522` 实机冷启直达桌面零卡 `X1EBacklight`（开机阶段 `entries=0`）；`pmset displaysleepnow` 息屏唤醒实测 `debug.x1e_gpu_slumber_stats` `entries=3 wakes=3 warm=3 cold=0 fail=0(pd=0,pu=0,ring=0,err=0)`（`max_wake_us=4858`）；Geekbench 7 Metal ~19k–21k 零 GPU reset。
 
 ---
 
