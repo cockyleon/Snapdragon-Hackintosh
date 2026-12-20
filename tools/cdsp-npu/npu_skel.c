@@ -15,7 +15,7 @@
 #define VLEN_BYTES 128u
 #define MAX_THREADS 4u
 #define STACK_BYTES 16384u
-#define X1E_NPU_SKEL_ABI_VER  0x00010018u /* bump on every skel op/precision change */
+#define X1E_NPU_SKEL_ABI_VER  0x00010019u /* bump on every skel op/precision change */
 #define X1E_NPU_SKEL_TAG_HASH 0x7631306Au /* "v10j" */
 #define ENABLE_WORKER_THREADS 1
 #define ENABLE_HAP_POWER 1

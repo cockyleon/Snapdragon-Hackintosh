@@ -42,7 +42,7 @@ wait_for() {
 
 case ${0##*/} in
     x1e-npud-launch.sh)
-        wait_for npud_ready 180
+        wait_for npud_ready 420
         exec /usr/local/bin/x1e-npud ;;
     x1e-cdsp-npu-boot.sh) ;;
     *) fail 'Install only as a CDSP boot or npud launch wrapper.' ;;
@@ -58,7 +58,7 @@ case $(read_knob cdsp_pas) in
         # Let login and the first hardware video sessions settle. Readiness
         # alone was insufficient on 26C60. Never boot on a timeout.
         sleep 60
-        wait_for video_ready 90
+        wait_for video_ready 300
         sleep 3
         video_ready || fail 'VPU readiness changed'
         [ "$(read_knob cdsp_pas)" = 0 ] || fail 'PAS stage changed'

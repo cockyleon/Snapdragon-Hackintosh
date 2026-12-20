@@ -46,8 +46,29 @@ static inline void x1e_hmx_hw_unlock_scoped(int mlrc) {
 
 #define X1E_VTCM_SCRATCH_BASE_OFF  4096u              /* 4KB..1.5MB scratch; 0..4KB scales */
 #define X1E_VTCM_ARENA_BASE_OFF    (1536u * 1024u)    /* 1.5MB..end (~6.5MB) tensor arena */
+#define X1E_VTCM_PAGE_BYTES        (4u * 1024u * 1024u) /* QURT maps 8 MiB VTCM across 4 MiB TLB pages */
 #define X1E_HMX_TILE_ELMS          1024u
 #define X1E_HMX_TILE_BYTES         2048u
+
+/* Split HMX deep mxmem loads so a single instruction never straddles a 4 MiB VTCM TLB page boundary. */
+static inline void hmx_mpy_deep_f16_paged(const uint8_t *act_row, const uint8_t *wt_col, uint32_t n_kt) {
+    const uint32_t page_mask = X1E_VTCM_PAGE_BYTES - 1u;
+    uint32_t kt = 0u;
+    while (kt < n_kt) {
+        const uint8_t *ap = act_row + (size_t)kt * X1E_HMX_TILE_BYTES;
+        const uint8_t *wp = wt_col + (size_t)kt * X1E_HMX_TILE_BYTES;
+        uint32_t nk = n_kt - kt;
+        if (nk > 32u) nk = 32u;
+        uint32_t rem_a = (X1E_VTCM_PAGE_BYTES - ((uint32_t)(uintptr_t)ap & page_mask)) / X1E_HMX_TILE_BYTES;
+        uint32_t rem_w = (X1E_VTCM_PAGE_BYTES - ((uint32_t)(uintptr_t)wp & page_mask)) / X1E_HMX_TILE_BYTES;
+        if (rem_a == 0u) rem_a = 1u;
+        if (rem_w == 0u) rem_w = 1u;
+        if (nk > rem_a) nk = rem_a;
+        if (nk > rem_w) nk = rem_w;
+        hmx_load_mpy_deep_f16(ap, wp, nk * X1E_HMX_TILE_BYTES - 1u);
+        kt += nk;
+    }
+}
 
 static inline void x1e_l2fetch_linear(const void *addr, size_t bytes) {
     if (!addr || bytes < 256u) return;
@@ -621,13 +642,7 @@ static inline void hmx_exec_tiles_gemm_f16_layout(const uint8_t *vtcm_A, const u
                 ? ((size_t)j * n_mt + i)
                 : ((size_t)i * n_nt + j)) * X1E_HMX_TILE_BYTES;
             hmx_clracc_f16();
-            for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
-                uint32_t nk = n_kt - kt;
-                if (nk > 32u) nk = 32u;
-                hmx_load_mpy_deep_f16(act_row + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                      wt_col + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                      nk * X1E_HMX_TILE_BYTES - 1u);
-            }
+            hmx_mpy_deep_f16_paged(act_row, wt_col, n_kt);
             hmx_set_bias_vtcm(vtcm_scales);
             if (relu_hw) hmx_store_after_pos_f16(out_tile, 0u);
             else         hmx_store_after_f16(out_tile, 0u);
@@ -851,6 +866,11 @@ static __attribute__((noinline)) int x1e_hmx_gemm_f16_core(uint8_t *vtcm_base, u
                                       uint32_t bias_per_row, __fp16 *C, uint32_t row_h, uint32_t row_w,
                                       uint32_t ldb, uint32_t ldc) {
     if (!vtcm_base || scratch_cap < 256u * 1024u) return -1;
+    /* Keep GEMM scratch (vtcm_A/B/C) inside the first 4 MiB VTCM TLB page so no HMX tile
+     * pass straddles the 4 MiB page boundary (1024^3 otherwise spans 6 MiB and triggers 0x8000040d).
+     * EXEC_GRAPH layers fit well under 4 MiB and retain the full X1E_HMX_N_CAP=2048 path. */
+    const uint32_t single_page_cap = X1E_VTCM_PAGE_BYTES - X1E_VTCM_SCRATCH_BASE_OFF;
+    if (scratch_cap > single_page_cap) scratch_cap = single_page_cap;
     const uint32_t transB = (flags & X1E_NPU_GEMM_FLAG_TRANSB) ? 1u : 0u;
     const uint32_t prepackedB = (flags & X1E_NPU_GEMM_FLAG_B_PREPACKED) ? 1u : 0u;
     const uint32_t prepackedA = (flags & X1E_NPU_CONV_FLAG_A_PREPACKED) ? 1u : 0u;
@@ -1978,13 +1998,7 @@ static __attribute__((noinline)) void hmx_exec_ig3(const uint8_t *vtcm_A, const 
                 for (uint32_t dy = dy0; dy < dy1; ++dy) {
                     const uint8_t *act_row = vtcm_A + dy * a_dy + (size_t)i * n_kt * X1E_HMX_TILE_BYTES;
                     const uint8_t *wt_col = vtcm_B + (size_t)(r * stride_h + dy) * b_li + (size_t)t * n_kt * X1E_HMX_TILE_BYTES;
-                    for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
-                        uint32_t nk = n_kt - kt;
-                        if (nk > 32u) nk = 32u;
-                        hmx_load_mpy_deep_f16(act_row + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                              wt_col + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                              nk * X1E_HMX_TILE_BYTES - 1u);
-                    }
+                    hmx_mpy_deep_f16_paged(act_row, wt_col, n_kt);
                 }
                 hmx_set_bias_vtcm(vtcm_scales);
                 if (relu_hw) hmx_store_after_pos_f16(out_tile, 0u);

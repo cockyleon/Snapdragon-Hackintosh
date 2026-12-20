@@ -1,7 +1,7 @@
 ---
 id: T02
 title: Hexagon CDSP NPU SIGKILL ?E+ 死锁修复与 W8A8 精度/性能排查
-status: subtasks-a-b-passed-on-unified-dev-fp16-1024-open
+status: fp16-1024-vtcm-page-fix-deployed-awaiting-macos
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: false
@@ -227,3 +227,20 @@ bash tools/cdsp-npu/verify-w8a8.sh
   - 在 `irq=1 / coherent=1` 下通过 `x1e-npud` 运行完整 `/usr/local/bin/x1e_npu_bench --no-leak-test`：`ECHO 1000x`（`197.8 us/call`）、`GEMM_FP16 256³`（`rc=0`, `93.39 GFLOPS`, `max_err=0.00777`）、`GEMM_Q4_0 4×256×512`（`rc=0`, `max_err=0.000007`）均通过；但随后 **`GEMM_FP16 1024×1024×1024(f=0)` 与 `(f=1)` 分别耗时 `11.36 ms / 8.85 ms` 并返回 `rc=-2147482611 (0x8000040d)`**，继而后续算子报 `rc=39` / `-60` 并令该周期 `x1e-npud` 的 User PD 失效（与此前 `5057ceb` `irq=0/coherent=0` 直连实测现象完全一致，排除 `coherent=0` 假说）。
   - **异常重启取证（实测 + 推断）**：上述 `GEMM_FP16 1024³` 触发 `0x8000040d` 令 `x1e-npud` User PD 失效并中止 `x1e_npu_bench`（`09:22:29`）后约 1 分钟，系统发生**非正常重启**（`last` 记录 `09:14 - crash (00:10)`；`pmset` 确认 `displaysleep=0` 且本周期零睡眠事件；`/var/log/x1e-aned.log` 末条停在 `t=1012.687 s ≈ 09:23:39`；`/var/log/system.log` 随后于 `09:24:25` 记录新 `BOOT_TIME`，`kern.boottime=09:24:30`，间隔 ~46 s 与 `x1e-panic-wait=25` + UEFI 引导吻合）。因自动重进 macOS 覆盖了 iSC klog 环且 `/Library/Logs/DiagnosticReports` 无 `.panic` 文件，未能取得具体 panic 栈；**推断**高度疑似与 `GEMM_FP16 1024³` 击穿 DSP User PD 后 `x1e-npud`/`x1e-aned`/内核 CDSP 通道残留错误状态有关。后续若需在 macOS 复现定位该问题，触发异常重启后须第一时间进 Omarchy Linux 拉取 iSC 日志，并避免在日常会话中执行 `GEMM_FP16 1024³`。
   - **推断（待 Linux 核查）**：`dev` 十六轮旧版 `npu_hmx_ops.h` 曾稳定通过 `GEMM_FP16 1024³`，上游 `5057ceb` 将 `x1e_hmx_gemm_f16_core()` 的 `M_blk` 上限由 `512` 提至 `1024`、`X1E_HMX_N_CAP` 由 `512` 提至 `2048`、`K_blk` 上限由 `1024` 提至 `2048`，使 `1024³` 单 pass 占用 `6 MiB + 4 KiB` VTCM 并一次锁定执行 `32×32×32` tile；建议在 Linux 侧核查该路径在 `1024³` 的 VTCM/tile 边界或 HMX 锁/超时行为（已通过重启验证复归干净状态，`x1e-npud` + `x1e-aned` 当前在线健康）。
+
+### 2026-12-20 Linux 根因定位与修复（`GEMM_FP16 1024³` 4 MiB VTCM 跨页故障 + `x1e-npud` 失效保护，ABI `0x00010019`）
+
+- **根因定位（源码核对 + Hexagon v73 硬件约束）**：
+  1. `npu_skel.c` `vtcm_init()` 以 `single_page_flag=0` 申请 8 MiB VTCM；Hexagon MMU 无 8 MiB 页，QURT 按两张 **4 MiB** TLB 页映射（`[0..4 MiB)`、`[4 MiB..8 MiB)`）。
+  2. 上游 `5057ceb` 放宽 `M_blk/N_blk/K_blk` 上限后，独立调用 `GEMM_FP16 1024³` 时 `scratch_cap = 8 MiB - 4 KiB`，单 pass 布局为 `vtcm_A=[0x001000..0x201000)`、`vtcm_B=[0x201000..0x401000)`、`vtcm_C=[0x401000..0x601000)`；在 `hmx_exec_tiles_gemm_f16_layout()` 的 `j=31` 处，`wt_col = vtcm_base + 0x3F1000`，单条 64 KiB `hmx_load_mpy_deep_f16`（`mxmem`）横跨 `0x400000` 4 MiB TLB 页边界，触发 Hexagon 硬件内存异常直接杀崩 User PD（`0x8000040d` `AEE_EBADSTATE`）。旧版 `f551ed2`（`2.5 MiB`）、`W8A8 1024³`（`~1.75 MiB`）、`FP16 256³`（`384 KiB`）均落在首张 4 MiB 页内，因此全部通过。
+  3. 异常重启放大链路：`x1e_npud.c` 收到 `0x8000040d` 后未退出/关闭失效会话，后台 `x1e-aned`（`/var/log/x1e-aned.log` 第 98–144 行证实 `09:22:45–09:23:39` 连续报 `dsp re-prepare failed` / `CDSP EXEC_GRAPH execution error`）持续向失效 User PD 发起调用与超时冲刷；因自动重进 macOS 覆盖了 `/dev/nvme0n1p8` iSC 1 MiB 日志环，尚无上一周期具体 panic 栈。
+- **代码修复（Linux 已完成并提交）**：
+  - `tools/cdsp-npu/npu_hmx_ops.h`：新增 `X1E_VTCM_PAGE_BYTES = 4 MiB` 与 `hmx_mpy_deep_f16_paged()`，在 `hmx_exec_tiles_gemm_f16_layout()` 与 `hmx_exec_ig3()` 中自动按 4 MiB 页边界拆分 `hmx_load_mpy_deep_f16`；同时在 `x1e_hmx_gemm_f16_core()` 中将 GEMM scratch 上限限制在首张 4 MiB 页内（`<= 4 MiB - 4 KiB`），使 `1024³` 自动按 `512×512×1024`（末端 `0x281000 <= 0x400000`）分块，且 `EXEC_GRAPH` 典型层保持 `X1E_HMX_N_CAP=2048` 性能不受影响。
+  - `tools/cdsp-npu/npu_skel.c`：ABI 版本升至 `0x00010019u`。
+  - `tools/cdsp-npu/npud/x1e_npud.c`：新增 `0x8000040d`（`AEE_EBADSTATE`）检测，触发后立即拒绝后续调用（`-ECONNRESET`）、跳过失效 `module_close` 并退出释放 stale User PD，避免死会话持续被后台冲刷（需在 macOS 侧重编安装 `/usr/local/bin/x1e-npud`）。
+- **离线验证（实测）**：
+  - `build/cdsp-npu/libx1e_npu_skel.so`：SHA-256 `b26156694c5ae9770f41f71e0acd42301067a034adccb44699a78ea7c1aae835`，两段 `0x1000` 对齐非重叠 LOAD（`RE 0x255f2` + `RW 0x00170/0x18088`）。
+  - `run-host.sh`、`run-dwconv3-qemu.sh`（103 项）、`test_w8a8_tiles.c`（ASan/UBSan 4 组）、Hexagon QEMU `test_w8a8_store.c` 保护页测试及 4 MiB 跨页分块边界校验全通过。
+- **待 macOS 实机验证**：
+  1. 复跑 `x1e_npu_bench --no-leak-test` 验证 `GEMM_FP16 1024³(f=0/1)` 返回 `rc=0`、无 `0x8000040d` 且无异常重启（若复现异常重启须第一时间切 Linux 拉取 `/dev/nvme0n1p8` iSC 日志）；
+  2. 复核 W8A8 / Live Text / Metal 24 层 NPU 性能无回退；在 macOS 侧按需通过 `bash tools/cdsp-npu/build.sh` 重编安装 `x1e-npud`。

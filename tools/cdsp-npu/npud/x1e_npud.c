@@ -113,6 +113,20 @@ static atomic_uint g_active_clients = 0u;
 static atomic_uint g_total_clients = 0u;
 static atomic_uint g_active_bufs = 0u;
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_dsp_faulted = 0;
+
+/* FastRPC DSP User PD fatal exception / bad state (AEE_EBADSTATE + DSP_OFFSET). */
+#define X1E_DSP_ERR_EBADSTATE ((int)0x8000040du)
+
+static void note_dsp_invoke_result(int dsp_ret) {
+    if (dsp_ret == X1E_DSP_ERR_EBADSTATE && !g_dsp_faulted) {
+        g_dsp_faulted = 1;
+        g_stop = 1;
+        fprintf(stderr, "[x1e-npud] FATAL: DSP User PD faulted (0x%x), exiting to release stale session\n",
+                (unsigned)dsp_ret);
+        fflush(stderr);
+    }
+}
 
 static uint32_t g_idle_unvote_sec = 10u;
 static int g_perf_voted = 0;
@@ -440,11 +454,21 @@ static void *dsp_worker_main(void *arg) {
             rc = x1e_npu_module_close(g_sess, j->handle);
             break;
         case DSP_JOB_INVOKE:
+            if (g_dsp_faulted) {
+                rc = -ECONNRESET;
+                break;
+            }
             ensure_perf_voted_on_worker();
             rc = x1e_npu_invoke(g_sess, j->handle, j->sc, j->args, j->timeout_ms);
+            note_dsp_invoke_result(rc);
             g_last_dsp_active_sec = mono_sec();
             break;
         case DSP_JOB_BATCH_EXEC: {
+            if (g_dsp_faulted) {
+                j->dsp_ret = -ECONNRESET;
+                rc = 0;
+                break;
+            }
             ensure_perf_voted_on_worker();
             uint32_t total = ((j->sc >> 16) & 0xFFu) + ((j->sc >> 8) & 0xFFu) +
                              ((j->sc >> 4) & 0xFu) + (j->sc & 0xFu);
@@ -481,6 +505,7 @@ static void *dsp_worker_main(void *arg) {
                 break;
             }
             j->dsp_ret = x1e_npu_invoke(g_sess, j->handle, j->sc, total ? kargs : NULL, j->timeout_ms);
+            note_dsp_invoke_result(j->dsp_ret);
             for (uint32_t m = j->batch_n_surfs; m > 0u; --m) {
                 if (imp[m - 1u].buf_id != 0u) x1e_npu_free(g_sess, &imp[m - 1u]);
             }
@@ -490,7 +515,7 @@ static void *dsp_worker_main(void *arg) {
         }
         case DSP_JOB_SHUTDOWN:
             if (g_sess) {
-                if (g_builtin_mod) (void)x1e_npu_module_close(g_sess, g_builtin_mod);
+                if (g_builtin_mod && !g_dsp_faulted) (void)x1e_npu_module_close(g_sess, g_builtin_mod);
                 if (g_perf_voted) {
                     (void)x1e_npu_perf_vote(g_sess, 0, 0);
                     g_perf_voted = 0;
@@ -1303,5 +1328,5 @@ int main(void) {
     sd_job.op = DSP_JOB_SHUTDOWN;
     (void)submit_dsp_job(&sd_job);
     pthread_join(g_dsp_thread, NULL);
-    return 0;
+    return g_dsp_faulted ? 1 : 0;
 }

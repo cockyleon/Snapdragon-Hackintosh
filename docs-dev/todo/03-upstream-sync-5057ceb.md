@@ -401,3 +401,9 @@ sudo bash start.sh
   1. **`org.x1e.cdsp-npu` 冷启等待 `video_ready` 的 90 s 超时窗口偏短**：两次冷启（`09:06:46 → 09:09:51` 间隔 `185 s`；`09:24:30 → 09:27:34` 间隔 `184 s`）中，因 VPU 在首次 VideoToolbox 解码（`dec=2`）前保持 `st=0`，若开机后 3 分钟内尚未登录或尚未触发视频解码，一次性任务 `x1e-cdsp-npu-boot.sh`（`sleep 60` + `wait_for video_ready 90`）会以 `x1e-npu: timed out waiting for video_ready` 退出且不再重试；之后 VPU 进入 `st=20` 时手动设置 `cdsp_fw=1` / `cdsp_pas=2` / `cdsp_irq=1` / `cdsp_coherent=1` 后 `53 ms` 即就绪并自动唤醒 `x1e-npud`。后续可在 `boot.sh` / `/usr/local/libexec/x1e-cdsp-npu-boot.sh` 延长或持续轮询 `video_ready`（仅在 `cdsp_pas==0` 时触发）。
   2. **上游 `5057ceb` `GEMM_FP16 1024×1024×1024(f=0/1)` 仍报 `0x8000040d`**（见 T02 详述），不影响 W8A8、FP16 256³、实况文本与 Metal 24 层 NPU 分流，留待 Linux 侧排查 `npu_hmx_ops.h` 大块 `M_blk/N_blk` 分块逻辑。
 - **待同步项**：Linux 侧本轮统一合并的代码提交尚未推送至 `origin/dev`（仅将 4 份文档同步回 macOS 仓库），待下次在 Linux 侧 `git push` 或通过 bundle 同步至 `origin/dev` 后，即可正式闭环 T03。
+
+## 18. 2026-12-20 双端 git 对齐、冷启守卫超时延长与 `GEMM_FP16 1024³` 修复部署
+
+- **双端 git 历史对齐（实测）**：已在 Linux 侧 fetch 并合并 macOS `dev`（`eb845f9`、`8f91e09`）至统一 `dev`（合并提交 `6a01c0d`），补全此前 macOS 仓库与 `origin/dev` 缺失的 `909cf98`（66 文件核心合并代码）及 `f551ed2`（`t03/` 工具），并在本轮修复提交后将 Linux 与 macOS 本地 `dev` 对齐到完全一致的 `HEAD` 提交号。
+- **冷启守卫加固（实测离线通过）**：将 `tools/cdsp-npu/boot.sh` 的 `wait_for video_ready` 从 `90 s` 延至 `300 s`（含 `sleep 60` 共 `360 s` 窗口，覆盖实测 `185 s` 冷启 VPU 就绪），`x1e-npud-launch.sh` 的 `wait_for npud_ready` 从 `180 s` 延至 `420 s`，同步更新 `tools/cdsp-npu/tests/test_boot.py`（4/4 通过，含 `ready=185` 成功与 `ready=361` 超时）。
+- **DSP 载荷更新**：部署 ABI `0x00010019` `libx1e_npu_skel.so`（`b2615669...`，修复 `GEMM_FP16 1024³` 4 MiB VTCM 跨页故障，详见 T02）至 Data 卷两处路径并更新 `/usr/local/libexec/{x1e-cdsp-npu-boot.sh,x1e-npud-launch.sh}`（同时保持 `x1e-cdsp-boot.previous/installed` 一致以便 `manage-boot.sh restore`），只读回读校验通过；待 macOS 实机冷启复验与按需推送 `origin/dev`。

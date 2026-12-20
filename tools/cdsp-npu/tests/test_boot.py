@@ -55,6 +55,8 @@ class BootTest(unittest.TestCase):
             'write debug.x1e_cdsp_irq=1 at 63', 'write debug.x1e_cdsp_coherent=1 at 63'])
         self.assertEqual(self.invoke(ready=77, success=True)[1],
                          'write debug.x1e_cdsp_pas=2 at 80')
+        self.assertEqual(self.invoke(ready=185, success=True)[1],
+                         'write debug.x1e_cdsp_pas=2 at 188')
 
     def test_no_pas_replay(self):
         for pas in ('', 1, 7, 10, -1):
@@ -64,7 +66,7 @@ class BootTest(unittest.TestCase):
         self.assertEqual(len(self.invoke(reject='debug.x1e_cdsp_pas=2')), 2)
 
     def test_video_timeout_or_loss(self):
-        self.assertFalse(self.invoke(ready=151))
+        self.assertFalse(self.invoke(ready=361))
         self.assertFalse(self.invoke(err=1))
         self.assertFalse(self.invoke(stop=62))
 

@@ -29,8 +29,8 @@
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
 | **P1** | `T01` | NativeMetal `91d38c1` 分层渲染 GMEM 路由缺陷 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | macOS 专项 9/9 + 扩展 5/5 通过，待 golden / 同条件性能比对 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
-| **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ❌ 本轮仅 Data 卷 | 子任务 A（`SIGKILL` 2.05 s + 直连 15 s 空闲）与子任务 B（ABI `0x00010018` Method 8 短缓冲 `-3` 拒绝 + `W8A8 64×32×32` `0.000756` + `1024³` `142.4 GOPS`）均在统一 `dev` 实机验收通过；另复现上游 `5057ceb` `GEMM_FP16 1024³` `0x8000040d` 待 Linux 排查 | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
-| **P1** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | ✅ 已部署并实机通过 | 统一 `dev` `26C60` KC（`d2172117...`）+ DSP（`e83df2d5...`）macOS 实机全通：Wi-Fi 免开关自动秒连、`awdl_dp_mode=0`、GPU `preempt=1`/`xring_sync=1` + CPU `gov=4` + `X1EHud` 匹配、`dasd` 放行 `softwareupdate -l` 正常、Metal 24 层 NPU 1.71–1.73×、Live Text 6/6；记 `x1e-cdsp-npu-boot.sh` `video_ready` 90 s 超时偏短，待 Linux 侧代码提交同步 `origin/dev` 后闭环 | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
+| **P1** | `T02` | Hexagon CDSP NPU `SIGKILL` `?E+` 死锁 + W8A8 精度/性能 | Linux → macOS | ❌ 本轮仅 Data 卷 | 子任务 A/B 均实机通过；Linux 已定位并修复 `GEMM_FP16 1024³` 跨 4 MiB VTCM TLB 页触发 `0x8000040d`（ABI `0x00010019`，`b2615669...`）并加固 `x1e_npud.c` 失效退出，离线验证全绿并已部署至 Data 卷、双端 git 对齐，待 macOS 复验 `1024³`（以及在 macOS 重编 `x1e-npud`） | [02-cdsp-npu-sigkill-hang-and-w8a8.md](todo/02-cdsp-npu-sigkill-hang-and-w8a8.md) |
+| **P1** | `T03` | 上游 `sqlsec/main`（`b7eb8dd..5057ceb`）差距评估与精选合入 | Linux / macOS | ✅ 已部署并实机通过 | 统一 `dev` `26C60` KC（`d2172117...`）实机全通；Linux/macOS 双端 git 历史已合并对齐（含 `909cf98` 全部代码 + `eb845f9`/`8f91e09` 实测），`boot.sh` 已延长 `video_ready` 等待至 300 s（`test_boot.py` 4/4 通过）并更新至 Data 卷，待 macOS 冷启复验与按需推送 `origin/dev` 后闭环 | [03-upstream-sync-5057ceb.md](todo/03-upstream-sync-5057ceb.md) |
 | **P2** | `T04` | 802.1X 企业网定向快切耗时补测与杂项清理 | macOS | ❌ 无 | 待企业网环境实测 | [04-wifi-8021x-fast-switch-retest.md](todo/04-wifi-8021x-fast-switch-retest.md) |
 
 ---
