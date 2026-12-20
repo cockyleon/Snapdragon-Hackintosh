@@ -1,7 +1,7 @@
 ---
 id: T06
 title: 上游 PR #29（iicto 原生深度睡眠 PSCI_SYSTEM_SUSPEND + RPMh DRV2 + PDC）移植评估与实测
-status: todo
+status: in_progress
 priority: P1
 env: linux -> macos
 needs_kc_rebuild: true
@@ -71,11 +71,27 @@ PR #29 基于上游 `f3b09b6`，与本机 `dev` 存在以下高冲突区，**严
 ---
 
 ## 3. Linux 侧分阶段试合与安全验证步骤
-1. **切独立分支 + 备份 ESP**：先在 `T05` 合入后的 `dev` 上新建分支 `exp/deep-sleep-pr29`（不要直接覆盖稳态 `dev`）；部署前完整备份 `/boot/EFI/UniXNU` 至 `build/esp-backup/pre-pr29-*`。
-2. **离线全套回归**：完成 XNU + KC 重编，跑通 PR #29 新增单测 `test_sleep_board_power.cpp` 与 `dev` 既有全套 GPU/Wi-Fi/NVMe/NVRAM/BT/HID/CDSP 宿主机 ASan/UBSan 单测、`verify_26c60.py` 与 `verify_stage1.py`。
-3. **两步上机验收（安全渐进）**：
-   - **第一步（`x1e-sleep=0` 零回归验收）**：确认冷启直达桌面（零卡 `X1EBacklight`）、GPU Slumber `pmset displaysleepnow` 仍 `fail=0`、Wi-Fi 自动秒连、NVRAM 完整、CDSP NPU + 实况文本正常；
-   - **第二步（开启 `x1e-sleep=1 x1e-gpu-slumber=1` 实测深睡）**：先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；若发生黑屏/卡死，按红线第一时间强关机进 Linux 拉取 `/dev/nvme0n1p8` iSC 日志并一键回滚备份的 ESP。
+
+### 3.1 离线移植、构建与回归验收记录（2026-12-20 实测，分支 `exp/deep-sleep-pr29`）
+- **基线与补丁落地**：基于已完成 `T05` 的 `dev`（`7f74570`）创建分支 `exp/deep-sleep-pr29`，将 `0038-x1e-s2idle-system-sleep.patch` 恢复至上游 `f3b09b6` 基线，顺延新增 `0046-x1e-deep-sleep-psci-rpmh-pdc.patch`（46 个 XNU 补丁 + 5 个平台驱动补丁全量零错应用）。
+- **逐文件冲突解决与关键适配**：
+  1. 完整保留 `dev` 稳态修复：`9a8a522` GPU Slumber 门控/防带电复位 CM3、`480 KiB` iSC klog + 双 Bank NVRAM (`+960..+1023`) + `X1EEAN` (`+1024..+2047`)、Wi-Fi 防 `ENETDOWN`/802.1X/快连、`X1EYogaEC` 自愈（兼收 PR #29 6 路热敏电阻 + Smart Fan Mode 读写）、`X1EFastRpcStd` 双路径 + 无效配置兜底（兼收 `<= 4 MiB` 内存预读关闭 vnode）、`SnapI2CHID` `ReportQueue` + 醒后首拍 `resumeSlot` 解除 TLMM 挂起、`X1EPlatformShared` `lidClosed` 尾字段与 `kIOPMSetValue` 开盖同步；
+  2. 将 `X1EBluetooth`、`X1ENVMeBlock`、`X1EWifi` 原早期 S2Idle `sleepNotifier` 统一迁移至 PR #29 `IOPower` 树 `setPowerState`，清理不再存在的旧 `0038` 符号（`x1e_sleep_get_stage`、`x1e_sleep_checkpoint`、`x1e_sleep_flush_fn`）；
+  3. **Ath12k M3 补丁精炼**：PR #29 原始 `Ath12kWifi-x1e-m3-sleep.patch` 混含未叠加 `overlay` 的旧 diff；已精炼为针对 `overlay + 802.1X + fast-join` 的 179 行纯增量补丁并接入 `tools/stage5-wifi/build-ath12k-objs.py`（128/128 单元零错编译）；
+  4. **KC `__DATA` 空间优化**：将 `X1EAdrenoCp.cpp` 中 `GpuPtArena<8192>::pagePhys`（64 KiB 静态 BSS）与 `hashIdx` 一并改为 `init()` 堆分配，并在 `tools/stage1-kc/kc_build_x1e.py` 将原生 kext 空洞分配升级为 Best-Fit，彻底解除 `26C60` KC `__DATA` 碎片拥堵。
+- **全量构建与离线校验（2026-12-20 实测 PASS）**：
+  - `X1E_KC_PROFILE=26C60 X1E_MACOS_BUILD=custom bash tools/stage1-kc/build-kc-x1e.sh`：
+    - `kc-x1e.macho`：`85.22 MiB`（`108` fileset entries，`438,404` chained pointers，`444` 非重叠段，`94` Apple kext UUID 匹配，全部 13 个原生 kext `0 problem slots`），SHA-256 `fe9d493c4bb1190c56960fba56cf40657b9c01caecf9bcf48cea83ad62c21508`；
+    - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `8257dca4fd59a5529b4dc080cbaff5337d9f6b5349116d3409d5bf04d72942da`；
+    - `kc-x1e.macho.gpuaddon`：`9,990,144 B`，SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+    - `kc-x1e.macho.trustcache`：`451,556 B`（4 v2 modules，`18,807` CDHashes），SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+  - `verify_26c60.py`、`verify_stage1.py`、`check-bootargs-len.py`（`1 entries, 340/1023 B`）全通过；已核对 `kc-x1e.macho` 含 `0045` (`vfs_conf.o`)、`0046` (`x1e_sleep_pd_mode`/`x1e_sleep_rpmh_mask`/`x1e_sleep_pdc_mode`/`x1e_pdc_arm_single_pin`) 与 `MHI M3 entered`；
+  - 宿主机 ASan/UBSan 回归全绿：`test_sleep_board_power`、`test_yoga_ec`、`test_clamshell_policy`、`test_cpufreq_policy`、`test_display_pacing`、`test_apple_smc`、`test_fastrpc_sensors`、`test_adreno_abi`、`test_gpu_dcvs`、`test_gpu_slumber`、`test_scanout_fences`、`test_nvram_chrp`、`test_ean_store`、`test_hid_lock_order`（含 TSan）、`test_tlmm_hid_irq`、`test_trackpad`、`test_bt_h4_coex`（409 项）、`tools/cdsp-npu/tests/run-host.sh`（41 项）、`tools/macos`（11 项）、`test_check_bootargs_len.py`。
+
+### 3.2 待执行：备份 ESP 与两步上机验收（安全渐进）
+1. **备份并部署 ESP（待用户确认）**：部署 `X1E_KC_PROFILE=26C60` 产物至 `/boot/EFI/UniXNU`（`deploy-esp.sh` 自动备份既有 `/boot/EFI/UniXNU` 至 `build/esp-backup/`，不改 `BootOrder`）。
+2. **第一步（默认 `x1e-sleep=0` 零回归验收）**：`config/unixnu.toml` 默认不含 `x1e-sleep=1`（即 `x1e-sleep=0`），先确认冷启直达桌面（零卡 `X1EBacklight`）、35 pt 紧凑菜单栏 + 85% 灵动岛目视正常、`lsvfs` 秒出、6 路 SMMU 正常、GPU Slumber `pmset displaysleepnow` 仍 `fail=0`、Wi-Fi 自动秒连、NVRAM 完整、CDSP NPU + 实况文本正常；
+3. **第二步（开启 `x1e-sleep=1 x1e-gpu-slumber=1` 实测深睡）**：在确认 BIOS `Flip to Boot = Disabled` 后追加启动参数并部署，先做 2–5 分钟短时合盖深睡唤醒（核对 `WakeTime`、醒后 Wi-Fi/GPU/Audio/USB/CDSP 状态与电池压降），确认稳定再测整晚合盖；若发生黑屏/卡死，按红线第一时间强关机进 Linux 拉取 `/dev/nvme0n1p8` iSC 日志并一键回滚备份的 ESP。
 
 ---
 
