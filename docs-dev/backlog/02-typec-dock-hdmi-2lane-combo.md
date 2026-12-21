@@ -1,7 +1,7 @@
 ---
 id: B02
 title: USB-C 扩展坞 HDMI 输出（2-lane DP + USB 3.0 Combo + 通用 1080p 扩展桌面）
-status: in_progress_link_train_fix
+status: built_pending_verify
 priority: P2
 env: macos -> linux -> macos
 needs_kc_rebuild: true
@@ -17,7 +17,7 @@ updated: 2026-12-21
 
 # B02：USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用扩展桌面）
 
-> **当前状态（2026-12-21）**：**`587c0e36` KC 已在 macOS 实机验证**：PS8830 无损切换、USB 3.0 同口不掉线（`VIA Labs USB3.0 Hub` + `RTL8153` 全程 Speed 3）、QMP Combo AUX/DPCD/256 B EDID（`DELL E2417H 1920×1080@60 pclk=148500kHz`）、QMP DP PHY 锁相与 `DISP_CC` 链路/像素时钟均**全部实测 PASS**；但在 2-lane Link Training 第 1 轮时钟恢复（`stage=1 cr=1`）报 AUX 错 `rc=-5`。已在 macOS 侧对照 Linux 主线 `drm/msm/dp/dp_ctrl.c` 与 `dp_aux.c` 补齐 **2-lane DPCD 拆分写（`0x102` 1 B + `0x103` 仅写 `lanes` B，避免越界写 `0x105/0x106`）**、native AUX 忽略 I2C 错误位及 `aux(op/rc/intr)` 逐项诊断输出（UBSan 全绿），待切回 Linux 重编 KC 并复测。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
+> **当前状态（2026-12-21）**：**`587c0e36` KC 已在 macOS 实机验证**：PS8830 无损切换、USB 3.0 同口不掉线（`VIA Labs USB3.0 Hub` + `RTL8153` 全程 Speed 3）、QMP Combo AUX/DPCD/256 B EDID（`DELL E2417H 1920×1080@60 pclk=148500kHz`）、QMP DP PHY 锁相与 `DISP_CC` 链路/像素时钟均**全部实测 PASS**；但在 2-lane Link Training 第 1 轮时钟恢复（`stage=1 cr=1`）报 AUX 错 `rc=-5`。已在 macOS 侧对照 Linux 主线 `drm/msm/dp/dp_ctrl.c` 与 `dp_aux.c` 补齐 **2-lane DPCD 拆分写（`0x102` 1 B + `0x103` 仅写 `lanes` B，避免越界写 `0x105/0x106`）**、native AUX 忽略 I2C 错误位及 `aux(op/rc/intr)` 逐项诊断输出（`4bed712`）；**已在 Omarchy Linux 对照本机 Linux 7.3.6 `phy-qcom-qmp-combo`/`msm`/`ps883x`/`dispcc` 核验完毕、通过 ASan+UBSan 全套单测，并重编校验新版 `26C60` KC（`4f0061c44dc5697c...`）**，待确认部署 `/boot` ESP 后切回 macOS 复测。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
 
 ---
 
@@ -92,13 +92,27 @@ updated: 2026-12-21
 - **macOS 宿主单测验证（2026-12-21 实测 PASS）**：
   - `test_typec_dp`（新增严格 2-lane Sink 拒绝合并写/越界写 `0x105/0x106` 用例 + `0x202` AUX 诊断字段用例）与 `test_dp0d` 在 `-O2 -Wall -Wextra -Werror -fsanitize=undefined` 下全部 `ALL_PASSED`。
 
-### 4.3 待执行：Linux 重编 KC + 确认部署 `/boot` ESP + macOS 复测
-1. **在 Omarchy Linux 拉取 `dev`、跑 ASan+UBSan 单测并重编 KC（确认后写 `/boot`）**：
+### 4.3 Linux 复核、ASan+UBSan 单测与新版 `26C60` KC 重编（2026-12-21 实测 PASS）
+- **驱动对照核验（`实测`，本机 Linux 7.3.6-47-omarchy，Port 1 实机 `DELL E2417H` `card1-DP-2` 实时在线）**：
+  - `ps883x.ko` (`ps883x_retimer_set`)：确认 Pin D/F 2-lane Combo 寄存器编码为 `21.87.00`（与 `ps8830Encode` 一致）；
+  - `phy-qcom-qmp-combo.ko`（`qmp_combo_dp_lane_blocks` / `qmp_combo_configure_dp_mode` / `qmp_v4_configure_dp_tx` / `qmp_v4_configure_dp_phy` / `qmp_v6_n4_dp_*` 表）：确认 SerDes/TX 表、2-lane Combo TXB（正插）/TXA（反插）隔离、PD_CTL (`0x75`/`0x6D`)、PHY_MODE (`0x5C`/`0x4C`) 与 `X1ETypecDp.h` 一致；
+  - `msm.ko`（`msm_dp_ctrl_link_train_1_2` / `msm_dp_ctrl_train_pattern_set` / `msm_dp_ctrl_update_phy_vx_px` / `msm_dp_aux_isr`）：确认 `4bed712` 的 `0x102` 1 B + `0x103` `lanes` B 拆分写与 native AUX 掩码与上游一致；
+  - `dispcc-x1e80100.ko`：确认 `DPTX1`（Port 1）`linkSource=2`、`pixelSource=4` 与 `kDpPorts[1]` 一致。
+- **Linux 侧 ASan+UBSan 单测（`-O2 -Wall -Wextra -Werror -fsanitize=address,undefined`）**：
+  - `test_typec_dp: ALL_PASSED`；
+  - `test_dp0d: ALL_PASSED`。
+- **Linux 侧新版 `26C60` KC 重编与离线校验（2026-12-21 实测 PASS）**：
+  - `KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` 编出 `build/efi/kc-x1e.macho`（`86 MiB`，SHA-256 `4f0061c44dc5697c00675a46d59e72e3ef59f265481315ae25e2b19b07c483af`）；
+  - `build/efi/kc-x1e.macho.adt` SHA-256：`8801c4fe54e368bbc87bbac96c8ceefdc6b290345d17c1917157eee0fa72df42`；
+  - `build/efi/kc-x1e.macho.gpuaddon` SHA-256：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+  - 保留合并版 4-module `build/efi/kc-x1e.macho.trustcache`（SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`）；
+  - `python3 tools/stage1-kernel/verify_stage1.py --adt build/efi/kc-x1e.macho.adt` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；
+  - `python3 tools/check-bootargs-len.py config/unixnu.toml` -> `OK: unixnu.toml: 1 entries checked, max 370/1023 bytes`。
+
+### 4.4 待执行：确认部署 `/boot` ESP + macOS 复测
+1. **确认后在 Omarchy Linux 部署 `/boot` ESP**：
    ```bash
-   git pull --ff-only origin dev
-   KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
-   python3 tools/stage1-kernel/verify_stage1.py
-   sudo bash tools/deploy-esp.sh --esp /boot
+   sudo bash ~/Snapdragon-Hackintosh/tools/deploy-esp.sh --esp /boot
    ```
 2. **切回 macOS 实机核对**：
    ```bash
