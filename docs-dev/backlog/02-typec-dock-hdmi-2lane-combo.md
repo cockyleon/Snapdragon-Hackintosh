@@ -156,7 +156,8 @@ updated: 2026-12-21
 - **当前真 `26C60` (`0511cc3b`) 内核上线核验（`实测`，当前未接入扩展坞）**：
   - `uname -a`：`Darwin Kernel Version 27.3.0: 2026年 12月 20日 ... xnu-12377.121.6-X1E-compat-26C60`（`kern.uuid=E8697A6E-F0DB-3B5B-8404-59E58BFA82B4`）；
   - `sysctl debug.x1e_sleep_pd_mode machdep.x1e_sleep`：`debug.x1e_sleep_pd_mode: 4`，`enable=1 psci=1/0x10001 feat=0x3 rpmh=0x42/flushed(0/0) pdc=3/0x30000`；
-  - `debug.x1e_dp_combo: 1`，三口当前为空（`p0/p1/p2 v=0`）。
+  - `debug.x1e_dp_combo: 1`，三口当前为空（`p0/p1/p2 v=0`）；
+  - **macOS 宿主单测与门禁复核（`实测` PASS）**：`bash -n tools/deploy-esp.sh` 与 `check-bootargs-len.py`（`370/1023 bytes`）全绿；macOS `-fsanitize=undefined` 下 `test_typec_dp: ALL_PASSED`、`test_dp0d: ALL_PASSED`。
 - **待插扩展坞完成终验**：
   1. 做 1 次合盖深睡与开盖秒醒验证，确认 `pd_mode=4` 深睡回归全绿；
   2. 重新插入扩展坞，复核外屏实际画面输出、鼠标/窗口跨屏、同口 `USB3.0 Hub` + `RTL8153` 有线网不断连、热插拔二次点亮以及 `X1EExternalDisplay` 的 `X1EDpuFlips` 计数。
