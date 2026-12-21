@@ -1,7 +1,7 @@
 # 已毕业：Wi-Fi / 802.1X 企业网 / AWDL / 蓝牙 / AirDrop
 
 > **覆盖模块**：`Ath12kWifi`、`X1EWifi`、`X1EApple80211`、`X1EWifiAwdl`、`X1EEthernet`、`x1e-wpa_supplicant`、`X1EBluetooth`、`X1EBtH4`  
-> **低优补测项**：802.1X 切换耗时复测见 `../backlog/05-wifi-8021x-fast-switch-retest.md`（最低优先级）；同 Apple ID AirDrop 平台限制见 `../backlog/03-airdrop-same-account-limit.md`。
+> **平台限制项**：同 Apple ID AirDrop 平台限制见 `../backlog/03-airdrop-same-account-limit.md`（802.1X 企业网定向快切与深睡醒后自动重连已于 2026-12-21 实机验收毕业）。
 
 ---
 
@@ -25,7 +25,10 @@
   1. `X1EWifiUserClient` 校验 `com.apple.wlan.authentication` 放行普通用户态 `eapolclient` 下发 `APPLE80211_IOC_CIPHER_KEY`（消除 `0xe00002c1`）；
   2. `prepare-supplicant.py` 为 `CONFIG_DRIVER_SHENG` 启用真实 `pmksa_cache.c` 并放宽 `wpa.c:wpa_supplicant_get_pmk()` 的 `sm->eapol` 判空；`nw_supplicant_set_external_pmk()` 传入真实 BSSID 回退链；
   3. 4-way 完成后在 `X1EEthernet` 补发 `eapolclient` 监听的 `kIOMessageServicePropertyChange`（`0xe0000130`），对齐 `AUTH_UPPER` 位掩码（`0x1`/`0x4`/`0x80`）。
-- **实测结论**：5 GHz 802.1X 企业网跑通 EAP-PEAP → PMKSA → 4-way → DHCP `BOUND`（`400.0 Mbps`，`ping 223.5.5.5` 4/4 零丢包），当前 `/usr/local/libexec/x1e-wpa_supplicant` SHA-256 为 `81abee6a...`。
+- **实测结论**：
+  - 5 GHz 802.1X 企业网跑通 EAP-PEAP → PMKSA → 4-way → DHCP `BOUND`（`400.0 Mbps`，`ping 223.5.5.5` 4/4 零丢包），当前 `/usr/local/libexec/x1e-wpa_supplicant` SHA-256 为 `81abee6a1fd9f7b3ca7d9c8921c2da8c07f1b26a793a628903a1d45679125440`；
+  - **定向快切验收毕业（2026-12-21 `d9822857` KC `实测`）**：从 2.4 GHz 个人热点切换至 5 GHz 802.1X 企业网（`5280 MHz, auth 0x1/0x4`），`+19 ms` 命中 `sheng: join request enterprise=1 hint_freqs=6 first=5280 stage=1` 并立即清除 ignore list（零 `CTRL-EVENT-TERMINATING` 重启、零 10 s ignore list 阻塞），**`0.249 s`** 完成 802.11 关联，含 RADIUS/EAP-PEAP 交互与 4-way 握手全程 **`5.405 s`**（较早期 ~42 s 缩短约 87%）；
+  - **跨 `pd_mode=4` 深睡自动重连 802.1X 验收（2026-12-21 `d9822857` KC `实测`）**：醒后零手点同样命中 `hint_freqs=6 first=5280 stage=1`，**`0.129 s`** 完成 802.11 关联，全程 **`5.284 s`** 完成 EAP-PEAP + 4-way 自动重连。
 
 ---
 

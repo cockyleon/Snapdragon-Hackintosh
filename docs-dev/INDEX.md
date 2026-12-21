@@ -43,7 +43,6 @@
 | **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游处于实验性独立构建（已通三口冷启/CL0/XDomain/雷电网桥 3.189 Gbps），代码尚未合入公开仓库或日用 KC，待开源后第一时间评估 | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
 | **P3** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo） | 需防重置同口活动 USB 3.0；日常可用纯 C-to-HDMI/DP（`mux=2`）绕过 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |
-| **P4** | `B05` | 802.1X 企业网定向快切耗时补测与杂项清理 | 最低优先级；802.1X 主功能已通，待偶遇企业网环境顺手补测即可 | [05-wifi-8021x-fast-switch-retest.md](backlog/05-wifi-8021x-fast-switch-retest.md) |
 
 ---
 
@@ -52,7 +51,7 @@
 - **[SUMMARY.md](done/SUMMARY.md)**：全部已毕业子系统一页速查表（日用稳态开关 + 回归核对命令）
 - **[display-gpu-metal.md](done/display-gpu-metal.md)**：90 Hz 显示、GPU DCVS / Slumber 三修加固 / 抢占恢复、DPU 暂停 + eDP D3/D0、Metal 前端、Live Photo / XR10、35 pt 紧凑菜单栏 + 原版灵动岛 + `X1ERoundedCorners`
 - **[cpu-thermal-ec-power.md](done/cpu-thermal-ec-power.md)**：CPU `schedutil (gov=4)`、EC 风扇 I2C5 自愈、自动亮度/原彩、合盖防误触、电池健康 / 充电上限 / `AppleSMC type-0/1`、**PR #29 原生深度睡眠（99.90% APSS 整簇断电 / 0.214 s 秒醒）**、**WSA8845 2S UVLO + PA FSM 自愈**
-- **[wifi-bt-airdrop.md](done/wifi-bt-airdrop.md)**：Wi-Fi 开机自动连 / 802.1X 企业网 / 定向快连 / **深睡 MHI M3 + 醒后 3.33 s 全自动重连**、AWDL、蓝牙 `BCM_4355` + BT 5.0 扩展广播 / `0xFDD0`
+- **[wifi-bt-airdrop.md](done/wifi-bt-airdrop.md)**：Wi-Fi 开机自动连 / 802.1X 企业网定向快切（`0.249 s` 关联 / `5.405 s` 全程）/ 定向快连 / **深睡 MHI M3 + 醒后全自动重连（含 802.1X `0.129 s` 关联 / `5.284 s` 零手点恢复）**、AWDL、蓝牙 `BCM_4355` + BT 5.0 扩展广播 / `0xFDD0`
 - **[usb-camera-storage-nvram-icloud.md](done/usb-camera-storage-nvram-icloud.md)**：USB 扩展坞 / `RTL8153` 千兆网卡、内置摄像头 `X1ECamera` + `'usb '` CMIO、双 Bank NVMe NVRAM、iCloud / `FairPlayIOKit` / `X1EEAN`、`nullfs` + `0045 mockfs`、6 路 SMMU `0x68`、`SnapI2CHID` 队列/PTP、`check-bootargs-len.py` 门禁
 - **[cdsp-npu-bringup-and-apps-mem.md](done/cdsp-npu-bringup-and-apps-mem.md)**：Hexagon CDSP 全栈（登录后 VPU 静默门禁自启、`irq=1/coherent=1`、SMMU `0x68`、`apps_mem` ABI v2、ABI `0x00010019` `2.057 TFLOPS` FP16 / `2.221 TFLOPS` 8 层 VTCM / `142.7 GOPS` W8A8、实况文本 6/6 与 Metal 24 层 1.69–1.72× 分流、跨 `pd_mode=4` 整簇断电存活）
 
