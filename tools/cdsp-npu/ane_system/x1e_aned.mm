@@ -37,6 +37,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../../stage1-kc/native-cdsp/X1ECdspAbi.h"
@@ -744,6 +745,33 @@ static GateEntry gate_lookup(const std::string &hash, const std::string &expecte
         return (it != gc.map.end()) ? it->second : def;
     }
     return it->second;
+}
+
+struct CpuRefUnsupState {
+    std::mutex mu;
+    std::unordered_set<std::string> keys;
+    std::unordered_map<std::string, uint32_t> compileFailLogCount;
+};
+static CpuRefUnsupState &g_cpu_ref_unsup() {
+    static CpuRefUnsupState *s = new CpuRefUnsupState();
+    return *s;
+}
+static bool cpu_ref_unsupported_check(const std::string &key) {
+    auto &st = g_cpu_ref_unsup();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.keys.count(key) > 0u;
+}
+static void cpu_ref_unsupported_mark(const std::string &key) {
+    auto &st = g_cpu_ref_unsup();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.keys.insert(key);
+}
+static bool should_log_compile_fail(const std::string &path, const std::string &reason) {
+    auto &st = g_cpu_ref_unsup();
+    std::lock_guard<std::mutex> lk(st.mu);
+    uint32_t &cnt = st.compileFailLogCount[path + "|" + reason];
+    cnt++;
+    return cnt <= 3u || (cnt % 100u) == 0u;
 }
 
 static bool all_npu_procs_promoted(const std::string &modelHash, const x1e_ane::CompiledModelPlan &np) {
@@ -1948,8 +1976,10 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
     auto prog = compile_for_model(model, sandboxExtension, false, true);
     if (!program_is_ready(prog)) {
         NSURL *u = extract_model_url(model);
-        fprintf(stderr, "[x1e-aned] compileModel failed (%s): %s\n",
-                u && u.path ? [u.path UTF8String] : "(nil)", prog->fail_reason.c_str());
+        const char *pstr = (u && u.path) ? [u.path UTF8String] : "(nil)";
+        if (should_log_compile_fail(pstr, prog->fail_reason)) {
+            fprintf(stderr, "[x1e-aned] compileModel failed (%s): %s\n", pstr, prog->fail_reason.c_str());
+        }
         if (reply) reply(NO, nil, nil,
                          make_reject_err_for_reason(prog->fail_reason, @"compileModel:options:qos:error:"));
         return;
@@ -2517,6 +2547,12 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                         }
                     }
                 } else {
+                    /* DualProbe: circuit-break keys whose CPU ref lacks an op so retries never burn 100% CPU */
+                    if (cpu_ref_unsupported_check(gateKey)) {
+                        errMsg = "cpu ref: unsupported op (cached circuit-break)";
+                        ok = false;
+                        goto req_finish;
+                    }
                     /* DualProbe: ensure lazy CPU proc exists before running; never promote without CPU ref */
                     if (!isEsp && !ensure_cpu_mil_proc(cpuProcIdx, cpuProcName)) {
                         errMsg = "cpu reference unavailable for DualProbe lazy load";
@@ -2554,8 +2590,16 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     if (npuOk) npu_backoff_clear(gateKey, latest);
                     ok = run_cpu_ref(isEsp ? cpuLayouts.data() : nullptr);
                     if (!ok) {
-                        fprintf(stderr, "[x1e-aned] DualProbe CPU ref FAILED key=%s npuOk=%d err=%s\n",
-                                gateKey.c_str(), npuOk ? 1 : 0, errMsg ? errMsg : "(null)");
+                        const bool unsup = errMsg && (strstr(errMsg, "cpu ref: unsupported") != nullptr ||
+                                                      strstr(errMsg, "unsupported MIL op") != nullptr);
+                        if (unsup) {
+                            cpu_ref_unsupported_mark(gateKey);
+                            fprintf(stderr, "[x1e-aned] DualProbe CPU ref UNSUPPORTED (circuit-broken) key=%s npuOk=%d err=%s\n",
+                                    gateKey.c_str(), npuOk ? 1 : 0, errMsg);
+                        } else {
+                            fprintf(stderr, "[x1e-aned] DualProbe CPU ref FAILED key=%s npuOk=%d err=%s\n",
+                                    gateKey.c_str(), npuOk ? 1 : 0, errMsg ? errMsg : "(null)");
+                        }
                     }
                     if (ok) {
                         x1e_ane::CompareSummary cmp;

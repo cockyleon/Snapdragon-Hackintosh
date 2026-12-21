@@ -1742,6 +1742,106 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                                       b->f32.data() + bbi * b_mat_sz, (int)(ty ? K : N),
                                       out.f32.data() + bi * o_mat_sz, (int)N);
             }
+        } else if (op == "einsum") {
+            const CpuTensor *eq_t = get_t(arg("equation"));
+            std::string vs = arg("values");
+            if (!vs.empty() && vs.front() == '(' && vs.back() == ')') vs = vs.substr(1, vs.size() - 2);
+            auto parts = split_top_level(vs, ',');
+            if (!eq_t || parts.size() != 2u) {
+                if (err_out) *err_out = "cpu ref: einsum args unsupported";
+                return false;
+            }
+            const CpuTensor *a = get_t(trim(parts[0]));
+            const CpuTensor *b = get_t(trim(parts[1]));
+            if (!a || !b) {
+                if (err_out) *err_out = "cpu ref: einsum missing input";
+                return false;
+            }
+            std::string eq = eq_t->str_val;
+            eq.erase(std::remove_if(eq.begin(), eq.end(), [](unsigned char ch) { return std::isspace(ch); }), eq.end());
+            size_t comma_p = eq.find(','), arrow_p = eq.find("->");
+            if (comma_p == std::string::npos || arrow_p == std::string::npos || comma_p > arrow_p) {
+                if (err_out) *err_out = "cpu ref: einsum bad equation";
+                return false;
+            }
+            std::string l0 = eq.substr(0, comma_p);
+            std::string l1 = eq.substr(comma_p + 1, arrow_p - comma_p - 1);
+            std::string rhs_s = eq.substr(arrow_p + 2);
+            if (l0.size() != a->shape.size() || l1.size() != b->shape.size()) {
+                if (err_out) *err_out = "cpu ref: einsum rank mismatch";
+                return false;
+            }
+            auto has_c = [](const std::string &s, char ch) { return s.find(ch) != std::string::npos; };
+            std::unordered_map<char, uint32_t> ch_dim;
+            for (size_t i = 0; i < l0.size(); ++i) ch_dim[l0[i]] = a->shape[i];
+            for (size_t i = 0; i < l1.size(); ++i) ch_dim[l1[i]] = b->shape[i];
+            std::string bc, mc, nc, kc;
+            for (char ch : rhs_s) {
+                bool in0 = has_c(l0, ch), in1 = has_c(l1, ch);
+                if (in0 && in1) bc.push_back(ch);
+                else if (in0) mc.push_back(ch);
+                else if (in1) nc.push_back(ch);
+                else {
+                    if (err_out) *err_out = "cpu ref: einsum broadcast char";
+                    return false;
+                }
+            }
+            for (char ch : l0) {
+                if (has_c(l1, ch) && !has_c(rhs_s, ch)) kc.push_back(ch);
+            }
+            if (kc.empty()) {
+                if (err_out) *err_out = "cpu ref: einsum outer product unsupported";
+                return false;
+            }
+            auto perm_tensor = [&](const float *src, const std::vector<uint32_t> &ish,
+                                   const std::string &src_lbl, const std::string &dst_lbl,
+                                   std::vector<float> &dst_buf) -> const float * {
+                if (src_lbl == dst_lbl) return src;
+                const size_t rank = dst_lbl.size();
+                std::vector<uint32_t> nsh(rank);
+                size_t tot = 1u;
+                for (size_t k = 0; k < rank; ++k) { nsh[k] = ch_dim[dst_lbl[k]]; tot *= nsh[k]; }
+                auto st_in = cpu_detail::compute_strides(ish);
+                auto st_out = cpu_detail::compute_strides(nsh);
+                std::vector<size_t> inv_st(rank);
+                for (size_t k = 0; k < rank; ++k) inv_st[k] = st_in[src_lbl.find(dst_lbl[k])];
+                dst_buf.resize(tot);
+                for (size_t oi = 0; oi < tot; ++oi) {
+                    size_t rem = oi, si = 0;
+                    for (size_t k = 0; k < rank; ++k) {
+                        size_t coord = rem / st_out[k];
+                        rem %= st_out[k];
+                        si += coord * inv_st[k];
+                    }
+                    dst_buf[oi] = src[si];
+                }
+                return dst_buf.data();
+            };
+            std::string want_a = bc + mc + kc, want_b = bc + kc + nc, want_c = bc + mc + nc;
+            std::vector<float> tmp_a, tmp_b, tmp_c;
+            const float *pa = perm_tensor(a->f32.data(), a->shape, l0, want_a, tmp_a);
+            const float *pb = perm_tensor(b->f32.data(), b->shape, l1, want_b, tmp_b);
+            size_t Bp = 1u, Mp = 1u, Np = 1u, Kp = 1u;
+            for (char ch : bc) Bp *= ch_dim[ch];
+            for (char ch : mc) Mp *= ch_dim[ch];
+            for (char ch : nc) Np *= ch_dim[ch];
+            for (char ch : kc) Kp *= ch_dim[ch];
+            std::vector<uint32_t> csh_mm;
+            for (char ch : want_c) csh_mm.push_back(ch_dim[ch]);
+            const bool direct_out = (want_c == rhs_s);
+            std::vector<float> &mm_buf = direct_out ? out.f32 : tmp_c;
+            mm_buf.resize(Bp * Mp * Np);
+            for (size_t bi = 0; bi < Bp; ++bi) {
+                cpu_detail::par_sgemm(false, false, (int)Mp, (int)Np, (int)Kp,
+                                      pa + bi * Mp * Kp, (int)Kp,
+                                      pb + bi * Kp * Np, (int)Np,
+                                      mm_buf.data() + bi * Mp * Np, (int)Np);
+            }
+            out.shape.clear();
+            for (char ch : rhs_s) out.shape.push_back(ch_dim[ch]);
+            if (!direct_out) {
+                (void)perm_tensor(mm_buf.data(), csh_mm, want_c, rhs_s, out.f32);
+            }
         } else if (op == "add" || op == "sub" || op == "mul" || op == "real_div" ||
                    op == "maximum" || op == "minimum" || op == "equal" ||
                    op == "greater" || op == "greater_equal" || op == "less") {
