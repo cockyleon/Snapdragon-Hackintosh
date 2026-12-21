@@ -38,6 +38,7 @@ updated: 2026-12-21
 | :--- | :--- | :--- | :--- | :---: | :---: | :--- |
 | `2026-12-21 00:18–00:32` (`14m16s`) | `3fd40792`，`cpuidle=0`，GPU `OPP 11 (1250MHz)`，动态壁纸 VPU33 卡死 | `113 nits`，桌面轻载 + 调试 | `75% -> 69%`（`46.69 -> 42.80 Wh`，`-3.89 Wh`） | **`16.3 W`** | `~3.8 h`（高载 `1.5–2 h`） | 抓出 3 大元凶：壁纸 VPU33 卡死锁 BW7、`cpuidle=0`、GPU 默认 boost 过激 |
 | `2026-12-21 10:36–11:02` (`25m45s`) | `d9822857`（`f4fb74f`），`cpuidle=2`（`osi=1`），GPU `550 MHz (OPP 3)`，`x1e-vt-encoderd` 已修 | `52.5 nits`，桌面 + Antigravity (Electron) + 802.1X Wi-Fi | `81% -> 73%`（`52.57 -> 47.17 Wh`，`-5.40 Wh`） | **`12.59 W`** | `~5.2 h`（当前负载） | **已下降 `-3.7 W`（`-23%`）**，温度 `43 °C / 2767 RPM`；但仍偏高，见 §3 拆解 |
+| `2026-12-21 11:02–11:23` (`20m31s`) | 同上（极低亮度 `debug.x1e_brightness=11`） | 桌面 + Antigravity (Electron) + `X1EControlBar` | `73% -> 66%`（`47.17 -> 43.03 Wh`，`-4.14 Wh`） | **`12.12 W`** | `~5.4 h`（当前负载） | 锁定核心唤醒源：`WindowServer` (`20.6%`) + `Antigravity` (`18.9%`) + `kernel_task` (`11.7%`, `374 万` 唤醒) + `X1EControlBar` (`37 万` 唤醒, `POWER=7.0`)，GPU 20 分钟 `0` 次进 Slumber |
 | **阶段目标 A**（亮屏软件/参数调优） | 离电降频/封顶 + PCIe ASPM 运行时 + GPU Slumber 阈值 + 60Hz/DDR 调优 | `~60–100 nits`，轻载办公 | — | **`7–9 W`** | `7–9 h` | 优先在线 A/B 验证再固化 |
 | **阶段目标 B**（驱动硬件门控补齐） | + `VPU33` 空闲断电 + `CDSP` 空闲降频/挂起 + 空闲 USB 门控 | `~60–100 nits`，轻载办公 | — | **`5–7 W`** | `9–13 h` | 逼近原厂 Windows ARM 轻载续航 |
 
@@ -98,8 +99,11 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
 在 `2026-12-21 10:36:49 -> 11:02:34`（`25m45s` 纯电池运行，OLED 亮度仅 **`52.5 nits`**，`cpuidle=2`，GPU `550 MHz`，`x1e-vt-encoderd` 与 `WallpaperAerialsExtension` 均 **`0.0%`** CPU）下，全链路实时快照抓出 **7 个明确仍在持续耗电的根因（全部 `实测`）**：
 
 1. **CPU `c0` 频繁冲顶 `3.42 GHz` 满睿频 + Electron / `WindowServer` 持续吃 CPU（最大头）**：
-   - `debug.x1e_cpufreq_clusters`: `c0=3417600kHz(32%–49%) c1=2515200kHz(7%) c2=710400kHz(3%)`（`gov=4`, `input_boost=1`）；
-   - 开机仅 33 分钟内，`Antigravity`（Electron 渲染/主进程/辅助进程累计 **`7m42s` CPU**）+ `WindowServer`（累计 **`6m34s` CPU**）合计吞掉绝大多数 CPU 活跃时间，反复把 `c0` 推上最高压 `3.42 GHz`（动态功耗 $\propto C V^2 f$，满睿频比 `2.0–2.4 GHz` 功耗高出数倍）。
+   - `debug.x1e_cpufreq_clusters` 5 次连续抽样显示：即使 `c0` 仅 `15%–34%` 负载也会反复冲上 **`3417.6 MHz`**（甚至 `c0=49% / c1=27% / c2=17%` 时三簇同时满频 `3.42 GHz`）；
+   - `top` 实测：`WindowServer`（`20.6%` CPU，累计 `10m02s`，`44.5 万` 空闲唤醒，`POWER=26.2`）+ `Antigravity Helper` 两进程（合计 `18.9%` CPU，累计 `12m15s`，`48 万` 空闲唤醒，`POWER=24.7`）是用户态绝对第一耗电大户，动态功耗 $\propto C V^2 f$ 叠加同步拉高 `LPDDR5X 4224 MHz / LLCC 1066 MHz`。
+8. **高频内核与状态栏唤醒打断 CPU 深度空闲（`11:23` 新抓出，`实测` + `源码核实`）**：
+   - `kernel_task` 占 **`11.7%` CPU**、53 分钟累计 **`3,738,382` 次空闲唤醒（约 `1,175 次/秒`）**：源码核实 [X1EGopDisplay.cpp:2410-2416](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp#L2410-L2416) 中 `gov=4` 只要任意一簇高于 `710 MHz` 就以 **`6 ms` 周期（`167 Hz`）** 唤醒 `x1eCpuGovTick`；
+   - `X1EControlBar`（PID 2350）虽仅 `0.8%` CPU，但 53 分钟产生 **`370,791` 次空闲唤醒（约 `116 次/秒`、`POWER=7.0`）**，几乎追平单个 Electron 进程，需检查其定时器/轮询间隔并降频至 `2–5 s`。
 2. **`memlat` 把 `c0` 侧 LPDDR5X / LLCC 顶在最高频（`4224 MHz` / `1066 MHz`）且 `ddr_bw_floor=1`**：
    - `debug.x1e_memlat_status`: `ddr=[4224000,200000,547000,2092000]kHz llcc=[1066000,300000,300000]kHz ddrMin=200000`；
    - `debug.x1e_ddr_bw_floor = 1`。
