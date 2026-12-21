@@ -22,20 +22,43 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
 
 enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
-                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, postWakeGwdtBusy };
+                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, postWakeGwdtBusy,
+                sleepDetachAndWake, sleepRaceMidConnect };
 static struct {
     enum Scenario scenario;
-    int tick, policy, port, changes, armed, heartbeat;
+    int tick, policy, port, changes, armed, heartbeat, sleeping, midSleep;
     int starts, releases, probes, attempts, activations, retrains, mode;
-    int recoveries;
+    int recoveries, sleepAttempts;
 } sim;
 
 static unsigned simulatedSleep(unsigned seconds)
 {
     assert(seconds == 1);
     if (sim.armed || (sim.scenario == postWakeGwdtBusy && sim.heartbeat == 20)) return 0;
+    if (sim.midSleep) {
+        sim.midSleep = 0;
+        return 0;
+    }
     assert(sim.heartbeat == 0 || sim.scenario == otherOwner);
     ++sim.tick;
+    if (sim.scenario == sleepDetachAndWake) {
+        if (sim.tick == 5) {
+            /* PreSleep sets systemSleeping=1, hides port, detaches DP0 before tasks suspend */
+            sim.sleeping = 1;
+            sim.port = 0;
+            sim.mode = 0;
+        }
+        if (sim.tick == 9) {
+            /* PostWake clears systemSleeping=0, port still plugged -> auto reconnect */
+            sim.sleeping = 0;
+            sim.port = 1;
+        }
+    }
+    if (sim.scenario == sleepRaceMidConnect && sim.tick == 10) {
+        /* PostWake clears systemSleeping=0, port still plugged -> auto reconnect */
+        sim.sleeping = 0;
+        sim.port = 1;
+    }
     if (sim.scenario == bootADSP && sim.tick == 10) {
         sim.port = 0;
         ++sim.changes;
@@ -65,7 +88,10 @@ static unsigned simulatedSleep(unsigned seconds)
 
 static int simulatedDelay(unsigned microseconds)
 {
-    assert((sim.armed || sim.scenario == postWakeGwdtBusy) && sim.heartbeat == 20 && microseconds > 0);
+    assert((sim.armed || sim.scenario == postWakeGwdtBusy ||
+            (sim.scenario == sleepRaceMidConnect && sim.sleeping)) &&
+           (sim.heartbeat == 20 || (sim.scenario == sleepRaceMidConnect && sim.sleeping)) &&
+           microseconds > 0);
     return 0;
 }
 
@@ -90,12 +116,28 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
         return 0;
     }
     if (!strcmp(name, "debug.x1e_dp0_ctrl")) {
-        assert(in && size == sizeof(int) && (sim.armed || sim.scenario == postWakeGwdtBusy) && sim.heartbeat == 20);
-        switch (*(int *)in) {
+        const int cmd = *(int *)in;
+        if (sim.sleeping && cmd != 14 && cmd != 19 && cmd != 15 && cmd != 8) {
+            ++sim.sleepAttempts;
+            errno = EBUSY;
+            return -1;
+        }
+        assert(in && size == sizeof(int));
+        if (!(sim.scenario == sleepRaceMidConnect && sim.sleeping))
+            assert((sim.armed || sim.scenario == postWakeGwdtBusy) && sim.heartbeat == 20);
+        switch (cmd) {
         case 2:
             if (sim.scenario == bootADSP) assert(sim.tick >= 14 && sim.port == 6);
             if (sim.scenario == bootNoADSP) assert(sim.tick > 16 && sim.tick < 22);
             ++sim.starts;
+            if (sim.scenario == sleepRaceMidConnect && sim.starts == 1) {
+                /* PreSleep races in right after ctrl=2: sets sleeping=1, detaches port, disarms watchdogs */
+                sim.sleeping = 1;
+                sim.midSleep = 1;
+                sim.port = 0;
+                sim.armed = 0;
+                sim.heartbeat = 0;
+            }
             break;
         case 3:
             ++sim.probes;
@@ -151,14 +193,18 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
     if (in) {
         assert(size == sizeof(int));
         if (slot == &sim.armed) {
-            assert(sim.heartbeat == 20);
+            if (*(int *)in && sim.sleeping) { errno = EBUSY; return -1; }
+            if (*(int *)in) assert(sim.heartbeat == 20);
             if (sim.scenario == postWakeGwdtBusy) {
                 assert(*(int *)in == 1);
                 errno = EBUSY;
                 return -1;
             }
         }
-        if (slot == &sim.heartbeat && !*(int *)in) assert(!sim.armed);
+        if (slot == &sim.heartbeat) {
+            if (*(int *)in && sim.sleeping) { errno = EBUSY; return -1; }
+            if (!*(int *)in) assert(!sim.armed);
+        }
         *slot = *(int *)in;
     } else {
         assert(out && *length == sizeof(int));
@@ -234,6 +280,12 @@ int main(void)
     assert(sim.recoveries == 0 && sim.activations == 1);
     simulate(postWakeGwdtBusy);
     assert(sim.starts == 1 && sim.releases == 0 && sim.activations == 1 && sim.mode == 17 && !sim.armed);
+    simulate(sleepDetachAndWake);
+    assert(sim.starts == 2 && sim.releases == 0 && sim.activations == 2 && sim.sleepAttempts == 0 &&
+           sim.mode == 17 && !sim.armed && !sim.heartbeat);
+    simulate(sleepRaceMidConnect);
+    assert(sim.starts == 2 && sim.releases == 1 && sim.activations == 1 && sim.sleepAttempts == 0 &&
+           sim.mode == 17 && !sim.armed && !sim.heartbeat);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }

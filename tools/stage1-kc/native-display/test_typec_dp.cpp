@@ -1520,6 +1520,23 @@ int main()
         assert(ltFb.ntRc == -5 && ltFb.ntSeg == 1u && ltFb.ntOp == 4u);
         assert(skFb.modeHistoryLen == 3u && skFb.modeHistory[2] == 0x55u);
     }
+    {
+        /* PreSleep DP0 gating: hide port & reject bring-up cmds while sleeping, allow teardown/dump */
+        assert(dpPortSysctlValue(1u, 0u, false, false) == 1);
+        assert(dpPortSysctlValue(1u, kDesktopOptions, false, false) == 0x101);
+        assert(dpPortSysctlValue(1u, kDesktopOptions | kRetiming, true, false) == 0x301);
+        assert(dpPortSysctlValue(1u, 0u, false, true) == 0);
+        assert(dpPortSysctlValue(1u, kDesktopOptions | kRetiming, true, true) == 0);
+
+        assert(dpCtrlAllowedWhileSleeping(8));
+        assert(dpCtrlAllowedWhileSleeping(14));
+        assert(dpCtrlAllowedWhileSleeping(15));
+        assert(dpCtrlAllowedWhileSleeping(19));
+        const int blocked[] = {1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 16, 17, 18, 20};
+        for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); ++i) {
+            assert(!dpCtrlAllowedWhileSleeping(blocked[i]));
+        }
+    }
     printf("test_typec_dp: ALL_PASSED\n");
     return 0;
 }

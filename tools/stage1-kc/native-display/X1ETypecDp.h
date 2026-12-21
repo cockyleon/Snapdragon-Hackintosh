@@ -2438,6 +2438,21 @@ static inline bool qmpComInitDp(const MmioOps &io, uint8_t orientation, bool com
     return true;
 }
 
+static inline bool dpCtrlAllowedWhileSleeping(int cmd)
+{
+    return cmd == 8 || cmd == 14 || cmd == 15 || cmd == 19;
+}
+
+static inline int dpPortSysctlValue(uint32_t connectorRequest, uint32_t mirrorOptions,
+                                    bool retiming, bool systemSleeping)
+{
+    if (systemSleeping) return 0;
+    int value = static_cast<int>(connectorRequest);
+    if (mirrorOptions) value |= 0x100;
+    if (retiming) value |= 0x200;
+    return value;
+}
+
 #ifdef KERNEL
 // ============================================================================
 // Kernel-only X1E80100 Port 0 hardware probe / setup (never touches inner eDP)

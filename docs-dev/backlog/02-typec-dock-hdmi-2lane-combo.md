@@ -247,3 +247,25 @@ updated: 2026-12-21
   - `test_typec_dp`、`test_dp0d`、`test_gpu_slumber`、`test_gpu_dcvs`、`test_gpu_route2`、`test_gpu_pt_2m` 全部 `ALL PASSED`（`-O2 -Wall -Wextra -Werror -fsanitize=undefined`），`check-bootargs-len.py` `370/1023 bytes`。
 - **仅余待现场执行验证项（1 项）**：
   - 当前 `machdep.x1e_sleep` `count=0`（尚未在 `1e81b49c` 上做合盖深睡），且 `/usr/local/libexec/x1e-dp0d` 仍为 `Dec 15` 旧版二进制（正好可直测内核 `X1EGopDisplay.cpp` `gX1EHwWdogBorrowed` 借用外部 GWDT 兜底是否生效）：待保持扩展坞插着执行 1 次**合盖深睡 → 开盖唤醒**，核对内核日志出现 `PreSleep detached external DP0` / `borrowed active external GWDT` 且外屏 `CU34G2XP` 在醒后 180 s 内**无需拔插自动重亮 `3440×1440@60`**。
+
+### 4.9 `1e81b49c` 插外屏合盖睡眠崩溃（iSC `seq=142`）根因定位与修复（2026-12-21 已单测+重编真 `26C60` KC `2167d809` 待确认部署）
+- **实测现象与根因（`实测`，`/dev/nvme0n1p8` iSC `X1ELOG01` `seq=142` L3425–L3655；停测范围：`1e81b49c` 下插外接显示器合盖睡眠，待升级 `2167d809` 后复测）**：
+  - 紧接 4.8 实测执行带坞合盖深睡时发生崩溃/硬复位：
+  - `x1eSystemSleepWakeHandler(kIOMessageSystemWillSleep)` 先执行 `dp0MirrorCtl(14)`（在 `IOSleep(32)+IOSleep(40)` 前就将 `gX1EDp0Mirror` 清零）再设置 `shared->systemSleeping = 1`，且 `x1eDp0PortSysctl` / `x1eDp0CtrlSysctl` / `x1eHbWdogSysctl` / `x1eHwWdogSysctl` 均未对 `systemSleeping` 加门禁；
+  - iSC 日志完整记录到竞态时序：`PreSleep` 刚清零 `gX1EDp0Mirror`（L3512→L3514 间隙），尚未被冻结的 `x1e-dp0d` 读到 `portActive=0` 但 port 0 仍在线，当场在 **L3513** 武装 `debug.x1e_hb_wdog=20` 与 `debug.x1e_hw_wdog=1`（`WCS=0x0->0x3`），随后在 `PreSleep` 完成、GDSC 已 `collapsed=0x3`（L3519）后继续并发执行 5 轮 DP0 PS8830/AUX/EDID/Link Training，于 **L3638** 重新拉活外接 DP0（`desktop prepared 3440x1440 (rc=0)`）；
+  - 紧接着 **L3642** `PMRD: tasks suspend` 冻结用户态，`x1e-dp0d` 未完成 `ctrl=13` 及看门狗撤防即被冻结，日志止于 `X1ENVMeBlock::setPowerState(kOff)` 睡前最后一次刷盘（L3655 `DK: allowPowerChange(2)`）：残留 20 s 心跳看门狗（`x1eHbWdogCb` 到期直调 `PE_halt_restart`）+ 100 s GWDT（抢走 `x1e_s2idle` 所有权）+ 已重新上电的 DP0 PHY/时钟共同导致睡眠崩溃。
+- **已落地修复（无需替换 macOS 用户态 `/usr/local/libexec/x1e-dp0d` 即可生效）**：
+  - [X1ETypecDp.h](../../tools/stage1-kc/native-display/X1ETypecDp.h)：新增可单测纯函数 `dpCtrlAllowedWhileSleeping()`（仅放行 `8/14/15/19` 卸载/只读快照，拒绝全部激活/训练命令）与 `dpPortSysctlValue()`（睡眠态返回 `0` 隐藏端口）；
+  - [X1EGopDisplay.cpp](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp)：
+    1. `kIOMessageSystemWillSleep` 改为**先**设 `shared->systemSleeping = 1` 与 `sleepQuiesceMask |= (1<<0)`，**再**卸载 DP0（覆盖 `pipeActive || linkTrained || desktopPrepared || route.saved || retimerSaved`），**紧接着**调用 `x1eDisarmWatchdogsForSleep()` 强制撤防任何已武装的 `hb_wdog` 与驱动自有 `hw_wdog`；补齐 `kIOMessageSystemWillNotSleep` 防御清零；
+    2. `x1eDp0PortSysctl` 睡眠态返回 `0`；`x1eDp0CtrlSysctl` / `dp0MirrorCtl(13)` / `x1eDpUsbSysctl` / `x1eHbWdogSysctl` / `x1eHwWdogSysctl` 在 `systemSleeping=1` 时拒绝所有新激活与新武装（返 `EBUSY`，允许写 `0` 撤防）；`x1eHbWdogCb` 睡眠态忽略不重启；
+  - [X1EExternalDisplay.h](../../tools/stage1-kc/native-display/X1EExternalDisplay.h)：`switchExternalRate()` 入口在 `systemSleeping=1` 时返 `kIOReturnNotReady`；
+  - [test_typec_dp.cpp](../../tools/stage1-kc/native-display/test_typec_dp.cpp) + [test_dp0d.c](../../tools/stage1-kc/native-display/test_dp0d.c)：新增睡眠门禁与 `sleepDetachAndWake` / `sleepRaceMidConnect` 回归场景。
+- **验证与新版真 `26C60` KC 产物（2026-12-21 `实测` PASS，待用户确认部署 `/boot` ESP 后复测带坞合盖深睡）**：
+  - Linux ASan+UBSan（`-O2 -Wall -Wextra -Werror -fsanitize=address,undefined`）：`test_typec_dp: ALL_PASSED`、`test_dp0d: ALL_PASSED`、`test_clamshell_policy: ALL PASS`、`test_sleep_board_power: ALL X1E SLEEP HOST TESTS PASSED (ASan+UBSan)`；
+  - `X1E_KC_PROFILE=26C60 KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` 产物：
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho` SHA-256：**`2167d809033c898498e717ea6cfb8611802666cacea6e502ab83ca0d7acd725e`**（含 `Darwin 27.3.0` / `x1e_sleep_pd_mode` / `PreSleep detached external DP0` / `PreSleep disarmed active watchdogs` / `[X1E-HB-WDOG] ignored while systemSleeping=1`）；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.adt` SHA-256：`1687ede49ec022d52c67635e75ee5bd2978bc189a132c58cc95605c1fda21924`；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.gpuaddon` SHA-256：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.trustcache` SHA-256：`d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+    - `verify_stage1.py` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；`check-bootargs-len.py` -> `370/1023 bytes`。

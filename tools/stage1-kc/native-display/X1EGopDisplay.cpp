@@ -1189,8 +1189,18 @@ static bool x1eGwdtMapLocked()
     return true;
 }
 
+static inline bool x1eIsSystemSleeping()
+{
+    X1EPlatformShared *shared = x1ePlatformShared();
+    return shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
+}
+
 static void x1eHbWdogCb(thread_call_param_t, thread_call_param_t)
 {
+    if (x1eIsSystemSleeping()) {
+        IOLog("[X1E-HB-WDOG] ignored while systemSleeping=1\n");
+        return;
+    }
     int secs = 0;
     uint64_t dl = 0;
     if (gX1EWdogLock) IOLockLock(gX1EWdogLock);
@@ -1223,6 +1233,8 @@ static int x1eHbWdogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
         return error;
     if (value != 0 && (value < 15 || value > 3600))
         return EINVAL;
+    if (value != 0 && x1eIsSystemSleeping())
+        return EBUSY;
     if (!gX1EWdogLock) return ENOMEM;
     if (value == 0) {
         if (gX1EWdogLock) IOLockLock(gX1EWdogLock);
@@ -1316,6 +1328,7 @@ static int x1eHwWdogSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_r
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value != 0 && value != 1) return EINVAL;
+    if (value != 0 && x1eIsSystemSleeping()) return EBUSY;
     if (!gX1EWdogLock) return ENOMEM;
     IOLockLock(gX1EWdogLock);
     error = value && !__atomic_load_n(&gX1EHbWdogSecs, __ATOMIC_ACQUIRE) ? EINVAL :
@@ -1326,6 +1339,32 @@ static int x1eHwWdogSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_r
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hw_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eHwWdogSysctl, "I",
             "X1E ARM SBSA GWDT hardware watchdog (requires heartbeat, 0=off, 1=arm)");
+
+static void x1eDisarmWatchdogsForSleep()
+{
+    if (!gX1EWdogLock)
+        return;
+    IOLockLock(gX1EWdogLock);
+    const int prevHb = __atomic_load_n(&gX1EHbWdogSecs, __ATOMIC_ACQUIRE);
+    thread_call_t hbCall = nullptr;
+    if (prevHb != 0) {
+        __atomic_store_n(&gX1EHbWdogSecs, 0, __ATOMIC_RELEASE);
+        gX1EHbWdogDeadlineAbs = 0;
+        hbCall = gX1EHbWdogCall;
+    }
+    const int prevHw = __atomic_load_n(&gX1EHwWdogState, __ATOMIC_ACQUIRE);
+    int hwRc = 0;
+    if (prevHw != 0) {
+        hwRc = x1eSetHardwareWatchdogLocked(0);
+    }
+    IOLockUnlock(gX1EWdogLock);
+    if (hbCall)
+        thread_call_cancel(hbCall);
+    if (prevHb != 0 || prevHw != 0) {
+        IOLog("[x1e-sleep] PreSleep disarmed active watchdogs (hb=%d hw=%d rc=%d)\n",
+              prevHb, prevHw, hwRc);
+    }
+}
 
 static int gX1EEdpAuxState = 0;
 static IOLock *gX1EEdpAuxLock = nullptr;
@@ -5057,6 +5096,8 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         val = st->lastCtrl;
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (x1eIsSystemSleeping() && !x1e_typec_dp::dpCtrlAllowedWhileSleeping(val))
+            return EBUSY;
         if (val == 13 || val == 14 || val == 15)
             err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
         else
@@ -5221,7 +5262,7 @@ static int x1eDpUsbSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_re
                 int value = int(status);
                 result = sysctl_handle_int(oidp, &value, 0, req);
                 if (!result && req->newptr != USER_ADDR_NULL) {
-                    if (value != 1 || !__atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) ||
+                    if (x1eIsSystemSleeping() || value != 1 || !__atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) ||
                         !displayUsbNeedsReset(status) || mmioRd32(base, off) != status ||
                         link->generation != gX1EDpConnectors.changes()) {
                         result = EBUSY;
@@ -5258,16 +5299,17 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_auto, CTLTYPE_INT | CTLFLAG_RW | CTL
 
 static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    int value = static_cast<int>(gX1EDpConnectors.request());
+    const bool sleeping = x1eIsSystemSleeping();
     const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
-    if (options) value |= 0x100;
-    if (options & x1e_typec_dp::kRetiming) {
+    bool retiming = false;
+    if (!sleeping && (options & x1e_typec_dp::kRetiming)) {
         auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
         if (link && link->lock && IOLockTryLock(link->lock)) {
-            if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) value |= 0x200;
+            if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) retiming = true;
             IOLockUnlock(link->lock);
         }
     }
+    int value = x1e_typec_dp::dpPortSysctlValue(gX1EDpConnectors.request(), options, retiming, sleeping);
     return SYSCTL_OUT(req, &value, sizeof(value));
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_port, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -5524,10 +5566,15 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         const uint64_t tStart = x1eSleepCoordNowMs();
         uint64_t hidMs = 0, gpuMs = 0, cpuMs = 0;
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
+        if (shared) {
+            __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 0, __ATOMIC_RELEASE);
+        }
         if (auto *dpSt = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE)) {
             bool dpBusy = false;
             if (dpSt->lock) IOLockLock(dpSt->lock);
-            dpBusy = dpSt->pipeActive || dpSt->route.saved || dpSt->retimerSaved;
+            dpBusy = dpSt->pipeActive || dpSt->linkTrained || dpSt->desktopPrepared ||
+                     dpSt->route.saved || dpSt->retimerSaved;
             if (dpSt->lock) IOLockUnlock(dpSt->lock);
             if (dpBusy) {
                 const int rc14 = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(14) : ENODEV;
@@ -5535,9 +5582,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 IOLog("[x1e-sleep] PreSleep detached external DP0 (rc14=%d rc19=%d)\n", rc14, rc19);
             }
         }
+        x1eDisarmWatchdogsForSleep();
         if (shared) {
-            __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
-            __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 0, __ATOMIC_RELEASE);
             if (auto hidFn = __atomic_load_n(&shared->hidPreSleepFn, __ATOMIC_ACQUIRE)) {
                 const uint64_t t0 = x1eSleepCoordNowMs();
                 hidFn();
@@ -5667,6 +5713,12 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         }
         return kIOReturnSuccess;
     }
+    case kIOMessageSystemWillNotSleep:
+        if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_fetch_and(&shared->sleepQuiesceMask, ~(1u << 0), __ATOMIC_RELEASE);
+            __atomic_store_n(&shared->systemSleeping, 0u, __ATOMIC_RELEASE);
+        }
+        return kIOReturnSuccess;
     case kIOMessageCanSystemPowerOff:
     case kIOMessageSystemWillPowerOff:
     case kIOMessageSystemWillRestart:
@@ -10628,6 +10680,10 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         return ENODEV;
     }
     if (st->lock) IOLockLock(st->lock);
+    if (cmd == 13 && x1eIsSystemSleeping()) {
+        if (st->lock) IOLockUnlock(st->lock);
+        return EBUSY;
+    }
     if (cmd == 13 && (gX1EDpConnectors.candidate() != st->portIndex ||
                       gX1EDpConnectors.changes() != st->generation ||
                       !gX1EDpConnectors.desktop(gX1EDpConnectors.info(st->portIndex)))) {

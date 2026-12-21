@@ -164,6 +164,7 @@ void XnuDisplay::setExternalTiming(const x1e_typec_dp::VideoMode &mode)
 IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
 {
     using namespace x1e_typec_dp;
+    if (x1eIsSystemSleeping()) return kIOReturnNotReady;
     auto *link = __atomic_load_n(&gDp0State, __ATOMIC_ACQUIRE);
     if (!link || !fPanel || !__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
