@@ -151,9 +151,20 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
   - 测一次“关掉 Electron 等高 GPU/CPU 活跃应用、仅开 Safari/终端”的 15 分钟纯电池功耗，把**平台驱动底噪功耗**和**应用层负载功耗**彻底剥离，避免优化打偏。
 
 #### 第二批：内核 / 控制栏省电能力增强（需源码修改 + Linux 重编 KC）
-- [ ] **L2-1 离电 CPU 频率封顶 / 省电调频策略（最高潜在收益 `~2–4 W`）**：
-  - 现状：`debug.x1e_cpufreq_gov=4` 在离电轻载下仍允许 `c0` 频繁冲顶 `3.42 GHz`，无独立 max-freq cap 接口；
-  - 方案：在 CPUFreq 驱动中新增每簇或全局 max-freq 上限 sysctl（例如离电/省电模式将 `c0/c1` 上限封在 `2.2–2.6 GHz`、`c2` 按需），并在 `X1EControlBar` 增加一键「离电省电 / 均衡 / 性能」联动档位（同时联动 `cpuidle=2`、`input_boost`、GPU `OPP` 上限）。
+- [ ] **L2-1 离电 CPU 频率封顶 / 省电调频策略（最高潜在收益 `~2–4 W`，源码 + 15/15 UBSan 单测已合入 `dev`，待 Linux `KC_ONLY=1` 编入 KC 实机验证）**：
+  - **已实现改动**（[X1ECpuFreqPolicy.h](../../tools/stage1-kc/native-display/X1ECpuFreqPolicy.h) + [X1EGopDisplay.cpp](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp) + [test_cpufreq_policy.cpp](../../tools/stage1-kc/native-display/test_cpufreq_policy.cpp)）：
+    1. **离电自动最高频封顶**：`x1eBattPublishServicesLocked()` 原子同步 `gX1EOnBattery`（插/拔电源即时唤醒 governor）；新增 `effectiveMaxLvl()` 与免 `sudo` 可调 sysctl：`debug.x1e_cpufreq_batt_max_opp`（默认 **`8 = 2.52 GHz`**，`0..12` 可随时热调如 `7=2.19 GHz` / `6=1.92 GHz` / `12=3.42 GHz`）、`debug.x1e_cpufreq_max_opp`（全局上限默认 `12`），插电自动回满 `3.42 GHz`，温控上限始终最高优先；
+    2. **修复 `6 ms` 切片在 `710 MHz` 误冲 `3.42 GHz`**：新增 `batterySchedutilParams()`（受 `debug.x1e_cpufreq_batt_eco`，默认 `1` 控制），离电下低频跳变需连续 **`2` 个采样周期** 持续高载（`lowFreqBurstHoldTicks=2`）才跳出，彻底过滤单个定时器/后台短唤醒；起跳点降至 `1.92 GHz`、HID 助推降至 `1.67 GHz`（次簇 `>=45%` 才给 `1.19 GHz`）、退频加速（`decay=2/3, downRateLimitTicks=3`），插电侧 `defaultSchedutilParams()` 100% 保持原性能不变；
+    3. **离电放宽调频内核唤醒频率**：`govTickIntervalMs()` 在离电省电态将 `gov=4` 周期由 `6/16 ms`（`167 Hz`）放宽至 **`16/32 ms`（`62.5/31 Hz`）**，减少 `62–81%` 调频器唤醒且采样窗口加宽 `2.7×`；
+    4. **`debug.x1e_cpufreq_clusters` 尾部追加可观测字段**：`cap=<lvl>(<khz>kHz) batt=<0|1> eco=<0|1>`；同时支持 boot-arg `x1e-cpufreq-max-opp` / `x1e-cpufreq-batt-max-opp` / `x1e-cpufreq-batt-eco`（无需改 `unixnu.toml`，默认值开箱即用）。
+  - **宿主单测（`实测` PASS）**：`clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined tools/stage1-kc/native-display/test_cpufreq_policy.cpp` → **`test_cpufreq_policy: ALL PASSED (15/15)`**（原 9 项插电回归 + 6 项离电封顶/防误冲/拔电瞬降/周期放宽测试全绿）。
+  - **Linux 一键编译部署命令（下回切 Linux 直接跑）**：
+    ```bash
+    git pull --ff-only origin dev
+    X1E_KC_PROFILE=26C60 KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
+    python3 tools/stage1-kernel/verify_stage1.py --macho build/xnu-x1e/26C60/efi/kernel-x1e.macho --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt
+    sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60
+    ```
 - [ ] **L2-2 亮屏运行时 PCIe ASPM L1 / L1SS（NVMe + Wi-Fi WCN7850，潜在收益 `~1–1.8 W`）**：
   - 现状：驱动内已有完整的 `aspm_sleep` 寄存器编程逻辑且硬件 `l1ss cap` 就绪，仅限于系统睡眠开启；
   - 方案：先单独在 NVMe 侧试跑运行时 ASPM L1（再试 L1SS）做高强度读写稳定性压测，再评估 WCN7850 Wi-Fi 侧运行态 L1（重点盯紧 MHI 中断/唤醒延迟与 802.1X 不断流），均通过 `sysctl` 开关灰度放行。

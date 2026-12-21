@@ -1800,6 +1800,10 @@ static constexpr uint32_t kX1EOppKhz[13] = {
     2976000u, 3206400u, 3417600u
 };
 static volatile int gX1ECpuGovSleeping = 0;
+static volatile int gX1EOnBattery = 0;
+static volatile uint32_t gX1ECpuUserMaxLvl = 12u;
+static volatile uint32_t gX1ECpuBattMaxLvl = x1e_cpufreq_policy::kDefaultBattMaxOpp;
+static volatile int gX1ECpuBattEco = 1;
 
 static uint32_t x1eCpuLevelToKhz(uint32_t lvl)
 {
@@ -2245,6 +2249,12 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     }
     uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
     if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
+    const bool onBattery = (__atomic_load_n(&gX1EOnBattery, __ATOMIC_ACQUIRE) != 0);
+    const bool battEco = onBattery && (__atomic_load_n(&gX1ECpuBattEco, __ATOMIC_ACQUIRE) != 0);
+    const uint32_t userMaxLvl = __atomic_load_n(&gX1ECpuUserMaxLvl, __ATOMIC_ACQUIRE);
+    const uint32_t battMaxLvl = __atomic_load_n(&gX1ECpuBattMaxLvl, __ATOMIC_ACQUIRE);
+    const uint32_t effMaxLvl = x1e_cpufreq_policy::effectiveMaxLvl(
+        thermalMaxLvl, userMaxLvl, battMaxLvl, onBattery, 13u);
 
     uint64_t frames = gX1EDisplay ? __atomic_load_n(&gX1EDisplay->fFrames, __ATOMIC_RELAXED) : 0u;
     bool uiActive = (frames != gX1ECpuGovLastFrames);
@@ -2322,10 +2332,12 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             bool anyChange = false;
             if (gov == 4) {
                 // Fast-ramp Linux schedutil-style frequency-invariant DVFS:
-                // - 710 MHz low-freq pit escape (>=45% rising burst -> 2.52 GHz, >=70% -> 3.42 GHz)
-                // - Tiered HID assist: 2.19 GHz on busiest cluster; gentler 1.44 GHz on busy secondary clusters
-                //   (>=25% max or >=40% sum) to cut unnecessary heat/fan noise during light cursor/scroll.
-                const auto baseParams = x1e_cpufreq_policy::defaultSchedutilParams();
+                // - AC: defaultSchedutilParams() (instant low-freq pit escape + 2.19 GHz HID assist)
+                // - Battery eco: batterySchedutilParams() (2-tick pit debounce, 1.92 GHz launchpad,
+                //   1.67 GHz HID floor, faster decay) + effMaxLvl battery ceiling (default OPP 8 = 2.52 GHz).
+                const auto baseParams = battEco
+                    ? x1e_cpufreq_policy::batterySchedutilParams()
+                    : x1e_cpufreq_policy::defaultSchedutilParams();
                 for (uint32_t d = 0; d < 3u; ++d) {
                     const uint32_t curL = gX1EClusterHwLvl[d];
                     auto suParams = baseParams;
@@ -2333,14 +2345,15 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     if (inputBoost) {
                         if (d == busiestCluster) {
                             clusterBoost = true;
-                        } else if (maxU[d] >= 25u || sumU[d] >= 40u) {
-                            suParams.inputFloorLvl = 4u; // 1440 MHz on secondary busy clusters
+                        } else if (battEco ? (maxU[d] >= 45u || sumU[d] >= 80u)
+                                           : (maxU[d] >= 25u || sumU[d] >= 40u)) {
+                            suParams.inputFloorLvl = battEco ? 3u : 4u; // 1.19 GHz (batt) / 1.44 GHz (AC)
                             clusterBoost = true;
                         }
                     }
                     nextL[d] = x1e_cpufreq_policy::schedutilStepCluster(
                         kX1EOppKhz, 13u, suParams, gX1ESchedutilState.cluster[d],
-                        curL, thermalMaxLvl, maxU1024[d], sumU1024[d], clusterBoost);
+                        curL, effMaxLvl, maxU1024[d], sumU1024[d], clusterBoost);
                     if (nextL[d] != curL)
                         anyChange = true;
                 }
@@ -2349,15 +2362,15 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     uint32_t curL = gX1EClusterHwLvl[d];
                     uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                                          inputBoost, animBoost, top1Cluster, top2Cluster);
-                    if (wantL > thermalMaxLvl)
-                        wantL = thermalMaxLvl;
+                    if (wantL > effMaxLvl)
+                        wantL = effMaxLvl;
 
                     if (wantL > curL) {
                         nextL[d] = wantL;
                         gX1EClusterHoldTicks[d] = (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping
                         gX1EClusterDownDiv[d] = 0u;
-                    } else if (curL > thermalMaxLvl) {
-                        nextL[d] = thermalMaxLvl;
+                    } else if (curL > effMaxLvl) {
+                        nextL[d] = effMaxLvl;
                         gX1EClusterHoldTicks[d] = 0u;
                         gX1EClusterDownDiv[d] = 0u;
                     } else if (wantL < curL) {
@@ -2397,7 +2410,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             if (gX1ECpuGovIdleTicks >= 60u) target = 998400u;       // 6s idle -> 1.0 GHz
             else if (gX1ECpuGovIdleTicks >= 30u) target = 1670400u; // 3s idle -> 1.67 GHz
         }
-        uint32_t capKhz = kX1EOppKhz[thermalMaxLvl];
+        uint32_t capKhz = kX1EOppKhz[effMaxLvl];
         if (target > capKhz)
             target = capKhz;
         if (target != gX1ECpuCurKhz && gX1ECpuFreqReady) {
@@ -2409,11 +2422,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         uint64_t dl = 0;
         const bool anyAboveMin = (gX1EClusterHwLvl[0] > 0u || gX1EClusterHwLvl[1] > 0u || gX1EClusterHwLvl[2] > 0u);
         const bool cpuBurstActive = (shared && __atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 25u);
-        const bool gov4Fast = inputBoost || anyAboveMin || cpuBurstActive;
-        uint32_t ms = dispOff ? 100u
-                    : (gov == 3) ? ((inputBoost || animBoost) ? 8u : 16u)
-                    : (gov == 4) ? (gov4Fast ? 6u : 16u)
-                    : ((gov == 2) ? 500u : 100u);
+        const uint32_t ms = x1e_cpufreq_policy::govTickIntervalMs(
+            gov, dispOff, inputBoost, animBoost, anyAboveMin, cpuBurstActive, battEco);
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ECpuGovCall, dl);
     }
@@ -2460,20 +2470,64 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_gov, CTLTYPE_INT | CTLFLAG_RW | 
 
 static int x1eCpuFreqClustersSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    char buf[160];
-    snprintf(buf, sizeof(buf), "c0=%ukHz(%u%%) c1=%ukHz(%u%%) c2=%ukHz(%u%%) thr=%d",
+    char buf[224];
+    const bool onBatt = (__atomic_load_n(&gX1EOnBattery, __ATOMIC_ACQUIRE) != 0);
+    const bool eco = onBatt && (__atomic_load_n(&gX1ECpuBattEco, __ATOMIC_ACQUIRE) != 0);
+    const uint32_t effCap = x1e_cpufreq_policy::effectiveMaxLvl(
+        __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gX1ECpuUserMaxLvl, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gX1ECpuBattMaxLvl, __ATOMIC_ACQUIRE),
+        onBatt, 13u);
+    snprintf(buf, sizeof(buf),
+             "c0=%ukHz(%u%%) c1=%ukHz(%u%%) c2=%ukHz(%u%%) thr=%d cap=%u(%ukHz) batt=%d eco=%d",
              __atomic_load_n(&gX1EClusterCurKhz[0], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterUtil1s[0], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterCurKhz[1], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterUtil1s[1], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterCurKhz[2], __ATOMIC_RELAXED),
              __atomic_load_n(&gX1EClusterUtil1s[2], __ATOMIC_RELAXED),
-             __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED));
+             __atomic_load_n(&gX1EThermalState, __ATOMIC_RELAXED),
+             effCap, kX1EOppKhz[effCap],
+             onBatt ? 1 : 0, eco ? 1 : 0);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_clusters, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1eCpuFreqClustersSysctl, "A",
-                  "X1E per-cluster frequency (kHz) and 1s average utilization");
+                  "X1E per-cluster frequency (kHz), 1s utilization, effective OPP cap, and battery eco state");
+
+static int x1eCpuFreqMaxOppSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    volatile uint32_t *slot = (arg2 == 1) ? &gX1ECpuBattMaxLvl : &gX1ECpuUserMaxLvl;
+    int val = static_cast<int>(__atomic_load_n(slot, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 12) return EINVAL;
+    __atomic_store_n(slot, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    x1eWakeCpuGovAsync();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_max_opp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eCpuFreqMaxOppSysctl, "I",
+                  "X1E CPU global max OPP ceiling (0..12, default 12 = 3417600 kHz)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_batt_max_opp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 1, x1eCpuFreqMaxOppSysctl, "I",
+                  "X1E CPU battery-mode max OPP ceiling (0..12, default 8 = 2515200 kHz)");
+
+static int x1eCpuFreqBattEcoSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1ECpuBattEco, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gX1ECpuBattEco, val, __ATOMIC_RELEASE);
+    x1eWakeCpuGovAsync();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_batt_eco, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eCpuFreqBattEcoSysctl, "I",
+                  "X1E CPU battery-eco schedutil & 16/32ms governor tick (0=off, 1=on)");
 
 static int x1eCpuFreqClusterKhzSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -3262,6 +3316,12 @@ static void x1eBattPublishServicesLocked()
 
     // 先完整写入所有电池与适配器属性，再按顺序原子对外发布服务，防 powerd 首次早读竞态
     gX1ESmartBattery->publishSnapshot(gX1EBattSnap);
+    {
+        const int nextOnBatt = gX1EBattSnap.external ? 0 : 1;
+        const int prevOnBatt = __atomic_exchange_n(&gX1EOnBattery, nextOnBatt, __ATOMIC_ACQ_REL);
+        if (nextOnBatt != prevOnBatt)
+            x1eWakeCpuGovAsync();
+    }
 
     const uint32_t mvNow = (gX1EBattSnap.voltageMv >= 5000u) ? gX1EBattSnap.voltageMv :
                            (gX1EBattSnap.designMv >= 5000u ? gX1EBattSnap.designMv : x1e_batt::kNominalVoltageMv);
@@ -5551,6 +5611,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c0_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c1_khz);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c2_khz);
+    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_max_opp);
+    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_batt_max_opp);
+    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_batt_eco);
     sysctl_register_oid(&sysctl__debug_x1e_memlat);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_status);
     sysctl_register_oid(&sysctl__debug_x1e_memlat_ddr_min);
@@ -5714,6 +5777,15 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     {
         uint32_t cfMode = 4;
         PE_parse_boot_argn("x1e-cpufreq", &cfMode, sizeof(cfMode));
+        uint32_t maxOppArg = 12u;
+        if (PE_parse_boot_argn("x1e-cpufreq-max-opp", &maxOppArg, sizeof(maxOppArg)) && maxOppArg <= 12u)
+            __atomic_store_n(&gX1ECpuUserMaxLvl, maxOppArg, __ATOMIC_RELEASE);
+        uint32_t battMaxOppArg = x1e_cpufreq_policy::kDefaultBattMaxOpp;
+        if (PE_parse_boot_argn("x1e-cpufreq-batt-max-opp", &battMaxOppArg, sizeof(battMaxOppArg)) && battMaxOppArg <= 12u)
+            __atomic_store_n(&gX1ECpuBattMaxLvl, battMaxOppArg, __ATOMIC_RELEASE);
+        uint32_t battEcoArg = 1u;
+        if (PE_parse_boot_argn("x1e-cpufreq-batt-eco", &battEcoArg, sizeof(battEcoArg)))
+            __atomic_store_n(&gX1ECpuBattEco, battEcoArg ? 1 : 0, __ATOMIC_RELEASE);
         if (cfMode >= 1u) {
             if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
             if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);

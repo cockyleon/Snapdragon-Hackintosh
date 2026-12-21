@@ -30,7 +30,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P1** | `T03` | **功耗与续航全链路专项优化（亮屏省电 + 深睡待机下探）** | macOS + Linux | ✅ 部分项需重编 KC（先在线 A/B 量化） | **持续重点推进中**：已完成壁纸 VPU33 旁路 + CPUIdle/OSI 恢复 + GPU DCVS 下调（亮屏 `16.3 W -> 12.59 W`，`-23%`）；25m45s 实测抓出下一阶段主因（`c0` 冲顶 `3.42 GHz`、PCIe ASPM 亮屏关闭、`GPU Slumber 3000ms` 阈值过高、`VPU33 481MHz` / `CDSP 1401MHz` 常亮、USB/90Hz），待按 L1→L2→S1 逐项压降 | [03-power-battery-optimization.md](todo/03-power-battery-optimization.md) |
+| **P1** | `T03` | **功耗与续航全链路专项优化（亮屏省电 + 深睡待机下探）** | macOS + Linux | ✅ `L2-1` 已就绪待 Linux `KC_ONLY=1` 编入 | **持续重点推进中**：已完成壁纸 VPU33 旁路 + CPUIdle/OSI 恢复 + GPU DCVS 下调（亮屏 `16.3 W -> 12.1–12.6 W`）；**`L2-1`（离电 CPU 封顶 `2.52 GHz` + 修复 `6 ms` 误冲 `3.42 GHz` + 离电 `16/32 ms` 降频唤醒）源码与 15/15 UBSan 单测已合入 `dev`**，待切 Linux `KC_ONLY=1` 编入 KC 实机复测；另已立红线禁压亮屏 `gpu_slumber_ms` | [03-power-battery-optimization.md](todo/03-power-battery-optimization.md) |
 | **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | ✅ `d9822857` KC 全绿验收通过 | **`d9822857` 实机复测全绿**：A1(`platform-name`)/A2(`IORTC`)/A3(Wi-Fi 角色 + `event 55` 修复)/A4(FastRPC)/AWDL/GPU 快速自愈与省电 DCVS 全通；冷启 `28.2 s` 补发 `event 55` 自动连网，**首次在 `osi=1 + cpuidle=1` 下完成 `pd_mode=4` 深睡（`apss 99.88%`），802.1X 企业网醒后零手点全自动重连、GPU Slumber `warm=2 fail=0 (4.34 ms)`、NPU 与动态壁纸均全绿** | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 

@@ -139,6 +139,91 @@ int main()
         assert(kOppKhz[next] >= 3206400u);
     }
 
-    std::printf("test_cpufreq_policy: ALL PASSED\n");
+    // 10. effectiveMaxLvl precedence: AC ignores battMax, battery clamps to battMax, thermal always wins.
+    {
+        assert(effectiveMaxLvl(12u, 12u, 8u, false, kNumOpps) == 12u);
+        assert(effectiveMaxLvl(12u, 12u, 8u, true,  kNumOpps) == 8u);
+        assert(effectiveMaxLvl(12u, 7u,  8u, true,  kNumOpps) == 7u);
+        assert(effectiveMaxLvl(6u,  12u, 8u, true,  kNumOpps) == 6u);
+        assert(effectiveMaxLvl(12u, 99u, 99u, true, kNumOpps) == 12u);
+    }
+
+    // 11. Battery eco rejects a single-tick timer spike at 710 MHz (no false jump to 3.42 GHz),
+    //     while a 2-tick sustained burst jumps cleanly and obeys the 2.52 GHz battery ceiling.
+    {
+        const X1ESchedutilParams eco = batterySchedutilParams();
+        const uint32_t battCap = effectiveMaxLvl(12u, 12u, kDefaultBattMaxOpp, true, kNumOpps);
+        assert(battCap == 8u);
+
+        X1ESchedutilClusterState st{};
+        st.emaDemandKhz = kOppKhz[0];
+        st.prevMaxUtil1024 = 50u;
+        st.initialized = true;
+
+        // Tick 1: single 88% timer burst in one tick -> must NOT jump to 3.42 GHz or even kickKhz!
+        uint32_t t1 = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 0u, battCap, 900u, 900u, false);
+        assert(t1 <= 1u); // Only normal 1.25x proportional demand (~780 MHz -> OPP 1), no panic jump
+
+        // Back to idle -> burst counter resets cleanly
+        uint32_t tIdle = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, t1, battCap, 100u, 100u, false);
+        assert(st.lowFreqBurstTicks == 0u);
+        (void)tIdle;
+
+        // Sustained 2-tick 88% burst at OPP 0 -> jumps on tick 2, clamped to OPP 8 (2.52 GHz)
+        st.emaDemandKhz = kOppKhz[0];
+        uint32_t s1 = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 0u, battCap, 900u, 900u, false);
+        assert(s1 <= 1u);
+        uint32_t s2 = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, s1, battCap, 900u, 900u, false);
+        assert(s2 == battCap);
+    }
+
+    // 12. Battery eco heavy multi-core burst (>=280% sum) jumps immediately to battCap (2.52 GHz), never 3.42 GHz.
+    {
+        const X1ESchedutilParams eco = batterySchedutilParams();
+        const uint32_t battCap = effectiveMaxLvl(12u, 12u, kDefaultBattMaxOpp, true, kNumOpps);
+        X1ESchedutilClusterState st{};
+        st.emaDemandKhz = kOppKhz[0];
+        st.initialized = true;
+        uint32_t next = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 0u, battCap, 750u, 3000u, false);
+        assert(next == battCap);
+    }
+
+    // 13. Battery eco HID boost lifts to OPP 5 (1.67 GHz) and steps down within 3 idle ticks.
+    {
+        const X1ESchedutilParams eco = batterySchedutilParams();
+        const uint32_t battCap = effectiveMaxLvl(12u, 12u, kDefaultBattMaxOpp, true, kNumOpps);
+        X1ESchedutilClusterState st{};
+        uint32_t cur = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 0u, battCap, 50u, 50u, true);
+        assert(cur == 5u);
+        for (uint32_t i = 0; i < eco.downRateLimitTicks; ++i)
+            cur = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, cur, battCap, 0u, 0u, false);
+        assert(cur < 5u);
+    }
+
+    // 14. Unplugging AC while at 3.42 GHz immediately clamps to 2.52 GHz on the very next tick.
+    {
+        const X1ESchedutilParams eco = batterySchedutilParams();
+        const uint32_t battCap = effectiveMaxLvl(12u, 12u, kDefaultBattMaxOpp, true, kNumOpps);
+        X1ESchedutilClusterState st{};
+        st.emaDemandKhz = kOppKhz[12];
+        st.initialized = true;
+        uint32_t next = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 12u, battCap, 1024u, 4096u, true);
+        assert(next == battCap);
+    }
+
+    // 15. Governor tick interval relaxes from 6/16ms (AC) to 16/32ms (battery eco) and 100ms when display off.
+    {
+        assert(govTickIntervalMs(4, true,  true,  true,  true,  true,  false) == 100u);
+        assert(govTickIntervalMs(4, true,  true,  true,  true,  true,  true)  == 100u);
+        assert(govTickIntervalMs(4, false, false, false, true,  false, false) == 6u);
+        assert(govTickIntervalMs(4, false, false, false, false, false, false) == 16u);
+        assert(govTickIntervalMs(4, false, false, false, true,  false, true)  == 16u);
+        assert(govTickIntervalMs(4, false, false, false, false, false, true)  == 32u);
+        assert(govTickIntervalMs(3, false, true,  false, true,  true,  false) == 8u);
+        assert(govTickIntervalMs(3, false, true,  false, true,  true,  true)  == 16u);
+        assert(govTickIntervalMs(3, false, false, false, false, false, true)  == 32u);
+    }
+
+    std::printf("test_cpufreq_policy: ALL PASSED (15/15)\n");
     return 0;
 }
