@@ -17,7 +17,7 @@ updated: 2026-12-21
 
 # B02：USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用扩展桌面）
 
-> **当前状态（2026-12-21）**：**`ba0fb866` 合盖睡眠硬重启已 100% 定位根因并修复重编为真 `26C60` KC `0511cc3b`（已部署 `/boot` ESP，待切回 macOS 复测）**：`17:57` 重编 `ba0fb866` 与 `17:59` 部署时因漏传 `X1E_KC_PROFILE=26C60` / `--kc-profile 26C60`，误链入了 `12-19` 的旧版 `legacy` 内核（`Darwin 25.5.0`，不含 `0046` PR #29 原生深睡与 GWDT 基址修复，iSC 实测打出 `[x1e-sleep] init: ... stage=3 flags=0` 与 `armed shutdown watchdog (15 s)`），合盖即触发旧 S2Idle + 反向 GWDT 硬重启。现已在 `tools/deploy-esp.sh` 加装 `Darwin 27.3.0` + `x1e_sleep_pd_mode` 强制门禁、更正 `ENV-AND-RULES.md`，并以 `X1E_KC_PROFILE=26C60 KC_ONLY=1` 重编并部署新版 **`0511cc3b2f2de9f5...`**（含 PR #29 原生深睡 + `0646c29` GPU/HFI 修复 + `d579ed6` LTTPR/TPS4 修复）。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
+> **当前状态（2026-12-21）**：**外接扩展屏 `DELL E2417H (1920×1080@60)` 已在 macOS 实机首次点亮（`实测`），且真 `26C60` KC `0511cc3b`（`Darwin 27.3.0` + `pd_mode=4` 深睡）已成功启动上线**：① `ba0fb866` 上 `ctrl=3` 读出 `lttpr(0)=20.1e.80.55`，`ctrl=4/5`（`5.4x2`/`2.7x2`）经 LTTPR 复位（`0x55->0xAA` 试训 `nt=-73/1/0` 后自动回退透明 `0x55`）第 1 轮即锁链（`st=77.00.81`），`ctrl=13` 拉起 `1920×1080@60` 扩展桌面（`frames/s=59 und0=0 ls=77.00.01`），`system_profiler` 确认 `DELL E2417H Online: Yes`，热拔出后 `ctrl=14+19` 干净释放；② `ba0fb866` 合盖硬重启系误链旧 `legacy` 内核所致，已修复门禁并重编部署真 `26C60` KC **`0511cc3b`**，当前实测已运行 `Darwin 27.3.0` / `debug.x1e_sleep_pd_mode=4` / `psci=1/0x10001` / `debug.x1e_dp_combo=1`，待接入扩展坞完成同口 USB3/RTL8153 + 跨屏画面 + 合盖深睡终验。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
 
 ---
 
@@ -144,22 +144,19 @@ updated: 2026-12-21
     - `verify_stage1.py --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；`check-bootargs-len.py` -> `370/1023 bytes`；
   - 执行 `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 完成 ESP 备份、写入与 SHA-256 校验（`BootOrder` 不变）。
 
-### 4.6 待执行：切回 macOS 复测（深睡 + HDMI）
-1. **先确认真 `26C60` PR #29 内核已上线且合盖深睡正常**：
-   ```bash
-   uname -a
-   sysctl debug.x1e_sleep_pd_mode machdep.x1e_sleep
-   ```
-   - 确认 `Darwin Kernel Version 27.3.0` 与 `debug.x1e_sleep_pd_mode = 4`，再做 1 次合盖深睡与开盖秒醒验证。
-2. **复测外接扩展坞 HDMI**：
-   ```bash
-   tail -n 30 /var/log/x1e-dp0.log
-   sysctl debug.x1e_typec_status debug.x1e_dp0_port debug.x1e_dp0_changes debug.x1e_dp0_status
-   system_profiler SPDisplaysDataType
-   ifconfig en1   # 确认同口扩展坞 RTL8153 有线网/USB3 鼠标全程不断连
-   ```
-   - 验收标准：
-     1. 扩展坞 HDMI 自动点亮为 `1920×1080@60` 独立扩展桌面（鼠标可跨屏平滑移动、无花屏/掉帧）；
-     2. 同口 USB 3.0 扩展坞下游设备（鼠标、`RTL8153` 有线网卡等）在亮屏及热插拔 HDMI 全程不掉线；
-     3. 热拔出 HDMI 线后 `debug.x1e_dp0_port` 归 `0`、扩展屏安全卸载且 USB 3.0 保持在线，重插 HDMI 可再次自动点亮；
-     4. 若 Link Training 仍有次级 AUX 异常，从 `/var/log/x1e-dp0.log` 的 `aux(op=.. rc=.. intr=0x..)` 字段直接锁定寄存器与硬件中断位。
+### 4.6 macOS 实机首次点亮记录（`ba0fb866`）与真 `26C60` (`0511cc3b`) 启动核验（2026-12-21 `实测`）
+- **外接扩展屏首次点亮实测（`实测`，`ba0fb866` `/var/log/x1e-dp0.log`）**：
+  - `ctrl=2`：`ps8830 port=1 ... before=21.85.00 target=21.87.00 after=21.87.00 pan=(o=0,m=3,pin=4)`；
+  - `ctrl=3`：`dp1 ver=0x10040001 com=0x3030303->0x3030303 dpcdRc=0(intr=0x8) dpcd=12.14.c2.01 lttpr(0)=20.1e.80.55 edidRc=0 ext=1/0 ok=1 mfg=DEL prod=0xa0e1 name='DELL E2417H' 1920x1080@60.000Hz pclk=148500kHz`；
+  - `ctrl=4` (`5.4x2`) 与 `ctrl=5` (`2.7x2`)：`rc=0 stage=3 cr=1 eq=1 tps3 v=0 p=0 st=77.00.81.00.00.00 aux(op=0 rc=0 intr=0x0 rep=0xff clr=0) lttpr(c=1 m=55->55 s=0 nt=-73/1/0)`——**LTTPR 复位 `0x55 -> 0xAA` 试训 LTTPR1 EQ 返回 `-73` 后，自动切回 Transparent (`0x55`) 并在第 1 轮即完成 2-lane CR+EQ 全锁（`st=77.00.81`）**；
+  - `ctrl=16`：`desktop prepared 1920x1080 pclk=148500 mvid=17985 nvid=32700`；
+  - `ctrl=13`：`extend on port=1 intf=4 opt=0x6fd300 te=1 frames/s=59 line=54->1055 und0=0 intr=0x200500 flush=0x40004 fsr=0x400 undInt=0 ... dp(rdy=0x8001 st=0x80 p0te=0 ls(0)=77.00.01) pix(m=11 n=200 ok=1 wide=1)`（**零 underrun、59/60 fps、视频流就绪且链路稳锁 `77.00.01`**）；
+  - `system_profiler SPDisplaysDataType`：双屏在线，外屏 `DELL E2417H: 1920 x 1080 (1080p FHD), UI Looks like: 1920 x 1080 @ 60.00Hz, Mirror: Off, Online: Yes`；
+  - 热拔出后自动执行 `ctrl=14 mirror off` + `ctrl=19 mirror off, port released port=1`，端口干净释放。
+- **当前真 `26C60` (`0511cc3b`) 内核上线核验（`实测`，当前未接入扩展坞）**：
+  - `uname -a`：`Darwin Kernel Version 27.3.0: 2026年 12月 20日 ... xnu-12377.121.6-X1E-compat-26C60`（`kern.uuid=E8697A6E-F0DB-3B5B-8404-59E58BFA82B4`）；
+  - `sysctl debug.x1e_sleep_pd_mode machdep.x1e_sleep`：`debug.x1e_sleep_pd_mode: 4`，`enable=1 psci=1/0x10001 feat=0x3 rpmh=0x42/flushed(0/0) pdc=3/0x30000`；
+  - `debug.x1e_dp_combo: 1`，三口当前为空（`p0/p1/p2 v=0`）。
+- **待插扩展坞完成终验**：
+  1. 做 1 次合盖深睡与开盖秒醒验证，确认 `pd_mode=4` 深睡回归全绿；
+  2. 重新插入扩展坞，复核外屏实际画面输出、鼠标/窗口跨屏、同口 `USB3.0 Hub` + `RTL8153` 有线网不断连、热插拔二次点亮以及 `X1EExternalDisplay` 的 `X1EDpuFlips` 计数。
