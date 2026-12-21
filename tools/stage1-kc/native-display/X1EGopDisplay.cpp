@@ -2512,7 +2512,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_max_opp, CTLTYPE_INT | CTLFLAG_R
                   "X1E CPU global max OPP ceiling (0..12, default 12 = 3417600 kHz)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_batt_max_opp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 1, x1eCpuFreqMaxOppSysctl, "I",
-                  "X1E CPU battery-mode max OPP ceiling (0..12, default 8 = 2515200 kHz)");
+                  "X1E CPU battery-mode max OPP ceiling (0..12, default 12 = uncapped; lower e.g. 8 for Low Power Mode)");
 
 static int x1eCpuFreqBattEcoSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {

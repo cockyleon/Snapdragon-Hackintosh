@@ -151,13 +151,13 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
   - 测一次“关掉 Electron 等高 GPU/CPU 活跃应用、仅开 Safari/终端”的 15 分钟纯电池功耗，把**平台驱动底噪功耗**和**应用层负载功耗**彻底剥离，避免优化打偏。
 
 #### 第二批：内核 / 控制栏省电能力增强（需源码修改 + Linux 重编 KC）
-- [ ] **L2-1 离电 CPU 频率封顶 / 省电调频策略（最高潜在收益 `~2–4 W`，源码 + 15/15 UBSan 单测已合入 `dev`，待 Linux `KC_ONLY=1` 编入 KC 实机验证）**：
+- [ ] **L2-1 CPUFreq 误冲修复 + 离电不降峰值性能（Race to Sleep，源码 + 15/15 UBSan 单测已合入 `dev`，待 Linux `KC_ONLY=1` 编入 KC 实机验证）**：
+  - **设计原则校准（对标原生 Mac）**：原生 Apple Silicon Mac 默认离电**不砍峰值性能**，靠的是“轻活别误飙、干完立刻退回空闲、不干活的外设真断电”；因此 `debug.x1e_cpufreq_batt_max_opp` 默认恢复为 **`12 = 3.42 GHz`（离电满血不限速）**，仅保留为类似 macOS「低电量模式」的可选手动开关。
   - **已实现改动**（[X1ECpuFreqPolicy.h](../../tools/stage1-kc/native-display/X1ECpuFreqPolicy.h) + [X1EGopDisplay.cpp](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp) + [test_cpufreq_policy.cpp](../../tools/stage1-kc/native-display/test_cpufreq_policy.cpp)）：
-    1. **离电自动最高频封顶**：`x1eBattPublishServicesLocked()` 原子同步 `gX1EOnBattery`（插/拔电源即时唤醒 governor）；新增 `effectiveMaxLvl()` 与免 `sudo` 可调 sysctl：`debug.x1e_cpufreq_batt_max_opp`（默认 **`8 = 2.52 GHz`**，`0..12` 可随时热调如 `7=2.19 GHz` / `6=1.92 GHz` / `12=3.42 GHz`）、`debug.x1e_cpufreq_max_opp`（全局上限默认 `12`），插电自动回满 `3.42 GHz`，温控上限始终最高优先；
-    2. **修复 `6 ms` 切片在 `710 MHz` 误冲 `3.42 GHz`**：新增 `batterySchedutilParams()`（受 `debug.x1e_cpufreq_batt_eco`，默认 `1` 控制），离电下低频跳变需连续 **`2` 个采样周期** 持续高载（`lowFreqBurstHoldTicks=2`）才跳出，彻底过滤单个定时器/后台短唤醒；起跳点降至 `1.92 GHz`、HID 助推降至 `1.67 GHz`（次簇 `>=45%` 才给 `1.19 GHz`）、退频加速（`decay=2/3, downRateLimitTicks=3`），插电侧 `defaultSchedutilParams()` 100% 保持原性能不变；
-    3. **离电放宽调频内核唤醒频率**：`govTickIntervalMs()` 在离电省电态将 `gov=4` 周期由 `6/16 ms`（`167 Hz`）放宽至 **`16/32 ms`（`62.5/31 Hz`）**，减少 `62–81%` 调频器唤醒且采样窗口加宽 `2.7×`；
-    4. **`debug.x1e_cpufreq_clusters` 尾部追加可观测字段**：`cap=<lvl>(<khz>kHz) batt=<0|1> eco=<0|1>`；同时支持 boot-arg `x1e-cpufreq-max-opp` / `x1e-cpufreq-batt-max-opp` / `x1e-cpufreq-batt-eco`（无需改 `unixnu.toml`，默认值开箱即用）。
-  - **宿主单测（`实测` PASS）**：`clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined tools/stage1-kc/native-display/test_cpufreq_policy.cpp` → **`test_cpufreq_policy: ALL PASSED (15/15)`**（原 9 项插电回归 + 6 项离电封顶/防误冲/拔电瞬降/周期放宽测试全绿）。
+    1. **修复 `6 ms` 切片在 `710 MHz` 误冲 `3.42 GHz`（不砍真重载峰值）**：离电启用 `batterySchedutilParams()`（`debug.x1e_cpufreq_batt_eco=1`），低频跳出需连续 **`2` 拍持续高载**（`lowFreqBurstHoldTicks=2`），过滤后台 4–5 ms 短定时器误飙；真正持续重载或多线程满载仍照常冲满 **`3.42 GHz`**（Race to Sleep），干完活加速退回 `710 MHz`（`decay=2/3, downRateLimitTicks=3`）；
+    2. **离电放宽调频器内核唤醒周期**：`govTickIntervalMs()` 将 `gov=4` 周期由 `6/16 ms`（`167 Hz`）放宽至 **`16/32 ms`（`62.5/31 Hz`）**，减少 `62–81%` 调频唤醒；
+    3. **保留可选低电量封顶接口**：`debug.x1e_cpufreq_batt_max_opp`（默认 `12` 不限速，手动降为 `8/7` 即低电量模式）、`debug.x1e_cpufreq_max_opp`（默认 `12`），`debug.x1e_cpufreq_clusters` 追加 `cap=... batt=... eco=...`。
+  - **宿主单测（`实测` PASS）**：`clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined tools/stage1-kc/native-display/test_cpufreq_policy.cpp` → **`test_cpufreq_policy: ALL PASSED (15/15)`**。
   - **Linux 一键编译部署命令（下回切 Linux 直接跑）**：
     ```bash
     git pull --ff-only origin dev

@@ -139,8 +139,9 @@ int main()
         assert(kOppKhz[next] >= 3206400u);
     }
 
-    // 10. effectiveMaxLvl precedence: AC ignores battMax, battery clamps to battMax, thermal always wins.
+    // 10. effectiveMaxLvl precedence: default battery is uncapped (12); explicit Low Power cap clamps on battery only; thermal always wins.
     {
+        assert(effectiveMaxLvl(12u, 12u, kDefaultBattMaxOpp, true,  kNumOpps) == 12u);
         assert(effectiveMaxLvl(12u, 12u, 8u, false, kNumOpps) == 12u);
         assert(effectiveMaxLvl(12u, 12u, 8u, true,  kNumOpps) == 8u);
         assert(effectiveMaxLvl(12u, 7u,  8u, true,  kNumOpps) == 7u);
@@ -149,11 +150,11 @@ int main()
     }
 
     // 11. Battery eco rejects a single-tick timer spike at 710 MHz (no false jump to 3.42 GHz),
-    //     while a 2-tick sustained burst jumps cleanly and obeys the 2.52 GHz battery ceiling.
+    //     while a 2-tick sustained burst still reaches full 3.42 GHz by default (Race to Sleep, no peak throttling).
     {
         const X1ESchedutilParams eco = batterySchedutilParams();
         const uint32_t battCap = effectiveMaxLvl(12u, 12u, kDefaultBattMaxOpp, true, kNumOpps);
-        assert(battCap == 8u);
+        assert(battCap == 12u);
 
         X1ESchedutilClusterState st{};
         st.emaDemandKhz = kOppKhz[0];
@@ -169,23 +170,24 @@ int main()
         assert(st.lowFreqBurstTicks == 0u);
         (void)tIdle;
 
-        // Sustained 2-tick 88% burst at OPP 0 -> jumps on tick 2, clamped to OPP 8 (2.52 GHz)
+        // Sustained 2-tick 88% burst at OPP 0 -> reaches full 3.42 GHz (no default battery throttle!)
         st.emaDemandKhz = kOppKhz[0];
         uint32_t s1 = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 0u, battCap, 900u, 900u, false);
         assert(s1 <= 1u);
         uint32_t s2 = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, s1, battCap, 900u, 900u, false);
-        assert(s2 == battCap);
+        assert(s2 == 12u);
     }
 
-    // 12. Battery eco heavy multi-core burst (>=280% sum) jumps immediately to battCap (2.52 GHz), never 3.42 GHz.
+    // 12. Battery eco heavy multi-core burst (>=280% sum) jumps immediately to full 3.42 GHz by default,
+    //     or to an explicit Low Power Mode cap (e.g. OPP 8 = 2.52 GHz) when user configures one.
     {
         const X1ESchedutilParams eco = batterySchedutilParams();
-        const uint32_t battCap = effectiveMaxLvl(12u, 12u, kDefaultBattMaxOpp, true, kNumOpps);
         X1ESchedutilClusterState st{};
         st.emaDemandKhz = kOppKhz[0];
         st.initialized = true;
-        uint32_t next = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 0u, battCap, 750u, 3000u, false);
-        assert(next == battCap);
+        assert(schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 0u, 12u, 750u, 3000u, false) == 12u);
+        st.emaDemandKhz = kOppKhz[0];
+        assert(schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 0u, 8u,  750u, 3000u, false) == 8u);
     }
 
     // 13. Battery eco HID boost lifts to OPP 5 (1.67 GHz) and steps down within 3 idle ticks.
@@ -200,15 +202,15 @@ int main()
         assert(cur < 5u);
     }
 
-    // 14. Unplugging AC while at 3.42 GHz immediately clamps to 2.52 GHz on the very next tick.
+    // 14. Optional Low Power Mode cap (OPP 8) clamps immediately when active on battery.
     {
         const X1ESchedutilParams eco = batterySchedutilParams();
-        const uint32_t battCap = effectiveMaxLvl(12u, 12u, kDefaultBattMaxOpp, true, kNumOpps);
+        const uint32_t lowPwrCap = effectiveMaxLvl(12u, 12u, 8u, true, kNumOpps);
         X1ESchedutilClusterState st{};
         st.emaDemandKhz = kOppKhz[12];
         st.initialized = true;
-        uint32_t next = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 12u, battCap, 1024u, 4096u, true);
-        assert(next == battCap);
+        uint32_t next = schedutilStepCluster(kOppKhz, kNumOpps, eco, st, 12u, lowPwrCap, 1024u, 4096u, true);
+        assert(next == 8u);
     }
 
     // 15. Governor tick interval relaxes from 6/16ms (AC) to 16/32ms (battery eco) and 100ms when display off.

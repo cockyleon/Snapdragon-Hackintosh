@@ -14,7 +14,7 @@ namespace x1e_cpufreq_policy {
 static constexpr uint32_t kNumClusters       = 3u;
 static constexpr uint32_t kNumOpps           = 13u;
 static constexpr uint32_t kUtilScale         = 1024u; // Linux SCHED_CAPACITY_SCALE
-static constexpr uint32_t kDefaultBattMaxOpp = 8u;    // 2515200 kHz (2.52 GHz) battery sweet spot
+static constexpr uint32_t kDefaultBattMaxOpp = 12u;   // Default uncapped (3.42 GHz) on battery like native Mac; user can lower for Low Power Mode
 
 struct X1ESchedutilParams {
     uint32_t headroomNum;           // Linux schedutil 1.25x headroom: 5/4 (steady-state util <= 80%)
