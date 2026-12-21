@@ -17,7 +17,7 @@ updated: 2026-12-21
 
 # B02：USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用扩展桌面）
 
-> **当前状态（2026-12-21）**：**`587c0e36` KC 已在 macOS 实机验证**：PS8830 无损切换、USB 3.0 同口不掉线（`VIA Labs USB3.0 Hub` + `RTL8153` 全程 Speed 3）、QMP Combo AUX/DPCD/256 B EDID（`DELL E2417H 1920×1080@60 pclk=148500kHz`）、QMP DP PHY 锁相与 `DISP_CC` 链路/像素时钟均**全部实测 PASS**；但在 2-lane Link Training 第 1 轮时钟恢复（`stage=1 cr=1`）报 AUX 错 `rc=-5`。已在 macOS 侧对照 Linux 主线 `drm/msm/dp/dp_ctrl.c` 与 `dp_aux.c` 补齐 **2-lane DPCD 拆分写（`0x102` 1 B + `0x103` 仅写 `lanes` B，避免越界写 `0x105/0x106`）**、native AUX 忽略 I2C 错误位及 `aux(op/rc/intr)` 逐项诊断输出（`4bed712`）；**已在 Omarchy Linux 对照本机 Linux 7.3.6 `phy-qcom-qmp-combo`/`msm`/`ps883x`/`dispcc` 核验完毕、通过 ASan+UBSan 全套单测，并重编校验新版 `26C60` KC（`4f0061c44dc5697c...`）**，待确认部署 `/boot` ESP 后切回 macOS 复测。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
+> **当前状态（2026-12-21）**：**`4f0061c4` KC 在 macOS 实测已精准定位根因**：写 `0x100..0x104` 全部成功，唯独读 `0x202` 报 `aux(op=5 rc=-11 intr=0x1000)`（NACK/DEFER）。在 Omarchy Linux 7.3.6 实时读取本机 `/dev/drm_dp_aux1`（`DELL E2417H` 在线）**实锤确认**板载 PS8830 为 **1-LTTPR Non-Transparent 模式**（`0xF0000 = 20 1e 80 aa 04 00 01 07`、`0xF0030 = 77 04 01`、`0x100 = 14 82 ... 10 01`、`0x202 = 77 00 01`）。现已合入 macOS 侧未提交的 **LTTPR 逐段训练（`0xF0003=0x55->0xAA`、`LTTPR1 -> DPRX`、保宿主 QMP PHY 摆幅、失败回退 Transparent、`outReply` 原始回复字节诊断）**，并对照本机 `msm.ko` 反汇编修正致命位错误 **`kDpStateTps4`（`0x10 -> 0x08`、`MAINLINK_READY` `1<<7 -> 1<<6`）**；Linux ASan+UBSan 全绿，已基于纯净 `dev`（含 `0646c29` GPU 复位/HFI/`boot.sh` 防崩溃修复，排除 `feat/adaptive-power`）重编校验新版 `26C60` KC（**`ba0fb8662a6dec35...`**），待确认部署 `/boot` ESP 后切回 macOS 实测点亮。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
 
 ---
 
@@ -109,7 +109,27 @@ updated: 2026-12-21
   - `python3 tools/stage1-kernel/verify_stage1.py --adt build/efi/kc-x1e.macho.adt` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；
   - `python3 tools/check-bootargs-len.py config/unixnu.toml` -> `OK: unixnu.toml: 1 entries checked, max 370/1023 bytes`。
 
-### 4.4 待执行：确认部署 `/boot` ESP + macOS 复测
+### 4.4 `4f0061c4` 实测诊断 + 本机 Linux 实时 DPCD/LTTPR 实证 + TPS4 修正与新版 KC 重编（2026-12-21 实测 PASS）
+- **`4f0061c4` macOS 实测现场（`实测`）**：
+  - `/var/log/x1e-dp0.log`：`op=1..4`（写 `0x100..0x104`）全部成功，唯独 `op=5 (cr_rd 0x202)` 稳定返回 `aux(op=5 rc=-11 intr=0x1000)`（`kDpIntrNackDefer`）。
+- **本机 Omarchy Linux 7.3.6 实时 `/dev/drm_dp_aux1`（`ae98000` / Port 1 `DELL E2417H` 实时点亮）DPCD 实测（`实测`）**：
+  - `0x00000 (16 B)`：`12 14 c2 01 01 15 01 81 00 01 04 01 0f 00 04 00`
+  - `0x00100 (16 B)`：`14 82 00 00 00 00 00 10 01 08 ...`（`5.4G x2` 增强帧 + `0x107=0x10` + `0x108=0x01`）
+  - `0x00200 (16 B)`：`01 00 77 00 01 01 ...`（DPRX 2-lane CR+EQ+SYM+ALIGN 全锁）
+  - **`0xF0000 (8 B)`：`20 1e 80 aa 04 00 01 07`**（DP 2.0 LTTPR rev=`0x20`，**`0xF0002=0x80` -> 1-LTTPR**，**`0xF0003=0xAA` -> Non-Transparent 模式**）
+  - **`0xF0030 (8 B)`：`77 04 01 00 00 00 00 00`**（LTTPR1 2-lane CR+EQ+SYM+ALIGN 全锁）
+- **合入与 `msm.ko` 反汇编纠偏（`实测`）**：
+  - 合入 macOS 侧未提交的 LTTPR 逐段训练与 `outReply` 诊断实现（`X1ETypecDp.h` / `test_typec_dp.cpp`）；
+  - 反汇编本机 `msm.ko` `msm_dp_ctrl_set_pattern_state_bit` 确认 `stateBit = 1 << (pattern - 1)`、`readyBit = stateBit << 3`，当场修正 macOS 草稿中的致命位错误：**`kDpStateTps4` 由 `0x10` 修正为 `0x08`、`MAINLINK_READY` 位由 `1<<7` 修正为 `1<<6`（`0x40`）**（原草稿会导致 LTTPR1 EQ 阶段 100% 报 `rc=-110` 超时）；
+  - Linux ASan+UBSan 单测（`-O2 -Wall -Wextra -Werror -fsanitize=address,undefined`）：`test_typec_dp: ALL_PASSED`（含 `static_assert(kDpStateTps4 == 0x08u)`、实采 `0x20.1e.80.aa` DP 2.0 LTTPR 解码、1/2-LTTPR 逐段训练与回退用例）、`test_dp0d: ALL_PASSED`；
+  - 纯净 `dev` 重编新版 `26C60` KC（叠加 `0646c29` GPU 复位/HFI/`boot.sh` 修复，排除 `feat/adaptive-power`）：
+    - `build/efi/kc-x1e.macho` SHA-256：**`ba0fb8662a6dec35e757a0bf079d98eb1ea50e7f4591852f19ac546e49c03798`**；
+    - `build/efi/kc-x1e.macho.adt` SHA-256：`9cbd4996502db049cb12ca130a191e3058987862c78bb88f80a4bbb1017acab7`；
+    - `build/efi/kc-x1e.macho.gpuaddon` SHA-256：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+    - 保留合并版 4-module `build/efi/kc-x1e.macho.trustcache`（`d752344c...`）；
+    - `verify_stage1.py` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；`check-bootargs-len.py` -> `370/1023 bytes`。
+
+### 4.5 待执行：确认部署 `/boot` ESP + macOS 复测
 1. **确认后在 Omarchy Linux 部署 `/boot` ESP**：
    ```bash
    sudo bash ~/Snapdragon-Hackintosh/tools/deploy-esp.sh --esp /boot

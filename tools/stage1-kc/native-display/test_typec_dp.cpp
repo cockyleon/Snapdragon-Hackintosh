@@ -285,15 +285,26 @@ void phyWr(void *c, uint32_t off, uint32_t v) { auto *m = static_cast<MockPhy *>
 
 struct MockSink {
     uint8_t  dpcd[0x800] = {};
+    uint8_t  lttpr[0x300] = {};
     uint32_t regs[0x800 / 4] = {};
     uint8_t  fifo[32] = {};
     uint32_t fifoLen = 0u, rdIdx = 0u;
     uint8_t  reply[17] = {};
     uint32_t intr = 0u;
     int      eqAdjustsNeeded = 1;
+    int      lttprEqNeeded[2] = {1, 1};
+    uint8_t  lttprCount = 0u;
+    bool     lttprFailNt = false;
+    bool     lttprRequireTrainedForDprx = false;
+    bool     lttprTrained[2] = {};
+    uint32_t lttprOrder[4] = {};
+    uint32_t lttprOrderLen = 0u;
+    uint8_t  modeHistory[8] = {};
+    uint32_t modeHistoryLen = 0u;
     bool     neverReady = false;
     bool     strict2Lane = false;
     bool     nack202 = false;
+    uint8_t  nackReply = 0x20u;
 };
 void sinkEval(MockSink &m)
 {
@@ -312,13 +323,39 @@ void sinkEval(MockSink &m)
     m.dpcd[0x204] = (laneSt == 0x7u) ? 0x01u : 0x00u;
     m.dpcd[0x206] = static_cast<uint8_t>(adj | (adj << 4)); m.dpcd[0x207] = m.dpcd[0x206];
 }
+void sinkEvalLttpr(MockSink &m, uint32_t idx)
+{
+    const uint32_t base = 0x10u + idx * 0x50u;
+    const uint8_t pat = m.lttpr[base] & 0x0Fu;
+    const uint8_t v = m.lttpr[base + 1u] & 3u;
+    uint8_t laneSt = 0u, adj = 0u;
+    if (pat == 1u) {
+        laneSt = (v >= 2u) ? 0x1u : 0x0u;
+        adj = 0x2u; /* request swing level 2 on LTTPR segment */
+    } else if (pat == 7u) { /* TPS4 */
+        if (m.lttprEqNeeded[idx] > 0) { laneSt = 0x1u; adj = 0x2u | (1u << 2); }
+        else { laneSt = 0x7u; m.lttprTrained[idx] = true; }
+    }
+    const uint8_t pair = static_cast<uint8_t>(laneSt | (laneSt << 4));
+    m.lttpr[base + 0x20u] = pair;
+    m.lttpr[base + 0x21u] = pair;
+    m.lttpr[base + 0x22u] = (laneSt == 0x7u) ? 0x01u : 0x00u;
+    m.lttpr[base + 0x23u] = static_cast<uint8_t>(adj | (adj << 4));
+    m.lttpr[base + 0x24u] = m.lttpr[base + 0x23u];
+}
 uint32_t sinkRd(void *c, uint32_t off)
 {
     auto *m = static_cast<MockSink *>(c);
     using namespace x1e_typec_dp;
     if (off == kDpAhbIntrStatus) return m->intr;
     if (off == kDpAuxData) return uint32_t(m->reply[m->rdIdx < 17u ? m->rdIdx++ : 16u]) << 8;
-    if (off == kDpMainlinkReady) return m->neverReady ? 0u : (m->regs[kDpStateCtrl >> 2] << 3);
+    if (off == kDpMainlinkReady) {
+        if (m->neverReady) return 0u;
+        const uint32_t st = m->regs[kDpStateCtrl >> 2];
+        /* Match Qualcomm DP hardware & msm_dp_ctrl_set_pattern_state_bit: TPS1..4 are bits 0..3, ready bits 3..6 */
+        if (st & ~0x0Fu) return 0u;
+        return st << 3;
+    }
     return (off < 0x800u) ? m->regs[off >> 2] : 0u;
 }
 void sinkWr(void *c, uint32_t off, uint32_t v)
@@ -337,21 +374,78 @@ void sinkWr(void *c, uint32_t off, uint32_t v)
         assert(!(v & kDpAuxTransI2c));
         const uint32_t addr = (uint32_t(m->fifo[0] & 0xFu) << 16) | (uint32_t(m->fifo[1]) << 8) | m->fifo[2];
         const uint32_t len = uint32_t(m->fifo[3]) + 1u;
+        const bool isLttprAddr = (addr >= kDpLttprCommonCaps && addr + len <= kDpLttprCommonCaps + sizeof(m->lttpr));
+        if (isLttprAddr) {
+            const uint32_t loff = addr - kDpLttprCommonCaps;
+            if (m->fifo[0] & 0x10u) {
+                if (m->lttprCount == 0u) {
+                    m->reply[0] = 0x10u; /* NACK when no LTTPR exists */
+                    m->intr |= kDpIntrNackDefer;
+                    return;
+                }
+                m->reply[0] = 0u;
+                for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = m->lttpr[loff + i];
+            } else {
+                assert(m->fifoLen == 4u + len);
+                if (m->lttprCount == 0u) {
+                    m->reply[0] = 0x10u;
+                    m->intr |= kDpIntrNackDefer;
+                    return;
+                }
+                if (loff == 0x03u && len == 1u) {
+                    if (m->modeHistoryLen < sizeof(m->modeHistory))
+                        m->modeHistory[m->modeHistoryLen++] = m->fifo[4u];
+                }
+                for (uint32_t i = 0; i < len; ++i) m->lttpr[loff + i] = m->fifo[4u + i];
+                for (uint32_t idx = 0u; idx < m->lttprCount && idx < 2u; ++idx) {
+                    const uint32_t base = 0x10u + idx * 0x50u;
+                    if (loff == base && len == 1u && m->fifo[4u] == 0x21u && m->lttprOrderLen < 4u)
+                        m->lttprOrder[m->lttprOrderLen++] = idx + 1u;
+                    if (m->lttprFailNt && loff == base + 1u) {
+                        m->reply[0] = 0x10u;
+                        m->intr |= kDpIntrNackDefer;
+                        return;
+                    }
+                    if (loff <= base + 1u && loff + len > base + 1u && (m->lttpr[base] & 0xFu) == 7u &&
+                        m->lttprEqNeeded[idx] > 0 && (m->lttpr[base + 1u] & 0x18u))
+                        --m->lttprEqNeeded[idx];
+                    if (loff >= base && loff < base + 0x20u)
+                        sinkEvalLttpr(*m, idx);
+                }
+            }
+            m->intr |= kDpIntrAuxDone;
+            return;
+        }
         assert(addr + len <= sizeof(m->dpcd));
         if (m->fifo[0] & 0x10u) {
             if (m->nack202 && addr == 0x202u) {
+                m->reply[0] = m->nackReply;
                 m->intr |= kDpIntrNackDefer;
                 return;
+            }
+            if (m->lttprRequireTrainedForDprx && addr == 0x202u) {
+                for (uint32_t idx = 0u; idx < m->lttprCount && idx < 2u; ++idx) {
+                    if (!m->lttprTrained[idx]) {
+                        m->reply[0] = 0x20u; /* DEFER until LTTPR segment trained */
+                        m->intr |= kDpIntrNackDefer;
+                        return;
+                    }
+                }
             }
             m->reply[0] = 0u;
             for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = m->dpcd[addr + i];
         } else {
             assert(m->fifoLen == 4u + len);
             if (m->strict2Lane && ((addr == 0x102u && len != 1u) ||
+                                   (addr == 0x107u && len != 1u) ||
+                                   (addr == 0x108u && len != 1u) ||
                                    (addr >= 0x103u && addr <= 0x106u && addr + len > 0x105u))) {
+                m->reply[0] = 0x10u;
                 m->intr |= kDpIntrNackDefer;
                 return;
             }
+            if (addr == 0x102u && len == 1u && m->fifo[4u] == 0x21u && m->lttprOrderLen < 4u)
+                m->lttprOrder[m->lttprOrderLen++] = 0u;
             for (uint32_t i = 0; i < len; ++i) m->dpcd[addr + i] = m->fifo[4u + i];
             if (addr <= 0x103u && addr + len > 0x103u && (m->dpcd[0x102] & 0xFu) >= 2u && m->eqAdjustsNeeded > 0 &&
                 (m->dpcd[0x103] & 0x18u))
@@ -1315,15 +1409,77 @@ int main()
         assert(lt2.rc == 0 && lt2.stage == 3 && lt2.auxOp == 0 && lt2.crLoops == 2u && lt2.eqLoops == 2u);
         assert(sk2.dpcd[0x105] == 0u && sk2.dpcd[0x106] == 0u);
 
-        /* AUX diagnostic telemetry captures exact failing DPCD op/rc/intr on 0x202 NACK/DEFER */
+        /* AUX diagnostic telemetry captures exact failing DPCD op/rc/intr/reply on 0x202 NACK/DEFER */
         MockSink skFail{};
         skFail.strict2Lane = true;
         skFail.nack202 = true;
+        skFail.nackReply = 0x20u;
         MmioOps dioFail{&skFail, sinkRd, sinkWr, auxDelay};
         dpAuxInit(dioFail);
         LinkTrainResult ltFail = dpLinkTrain(dioFail, pio, r2, 2u, caps2, 0x2u);
         assert(ltFail.rc == -5 && ltFail.stage == 1 && ltFail.crLoops == 1u);
         assert(ltFail.auxOp == 5u && ltFail.auxRc == -11 && (ltFail.auxIntr & kDpIntrNackDefer) != 0u);
+        assert(ltFail.auxReply == 0x20u && ltFail.clrRc == 0);
+
+        /* LTTPR count decoding (VESA DP 1.4a / 2.0, including live PS8830 0x20.1e.80.aa) */
+        static_assert(kDpStateTps4 == 0x08u, "Qualcomm DP_STATE_CTRL TPS4 is BIT(3)=0x08");
+        const uint8_t l0[8] = {0x14u, 0x14u, 0x00u, 0x55u, 4u, 0, 0, 0};
+        const uint8_t l1[8] = {0x14u, 0x14u, 0x80u, 0xAAu, 4u, 0, 0, 0};
+        const uint8_t l1v20[8] = {0x20u, 0x1Eu, 0x80u, 0xAAu, 4u, 0, 1u, 7u};
+        const uint8_t l2[8] = {0x14u, 0x14u, 0x40u, 0x55u, 4u, 0, 0, 0};
+        const uint8_t l8[8] = {0x14u, 0x14u, 0x01u, 0x55u, 4u, 0, 0, 0};
+        const uint8_t lBad[8] = {0x14u, 0x14u, 0xC0u, 0x55u, 4u, 0, 0, 0};
+        const uint8_t lOld[8] = {0x12u, 0x14u, 0x80u, 0x55u, 4u, 0, 0, 0};
+        assert(dpLttprCount(l0) == 0u && dpLttprCount(l1) == 1u && dpLttprCount(l1v20) == 1u &&
+               dpLttprCount(l2) == 2u && dpLttprCount(l8) == 8u && dpLttprCount(lBad) == 0u &&
+               dpLttprCount(lOld) == 0u);
+
+        /* 1-LTTPR (PS8830) Non-Transparent per-segment training: LTTPR1 -> DPRX, preserving host PHY swing */
+        MockPhy lphy{};
+        MmioOps lpio{&lphy, phyRd, phyWr, auxDelay};
+        MockSink skL1{};
+        skL1.strict2Lane = true;
+        skL1.lttprCount = 1u;
+        skL1.lttprRequireTrainedForDprx = true;
+        skL1.lttpr[0] = 0x14u; skL1.lttpr[1] = 0x14u; skL1.lttpr[2] = 0x80u; skL1.lttpr[3] = 0xAAu; skL1.lttpr[4] = 4u;
+        MmioOps dioL1{&skL1, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(dioL1);
+        LinkTrainResult ltL1 = dpLinkTrain(dioL1, lpio, r2, 2u, caps2, 0x2u);
+        assert(ltL1.rc == 0 && ltL1.stage == 3 && ltL1.lttprCnt == 1u);
+        assert(ltL1.lttprModeBefore == 0xAAu && ltL1.lttprModeUsed == 0xAAu && ltL1.lttprSeg == 0u);
+        assert(skL1.modeHistoryLen == 2u && skL1.modeHistory[0] == 0x55u && skL1.modeHistory[1] == 0xAAu);
+        assert(skL1.lttprOrderLen == 2u && skL1.lttprOrder[0] == 1u && skL1.lttprOrder[1] == 0u);
+        assert(skL1.lttpr[0x10u] == 0u && skL1.dpcd[0x102u] == 0u);
+        /* Host QMP TXB kept LTTPR1's optimal swing (v=2,p=1 -> Hi[2][1]=0x3F/0x31), not overwritten by DPRX (v=1,p=1) */
+        assert(lphy.regs[(kQmpTxbOff + kQmpTxDrvLvl) >> 2] == (0x3Fu | 0x20u));
+        assert(lphy.regs[(kQmpTxbOff + kQmpTxEmpPost1Lvl) >> 2] == (0x31u | 0x20u));
+        assert(lphy.regs[(kQmpTxaOff + kQmpTxDrvLvl) >> 2] == 0u); /* USB3 half untouched */
+
+        /* 2-LTTPR descending order: LTTPR2 (source-facing) -> LTTPR1 -> DPRX */
+        MockSink skL2{};
+        skL2.strict2Lane = true;
+        skL2.lttprCount = 2u;
+        skL2.lttprRequireTrainedForDprx = true;
+        skL2.lttpr[0] = 0x14u; skL2.lttpr[1] = 0x14u; skL2.lttpr[2] = 0x40u; skL2.lttpr[3] = 0x55u; skL2.lttpr[4] = 4u;
+        MmioOps dioL2{&skL2, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(dioL2);
+        LinkTrainResult ltL2 = dpLinkTrain(dioL2, lpio, r2, 2u, caps2, 0x2u);
+        assert(ltL2.rc == 0 && ltL2.lttprCnt == 2u && ltL2.lttprModeUsed == 0xAAu);
+        assert(skL2.lttprOrderLen == 3u && skL2.lttprOrder[0] == 2u && skL2.lttprOrder[1] == 1u && skL2.lttprOrder[2] == 0u);
+        assert(skL2.lttpr[0x60u] == 0u && skL2.lttpr[0x10u] == 0u && skL2.dpcd[0x102u] == 0u);
+
+        /* Non-Transparent failure falls back cleanly to Transparent (0x55) + preserves nt telemetry */
+        MockSink skFb{};
+        skFb.strict2Lane = true;
+        skFb.lttprCount = 1u;
+        skFb.lttprFailNt = true;
+        skFb.lttpr[0] = 0x14u; skFb.lttpr[1] = 0x14u; skFb.lttpr[2] = 0x80u; skFb.lttpr[3] = 0x55u; skFb.lttpr[4] = 4u;
+        MmioOps dioFb{&skFb, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(dioFb);
+        LinkTrainResult ltFb = dpLinkTrain(dioFb, lpio, r2, 2u, caps2, 0x2u);
+        assert(ltFb.rc == 0 && ltFb.lttprCnt == 1u && ltFb.lttprModeUsed == 0x55u);
+        assert(ltFb.ntRc == -5 && ltFb.ntSeg == 1u && ltFb.ntOp == 4u);
+        assert(skFb.modeHistoryLen == 3u && skFb.modeHistory[2] == 0x55u);
     }
     printf("test_typec_dp: ALL_PASSED\n");
     return 0;
