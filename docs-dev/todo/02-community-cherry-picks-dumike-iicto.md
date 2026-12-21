@@ -150,7 +150,7 @@ updated: 2026-12-21
 
 ### 5.4 Linux 侧同步 + Wi-Fi `event 55` 与亮屏省电修复重编（2026-12-21，`实测` 离线校验 PASS，待部署复测）
 1. **同步 macOS 提交**：快进同步 `f9de0ea`（`X1EApple80211.cpp` `event 55` 修复）与 `7363ba0`/`33db468`（`x1e-vt-encoderd` 动态壁纸 VPU33 旁路与省电验收）至 Linux `dev`。
-2. **随同合入 `B06 §4` 两项亮屏省电修复**：
+2. **随同合入两项亮屏省电修复（原 `B06 §4`，现升格归档至 [T03](03-power-battery-optimization.md)）**：
    - `config/unixnu.toml`：移除排查期残留的 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，恢复默认 `osi=1 + cpuidle level=1`（同时解锁 macOS 侧免重启热测 `sysctl -w machdep.x1e_cpuidle_level=2`），`args` 缩至 **`370 / 1023 B`**；
    - `tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp`：调整默认 GPU DCVS 档位为 `compute_boost=0`（原 `11`）、`dcvs_target=65`（原 `35`）、`dcvs_swap_opp=3`（原 `5`）、`anim_opp=3`（原 `7`，4 档阶梯仍随负载自动拉升至 `800/1000/1250 MHz` 且轻载不锁 `BW 7/8`）、`wakeOpp=5`（原 `7`），全部保留 boot-arg 与 `sysctl`/`X1EControlBar` 覆盖能力。
 3. **重编产物与离线校验（`X1E_KC_PROFILE=26C60`，全绿）**：

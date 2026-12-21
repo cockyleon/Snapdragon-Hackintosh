@@ -1,0 +1,192 @@
+---
+id: T03
+title: 功耗与续航全链路专项优化（亮屏省电 + 深睡待机下探）
+status: in_progress
+priority: P1
+env: macos + linux
+needs_kc_rebuild: true
+needs_esp_update: false
+apfs_volumes: []
+files_touched:
+  - tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+  - tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm
+  - tools/stage1-kc/native-video/X1EVpu33Engine.h
+  - tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+  - tools/stage1-kc/native-cdsp/X1ECdspService.cpp
+  - tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+  - tools/stage1-kc/native-wifi/X1EWifi.cpp
+  - tools/stage1-kc/native-nvme/X1ENvme.cpp
+  - patches/xnu-x1e/0046-x1e-deep-sleep-psci-rpmh-pdc.patch
+  - config/unixnu.toml
+updated: 2026-12-21
+---
+
+# T03：功耗与续航全链路专项优化（P1 重点持续关注）
+
+> **定位**：由原 `B06` 升格为 **P1 独立重点任务**，统一追踪本机 Yoga Slim 7x（X1E-78-100 / 65.06 Wh 可用电池，`DesignCapacity = 70.00 Wh`）的**亮屏日常续航**与**合盖深睡待机功耗**，每一轮调优均以真实电池能量（`mWh`）前后 A/B 对照验证。  
+> **目标**：
+> - **亮屏轻载办公（浏览器 / 文档 / 编辑器，低中亮度）**：从当前 **`12.59 W`**（约 `5.2 h` 理论 / `3–4 h` 实际）逐步压降至 **`<= 7–8 W`**（`8–9 h`）；纯静置亮屏压降至 **`<= 4.5–5.5 W`**；
+> - **合盖深度睡眠（无虚电稳态）**：第一阶段压至 **`0.5–0.6 W`**（`<= 0.9%/h`），长线冲刺 **`0.3–0.4 W`**（`CXSD / AOSD`）。
+
+---
+
+## 1. 功耗与续航演进看板（`实测` + `上游文档` 参考）
+
+### 1.1 亮屏功耗实测记录
+
+| 日期 / 时段 | 内核 / 状态 | 亮度 & 负载 | 电量 & 真实能量变化（`mWh`） | 平均功耗 | 折算满电续航（65.06 Wh） | 结论 / 关键变化 |
+| :--- | :--- | :--- | :--- | :---: | :---: | :--- |
+| `2026-12-21 00:18–00:32` (`14m16s`) | `3fd40792`，`cpuidle=0`，GPU `OPP 11 (1250MHz)`，动态壁纸 VPU33 卡死 | `113 nits`，桌面轻载 + 调试 | `75% -> 69%`（`46.69 -> 42.80 Wh`，`-3.89 Wh`） | **`16.3 W`** | `~3.8 h`（高载 `1.5–2 h`） | 抓出 3 大元凶：壁纸 VPU33 卡死锁 BW7、`cpuidle=0`、GPU 默认 boost 过激 |
+| `2026-12-21 10:36–11:02` (`25m45s`) | `d9822857`（`f4fb74f`），`cpuidle=2`（`osi=1`），GPU `550 MHz (OPP 3)`，`x1e-vt-encoderd` 已修 | `52.5 nits`，桌面 + Antigravity (Electron) + 802.1X Wi-Fi | `81% -> 73%`（`52.57 -> 47.17 Wh`，`-5.40 Wh`） | **`12.59 W`** | `~5.2 h`（当前负载） | **已下降 `-3.7 W`（`-23%`）**，温度 `43 °C / 2767 RPM`；但仍偏高，见 §3 拆解 |
+| **阶段目标 A**（亮屏软件/参数调优） | 离电降频/封顶 + PCIe ASPM 运行时 + GPU Slumber 阈值 + 60Hz/DDR 调优 | `~60–100 nits`，轻载办公 | — | **`7–9 W`** | `7–9 h` | 优先在线 A/B 验证再固化 |
+| **阶段目标 B**（驱动硬件门控补齐） | + `VPU33` 空闲断电 + `CDSP` 空闲降频/挂起 + 空闲 USB 门控 | `~60–100 nits`，轻载办公 | — | **`5–7 W`** | `9–13 h` | 逼近原厂 Windows ARM 轻载续航 |
+
+### 1.2 深睡待机功耗对照基准
+
+| 参照对象 | 离电深睡功耗 | `APSS` 断电 | `CXSD / AOSD / DDR` | 说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| Yoga Slim 7x 原厂 Ubuntu 6.17 `deep`（`上游文档`） | `~3.05 W` | 递增 | `0 / 0 / 0` | 官方主线基线 |
+| PR #29 上游同机型（`上游文档`） | 毛 `0.81 W` / 纯深睡 `0.53–0.62 W` | `99.89%` | `0 / 0 / 0` | `12 min` 掉 `20 mAh`，无常驻 `x1e-npud`/`VPU33` |
+| Yoga Slim 7x 原厂 Windows 11 现代待机（参考量级） | `~0.3–0.5 W` | 断电 | 进 `CXSD/AOSD` | 撤 `XO/CX/MX/MMCX` 投票，整晚 8 h 掉 `4–6%` |
+| Apple Silicon MacBook（参考量级） | `~0.1–0.25 W` | 断电 | 全域停振 | 含 SEP/Touch ID/晶振重启，亮屏 `0.5–1.5 s` |
+| **本机 `3fd40792` 18m14s 首测（`实测`）** | 表观 `79% -> 77%`（`1.58 Wh`） | **`99.89%`** | `0 / 0 / 0` | 睡前仅拔 65W 快充 20 s 存在虚压回落（`8143 -> 7986 mV`）；待补测无虚电 `>= 1–2 h` 稳态值 |
+
+---
+
+## 2. 标准化功耗采样与诊断命令（每次调优必跑）
+
+> **电量换算说明（`实测` 核实）**：`X1EBattery` 用 EC 上报的 `mWh` 除以实时电压得到 `AppleRawCurrentCapacity`（`mAh`），因此真实剩余能量（`mWh`）必须用 **`AppleRawCurrentCapacity * Voltage / 1000`** 计算（实测 `AppleRawMaxCapacity * Voltage / 1000` 恒定在 `65,054–65,058 mWh`，不受负载压降干扰）。
+
+### 2.1 一键采集电池能量快照（测试起止各跑一次）
+```bash
+python3 - <<'PY'
+import re, subprocess, time
+out = subprocess.check_output(["ioreg", "-rn", "AppleSmartBattery"], text=True)
+def g(k):
+    m = re.search(rf'"{k}"\s*=\s*(-?\d+)', out)
+    return int(m.group(1)) if m else None
+ts = int(time.time())
+pct, v, cur, mx, inst_ma = g("CurrentCapacity"), g("Voltage"), g("AppleRawCurrentCapacity"), g("AppleRawMaxCapacity"), g("InstantAmperage")
+cur_mwh = cur * v / 1000.0
+mx_mwh = mx * v / 1000.0
+print(f"ts={ts} ({time.strftime('%H:%M:%S')}) pct={pct}% V={v}mV raw={cur}/{mx}mAh E={cur_mwh:.0f}/{mx_mwh:.0f}mWh inst={inst_ma}mA")
+PY
+```
+
+### 2.2 一键全链路省电状态体检
+```bash
+for k in machdep.x1e_cpuidle_level debug.x1e_cpufreq_gov debug.x1e_input_boost \
+         debug.x1e_ddr_bw_floor debug.x1e_memlat debug.x1e_dpu_90hz debug.x1e_ec_mode \
+         debug.x1e_gpu_slumber debug.x1e_gpu_slumber_ms debug.x1e_gpu_compute_boost \
+         debug.x1e_gpu_anim_opp debug.x1e_gpu_dcvs_swap_opp debug.x1e_gpu_dcvs_target \
+         debug.x1e_wifi_aspm_sleep debug.x1e_nvme_aspm_sleep debug.x1e_usb_idle_backoff \
+         debug.x1e_ec_temp debug.x1e_ec_fan debug.x1e_tsens_max_mc; do
+  printf "%-28s = %s\n" "$k" "$(sysctl -n "$k" 2>/dev/null || echo N/A)"
+done
+for k in machdep.x1e_cpuidle debug.x1e_cpufreq_clusters debug.x1e_memlat_status \
+         debug.x1e_vpu_status debug.x1e_cdsp_pas_status debug.x1e_wifi_aspm_stats \
+         debug.x1e_nvme_aspm_stats debug.x1e_usb_idle_stats; do
+  printf "%-28s = %s\n" "$k" "$(sysctl -b "$k" 2>/dev/null | LC_ALL=C tr -d '\0' | tr '\n' ' ')"
+done
+ps -Ao pid,%cpu,time,comm -r | head -n 12
+```
+
+---
+
+## 3. 2026-12-21 `12.59 W` 亮屏功耗实机拆解（为什么还费电）
+
+在 `2026-12-21 10:36:49 -> 11:02:34`（`25m45s` 纯电池运行，OLED 亮度仅 **`52.5 nits`**，`cpuidle=2`，GPU `550 MHz`，`x1e-vt-encoderd` 与 `WallpaperAerialsExtension` 均 **`0.0%`** CPU）下，全链路实时快照抓出 **7 个明确仍在持续耗电的根因（全部 `实测`）**：
+
+1. **CPU `c0` 频繁冲顶 `3.42 GHz` 满睿频 + Electron / `WindowServer` 持续吃 CPU（最大头）**：
+   - `debug.x1e_cpufreq_clusters`: `c0=3417600kHz(32%–49%) c1=2515200kHz(7%) c2=710400kHz(3%)`（`gov=4`, `input_boost=1`）；
+   - 开机仅 33 分钟内，`Antigravity`（Electron 渲染/主进程/辅助进程累计 **`7m42s` CPU**）+ `WindowServer`（累计 **`6m34s` CPU**）合计吞掉绝大多数 CPU 活跃时间，反复把 `c0` 推上最高压 `3.42 GHz`（动态功耗 $\propto C V^2 f$，满睿频比 `2.0–2.4 GHz` 功耗高出数倍）。
+2. **`memlat` 把 `c0` 侧 LPDDR5X / LLCC 顶在最高频（`4224 MHz` / `1066 MHz`）且 `ddr_bw_floor=1`**：
+   - `debug.x1e_memlat_status`: `ddr=[4224000,200000,547000,2092000]kHz llcc=[1066000,300000,300000]kHz ddrMin=200000`；
+   - `debug.x1e_ddr_bw_floor = 1`。
+3. **亮屏态 PCIe ASPM L1/L1SS（Wi-Fi WCN7850 + NVMe SSD）完全关闭**：
+   - `debug.x1e_wifi_aspm_stats`: `mode=2 ok=1 active=0 applied=0 rp(... lctl=0x48) ep(... lctl=0x40)`；
+   - `debug.x1e_nvme_aspm_stats`: `mode=2 ok=1 active=0 applied=0 rp(... lctl=0x48) ep(... lctl=0x40)`；
+   - 两条 PCIe 链路硬件均已声明支持 ASPM L1 & L1SS，但当前仅在**系统睡眠期**才启用，亮屏全程停留在全功率 `L0`（`推断` 合计常驻 `~1.0–1.8 W`）。
+4. **亮屏 GPU Slumber 几乎从未触发（`entries=2` / 33 分钟）**：
+   - `debug.x1e_gpu_slumber_ms = 3000`（需连续 **3 秒零提交** 才进 Slumber）；
+   - 而 Electron + `WindowServer` 33 分钟内提交 `269,295` 次（约 `136 次/秒`），只要有光标闪烁或页面微动画就永远卡不到 3 秒，GPU 长期停在 `550 MHz` 活跃态（实测热唤醒仅 **`4.34 ms`**，阈值有很大压缩空间）。
+5. **`VPU33` 硬件视频引擎在完全空闲时仍常电常频（`481 MHz`）**：
+   - `debug.x1e_vpu_status`: `mvs0=481MHz [READY (SW_ON) pwr=0x2 gdsc=0xf8226800 mvs0=0x3]`（`dec=1 decOk=0 enc=4`，无任何活动解码/编码会话仍常亮）。
+6. **`CDSP / NPU` 常驻高投票（`CX/MX/NSP/XO` 均在线，`1401 MHz`）**：
+   - `debug.x1e_cdsp_pas_status`: `st=11 xo=0x300e0 cx=0x30000/8 mx=0x300a0/9 nsp=0x30090/8 voteOk=1`（`x1e-npud` 常驻持会话）。
+7. **三路 USB xHCI 控制器 + 10 路 USB GDSC 亮屏常电，且 `dpu_90hz=2` 全程 90 Hz**：
+   - `debug.x1e_usb_idle_stats`: `bus0/1/2` 均 `ev=3 cur=50ms`（空口仍合计每分钟 `3,600` 次轮询唤醒），10 路 USB GDSC（`0x3ff00`）仅在睡眠期关闭；
+   - 显示屏全程运行 90 Hz（`debug.x1e_dpu_90hz=2`），在轻载办公/离电时未提供 60 Hz 省电挡位。
+
+---
+
+## 4. 亮屏续航优化清单（按“立即可测 → 低风险驱动 → 中高风险门控”排序）
+
+### 已完成项
+- [x] **L0-1 动态航拍壁纸 `VPU33` 死锁与 `78%` CPU 拒帧风暴根治**（`7363ba0` / `33db468`，已安装 `/usr/local/libexec/x1e-vt-encoderd`）：动态壁纸流畅播放，稳态 `0.0%` CPU、零锁 DDR BW7，整机降 `-20.5 °C`（详录见 §6）。
+- [x] **L0-2 恢复 `osi=1 + cpuidle=1` 默认值与解锁 `level=2` 簇留存**（`f4fb74f` / `d9822857`）：`unixnu.toml` 去掉 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，已验证 `level=2` 与 `pd_mode=4` 深睡零冲突。
+- [x] **L0-3 下调 GPU 默认 DCVS 档位**（`f4fb74f` / `d9822857`）：默认 `compute_boost=0 / dcvs_target=65 / dcvs_swap_opp=3 / anim_opp=3 / wakeOpp=5`，轻载不再锁 `1250 MHz / BW 8`。
+
+### 待推进项（P1 优先队列）
+
+#### 第一批：免改内核、可在 macOS 直接 A/B 实测量化收益（单次 10–15 分钟纯电池对照）
+- [ ] **L1-1 排查 `debug.x1e_input_boost=0`、`debug.x1e_ddr_bw_floor=0` 与 `debug.x1e_gpu_slumber_ms` 缩短（如 `300–500 ms`）的实际省电收益与流畅度**：
+  - 核查代码确认各 sysctl 的真实生效路径与安全范围，实机做 15 分钟 A/B 电池功率测量（先测空桌面静止基线，再测轻载办公）。
+- [ ] **L1-2 停/启 `x1e-npud`（CDSP）A/B 功耗对照**：
+  - 测量停用 `x1e-npud` 并确认 CDSP 退投票（或空闲降频）前后亮屏功耗差，量化 CDSP 常驻实际吃掉多少瓦（同结果亦直接指导深睡 `S1-2`）。
+- [ ] **L1-3 显示 `60 Hz` vs `90 Hz`（`debug.x1e_dpu_90hz`）离电功耗 A/B 对照**：
+  - 实测切 60 Hz 对 DPU + OLED 面板 + `WindowServer` 合成功耗的真实降幅，并确认是否无撕裂/闪烁。
+- [ ] **L1-4 纯静置桌面 vs Electron（Antigravity）重负载对照基线**：
+  - 测一次“关掉 Electron 等高 GPU/CPU 活跃应用、仅开 Safari/终端”的 15 分钟纯电池功耗，把**平台驱动底噪功耗**和**应用层负载功耗**彻底剥离，避免优化打偏。
+
+#### 第二批：内核 / 控制栏省电能力增强（需源码修改 + Linux 重编 KC）
+- [ ] **L2-1 离电 CPU 频率封顶 / 省电调频策略（最高潜在收益 `~2–4 W`）**：
+  - 现状：`debug.x1e_cpufreq_gov=4` 在离电轻载下仍允许 `c0` 频繁冲顶 `3.42 GHz`，无独立 max-freq cap 接口；
+  - 方案：在 CPUFreq 驱动中新增每簇或全局 max-freq 上限 sysctl（例如离电/省电模式将 `c0/c1` 上限封在 `2.2–2.6 GHz`、`c2` 按需），并在 `X1EControlBar` 增加一键「离电省电 / 均衡 / 性能」联动档位（同时联动 `cpuidle=2`、`input_boost`、GPU `OPP` 上限）。
+- [ ] **L2-2 亮屏运行时 PCIe ASPM L1 / L1SS（NVMe + Wi-Fi WCN7850，潜在收益 `~1–1.8 W`）**：
+  - 现状：驱动内已有完整的 `aspm_sleep` 寄存器编程逻辑且硬件 `l1ss cap` 就绪，仅限于系统睡眠开启；
+  - 方案：先单独在 NVMe 侧试跑运行时 ASPM L1（再试 L1SS）做高强度读写稳定性压测，再评估 WCN7850 Wi-Fi 侧运行态 L1（重点盯紧 MHI 中断/唤醒延迟与 802.1X 不断流），均通过 `sysctl` 开关灰度放行。
+- [ ] **L2-3 `VPU33` 空闲自动断电 + 睡眠断电（亮屏 + 深睡双收益，潜在收益 `~0.3–0.8 W`）**：
+  - 现状：`tools/stage1-kc/native-video/X1EVpu33Engine.h` 尚无空闲/睡眠断电钩子，开机后 `mvs0=481MHz + GDSC` 永久常亮；
+  - 方案：在无活动编码/解码会话超 `N` 秒（以及 `PreSleep`）自动关 `mvs0` 时钟与 VPU GDSC，下次会话到来按需重新拉起，并用 `x1e-vt-encoderd` + 4K HEVC/H.264 播放反复唤醒回归。
+- [ ] **L2-4 `CDSP / NPU` 空闲降频/自动挂起与睡眠门控**：
+  - 依赖 `L1-2` 的实测瓦数决定优先级；若实测贡献 `>= 0.3 W`，在 `X1ECdspService` / `x1e-npud` 实现空闲撤销 `hmx` / 高频投票或按需拉起。
+- [ ] **L2-5 空闲 USB 控制器动态降轮询 / GDSC 门控**：
+  - 现状：3 个空载 xHCI 控制器每 `50 ms` 唤醒一次且 10 路 USB GDSC 亮屏常电；
+  - 方案：检查 `debug.x1e_usb_idle_backoff` 上限是否可放大至 `200–500 ms`（依赖中断唤醒接入事件而非短周期轮询），并评估无设备连接端口的运行时 PHY/GDSC 省电（需确保 Type-C 热插拔/PD/DP Alt-Mode 零回归）。
+
+---
+
+## 5. 深睡待机功耗优化清单（原 `B06` 完整保留）
+
+> **前置基线**：`T06`（PR #29 原生深度睡眠）已闭环并合入 `dev`（`99.89–99.90%` APSS 整簇硬件断电、Lid PDC `0.203–0.214 s` 秒醒、Wi-Fi 含 802.1X 全自动重连、NTP 漂移 `-4.8 ms`）。
+
+### 5.1 前置实测：获取无虚电稳态深睡基线
+- [ ] **S0 无虚电 `>= 1–2 h`（或整晚）合盖深睡实测**：
+  1. 拔掉电源正常亮屏使用 **>= 10 分钟**（避开快充后电芯表面虚压回落窗口）；
+  2. 运行 §2.1 记录睡前 `mWh` 与时间戳；
+  3. 合盖深睡 `1–2 h` 以上，开盖后**不插电**立即运行 §2.1 计算 `ΔWh / 小时`（目标基线 `<= 0.8 W`，即 `<= 1.2%/h`）。
+
+### 5.2 三梯队深睡下探路线
+- [ ] **S1 第一梯队（低风险、最优先，目标 `0.5–0.6 W`）**：
+  1. **`VPU33` 接入 `IOPower` / 睡眠断电**（同 `L2-3`，亮屏/深睡一并闭环）；
+  2. **`CDSP / NPU` 睡眠门控**（`18m14s` 深睡期 `smem_now` 的 `cdsp(c=10, ms=1234)` 一次未增，结合 `L1-2` 实测决定是否在 `X1ECdspService` 接入 `IOPower`）；
+  3. **修复 `X1EUsbXhci` 第 2 次及以后睡眠跳过 DWC3 门控**（`tools/stage1-kc/native-usb/X1EUsbXhci.cpp`：`实测` 冷启第 1 轮 `sleep_ok=1 wake_ok=1 c0(gctl=0x101005,...)`，第 2 轮起 `dwc3EnterSleep` 读 `capLen` 越界提前返回致 `c0(gctl=0,p2=0,p3=0)`，需核查 GDSC 恢复后 MMIO 映射与配对恢复）。
+- [ ] **S2 第二梯队（高难度硬骨头，冲刺原厂 Windows 11 `0.3–0.4 W`）：打通 `CXSD / AOSD`**：
+  - 当前 `rpmh_mask=0x42` 刻意跳过 `MMCX`、`CX/MX` ARC 与 `XO`，`aop_now: aosd=0 cxsd=0 ddr=0`；
+  - 建议开独立实验分支 `exp/deep-sleep-aosd`，逐位放开 `debug.x1e_sleep_rpmh_mask`（`MMCX -> CX/MX/DDR ARC -> XO`），结合 iSC 日志环修复各外设域断电冷恢复路径，并确认 ADSP/CDSP/PCIe4/NVMe 均释放 `XO/CX` 投票。
+- [ ] **S3 第三梯队（低风险锦上添花，再省 `0.05–0.1 W`）：延长 QTMR 切片或真停 SBSA GWDT**：
+  - 当前每 `30 s` 唤醒 CPU 0 喂 45 s SBSA GWDT（8 小时约 960 次短暂唤醒）；在 `efed29c` 已修正 GWDT 控制帧基址（`0x1C840000`）的前提下，可评估睡前写 `WCS=0` 暂停看门狗或将切片拉长至 `3–5 min`。
+
+---
+
+## 6. 已完成修复与历史排查流水账（归档留证）
+
+### 6.1 `2026-12-21 00:32–01:45`：动态航拍壁纸 `VPU33` 死锁根治（`实测` PASS）
+- **根因**：`WallpaperAerialsExtension` 以同步单帧模式（`decodeFlags=0x0`）解码 4K HEVC B 帧金字塔，每发 1 帧阻塞等输出，而 VPU33 硬件解码器收到 `sub=1` 单帧不吐首帧形成死锁（壁纸静止不动 + 2 条内核线程占 `8.3%` CPU + `vpuActiveCount > 0` 锁死 `DDR BW 7`）；中途 `fault=1` 返 `-12903` 时 `VideoToolbox` 不切软解反以 `72,000 次/分` 狂发 `dfrm` 烧掉 `78%` CPU。
+- **修复**：在 [X1EVtDecoder.h](../../tools/stage1-kc/native-video/daemon/X1EVtDecoder.h) + [x1e_vt_encoderd.mm](../../tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm) 实现四项改进：（1）`dsta` 阶段识别 `WallpaperAerialsExtension` / `WallpaperVideoExtension` / `NeptuneOneExtension` 直返 `-12900` 回退 Apple 原生 NEON 解码；（2）空闲零 `decPoll()`；（3）10 秒空闲自动 `decClose()` 释放 `VPU33` 与 DDR 带宽锁并按需重连；（4）2.5 秒 VPU 卡死看门狗 + `faulted` 返 `-12911`。
+- **验收**：通用二进制（`arm64 + arm64e`，SHA-256 `4f97ad9bcd7c5e889f0d434b147a6d120b97418333409c52f04da44269dda894`）部署至 `/usr/local/libexec/x1e-vt-encoderd`（原版 `.bak`）；动态壁纸正常播放，`0` 条 `dfrm reject`，双进程稳态 `0.0%` CPU，整机温度 `73.5 -> 53.0 °C`（`-20.5 °C`）。
+
+### 6.2 `2026-12-21 10:28–10:33`：`d9822857` 恢复 CPUIdle/OSI + 均衡 GPU DCVS（`实测` PASS）
+- `config/unixnu.toml` 移除 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`（缩至 `370/1023 B`），冷启默认 `level=1 psci=1 osi=1`（`core_ok=2,746,390 err=0`），并支持热升 `level=2`（`cl0_ok=157,212 cl1_ok=76,473 err=0`），叠加 `pd_mode=4` 深睡零冲突。
+- `X1EAdrenoGmu.cpp` 固化默认 `compute_boost=0 / dcvs_target=65 / dcvs_swap_opp=3 / anim_opp=3 / wakeOpp=5`，跨深睡 GPU Slumber `warm=2 cold=0 fail=0 (4.34 ms)`。
