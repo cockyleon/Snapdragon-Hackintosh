@@ -227,15 +227,18 @@ static inline bool isComboPort(const PanPortInfo &port)
            (port.pinAssign == 4u || port.pinAssign == 6u);
 }
 
-static inline bool desktopPort(const PanPortInfo &port)
+static inline bool desktopPort(const PanPortInfo &port, bool allowCombo = true)
 {
-    return isPureDpPort(port) || isComboPort(port);
+    return isPureDpPort(port) || (allowCombo && isComboPort(port));
 }
 
 struct DpConnectors {
     uint32_t words[kPortCount] = {};
     uint32_t selection = 0;
+    uint32_t allowCombo = 1u;
 
+    bool comboEnabled() const { return __atomic_load_n(&allowCombo, __ATOMIC_ACQUIRE) != 0u; }
+    bool desktop(const PanPortInfo &port) const { return desktopPort(port, comboEnabled()); }
     PanPortInfo info(uint32_t index) const {
         return unpackPort(__atomic_load_n(&words[index], __ATOMIC_ACQUIRE));
     }
@@ -245,21 +248,35 @@ struct DpConnectors {
         const uint32_t code = request();
         return code ? (code - 1u) / 2u : kPortCount;
     }
+    void setAllowCombo(bool enabled) {
+        const uint32_t next = enabled ? 1u : 0u;
+        const uint32_t prev = __atomic_exchange_n(&allowCombo, next, __ATOMIC_ACQ_REL);
+        if (prev == next) return;
+        const uint32_t current = candidate();
+        uint32_t chosen = current;
+        if (chosen >= kPortCount || !desktopPort(info(chosen), enabled)) {
+            for (chosen = 0; chosen < kPortCount && !desktopPort(info(chosen), enabled); ++chosen) {}
+        }
+        const uint32_t code = chosen < kPortCount ? 1u + 2u * chosen + info(chosen).orientation : 0u;
+        if (code == request()) return;
+        __atomic_store_n(&selection, ((changes() + 1u) << 8) | code, __ATOMIC_RELEASE);
+    }
     void update(uint32_t index, uint32_t word, bool restarting = false) {
         if (index >= kPortCount) return;
+        const bool combo = comboEnabled();
         const auto incoming = unpackPort(word);
         const auto active = info(index);
-        if (restarting && index == candidate() && desktopPort(active) && incoming.valid &&
+        if (restarting && index == candidate() && desktopPort(active, combo) && incoming.valid &&
             incoming.mux == 1 && incoming.svid == 0xff00 && incoming.orientation == active.orientation)
             return;
         const uint32_t previous = __atomic_exchange_n(&words[index], word, __ATOMIC_ACQ_REL);
         if (previous == word) return;
         const uint32_t current = candidate();
         if (current < kPortCount && index != current &&
-            (!desktopPort(incoming) || desktopPort(unpackPort(previous)))) return;
+            (!desktopPort(incoming, combo) || desktopPort(unpackPort(previous), combo))) return;
         uint32_t chosen = index;
-        if (!desktopPort(info(chosen))) {
-            for (chosen = 0; chosen < kPortCount && !desktopPort(info(chosen)); ++chosen) {}
+        if (!desktopPort(info(chosen), combo)) {
+            for (chosen = 0; chosen < kPortCount && !desktopPort(info(chosen), combo); ++chosen) {}
         }
         if (chosen == kPortCount && current == kPortCount) return;
         const uint32_t code = chosen < kPortCount ? 1u + 2u * chosen + info(chosen).orientation : 0u;
@@ -2079,12 +2096,17 @@ static inline void savePortRouting(const MmioOps &io, PortRouting &route, bool c
 static inline bool restorePortRouting(const MmioOps &io, PortRouting &route)
 {
     if (!route.saved) return true;
-    const uint32_t expectedMode = route.combo ? 3u : 2u;
-    if ((io.rd32(io.ctx, kQmpComPhyModeCtrl) & 3u) != expectedMode) return false;
+    const uint32_t curMode = io.rd32(io.ctx, kQmpComPhyModeCtrl) & 3u;
     if (route.combo) {
         /* Combo teardown: power down DP PHY and restore only the DP-owned TX half;
-         * never assert USB3 PHY reset (bits 2..3) or global SW_RESET while USB3 is active. */
+         * never assert USB3 PHY reset (bits 2..3) or global SW_RESET while USB3 is active.
+         * If hardware/PD already left Combo mode (e.g. dock hot-unplugged), still power down
+         * DP PHY and clear route.saved so future port switches never wedge. */
         io.wr32(io.ctx, kQmpDpPhyOff + kQmpDpPhyPdCtl, 0x02u);
+        if (curMode != 3u) {
+            route.saved = false;
+            return true;
+        }
         const uint32_t ovrd = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
         io.wr32(io.ctx, kQmpComResetOvrdCtrl, ovrd | 0x03u);
         (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
@@ -2103,6 +2125,7 @@ static inline bool restorePortRouting(const MmioOps &io, PortRouting &route)
         route.saved = (io.rd32(io.ctx, kQmpComPhyModeCtrl) & 3u) != targetMode;
         return !route.saved;
     }
+    if (curMode != 2u) return false;
     io.wr32(io.ctx, kQmpComResetOvrdCtrl, io.rd32(io.ctx, kQmpComResetOvrdCtrl) | 0x3fu);
     (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
     for (uint32_t lane = 0; lane < 2; ++lane) {
@@ -2516,9 +2539,10 @@ static inline int ctrlDiagLocked(Dp0State *st, const PanPortInfo &p0)
     return (dRc != 0 && d.gatedOff) ? dRc : 0;
 }
 
-static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly, bool restore = false)
+static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly,
+                                 bool restore = false, bool allowCombo = true)
 {
-    if (!readOnly && p0.valid && p0.mux >= 4u) {
+    if (!readOnly && p0.valid && (p0.mux >= 4u || (p0.mux == 3u && !restore && !desktopPort(p0, allowCombo)))) {
         snprintf(st->status, sizeof(st->status), "ps8830 err=usb4_busy");
         return EBUSY;
     }
@@ -2565,13 +2589,15 @@ static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readO
     }
 
     if (restore) {
-        if (p0.valid && (p0.mux == 1u || (p0.mux == 3u && !p0.hpd)))
+        if (!p0.valid || p0.mux == 0u)
+            ps8830Encode(0u, 0u, 0u, 0u, false, target);
+        else if (p0.mux == 1u || (p0.mux == 3u && !p0.hpd))
             ps8830Encode(p0.orientation, 1u, 0u, 0xFF00u, false, target);
         else
             memcpy(target, st->retimer, sizeof(target));
     } else {
         ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, target);
-        if (r0 == 0 && desktopPort(p0) && !st->retimerSaved) {
+        if (r0 == 0 && desktopPort(p0, allowCombo) && !st->retimerSaved) {
             memcpy(st->retimer, before, sizeof(before));
             st->retimerSaved = true;
         }
@@ -2603,7 +2629,7 @@ static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readO
     return (r0 != 0 || wrc != 0 || r1 != 0 || memcmp(after, target, sizeof(target)) != 0) ? EIO : 0;
 }
 
-static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
+static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port, bool allowCombo = true)
 {
     if (st->pipeActive) return EBUSY;
     st->auxReady = st->linkTrained = st->desktopPrepared = st->streamReady = false;
@@ -2640,7 +2666,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         }
     }
     if (st->retimerSaved) {
-        const int error = ctrlPs8830Impl(st, port, false, true);
+        const int error = ctrlPs8830Impl(st, port, false, true, allowCombo);
         if (error) return error;
         st->retimerSaved = false;
     }
@@ -2648,12 +2674,12 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
     return 0;
 }
 
-static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
+static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0, bool allowCombo = true)
 {
     st->auxReady = st->linkTrained = st->streamReady = st->desktopPrepared = false;
     st->edidLen = 0;
     st->edidSum = {};
-    if (!desktopPort(p0)) {
+    if (!desktopPort(p0, allowCombo)) {
         snprintf(st->status, sizeof(st->status), "ctrl=3 err=no_dp_hpd");
         return ENODEV;
     }
@@ -2732,7 +2758,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     const uint8_t orient   = p0.valid ? p0.orientation : 0u;
     const bool comboUsb3   = isComboPort(p0);
     const uint8_t txMask   = dpTxBlockMask(comboUsb3 ? 2u : 4u, orient == 1u, comboUsb3);
-    if (desktopPort(p0)) savePortRouting(pio, st->route, comboUsb3, txMask);
+    if (desktopPort(p0, allowCombo)) savePortRouting(pio, st->route, comboUsb3, txMask);
     (void)qmpComInitDp(pio, orient, comboUsb3);
     IODelay(50u);
     qmpPhy0InitDpAux(phy0);
@@ -2761,7 +2787,13 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
 
     uint8_t edid[128] = {};
     uint32_t edidIntr = 0u, edidFailPos = 0u;
-    const int edidRc = dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos);
+    int edidRc = dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos);
+    if (dpcdRc == 0 && edidRc != 0) {
+        uint8_t power = 1u;
+        dpcdW(dio, 0x600u, &power, 1u);
+        IOSleep(20);
+        edidRc = dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos);
+    }
     uint8_t edid1[128] = {};
     int edid1Rc = -1;
     if (edidRc == 0 && edid[126] != 0u)
@@ -2829,14 +2861,15 @@ static inline uint32_t branchOn(volatile uint8_t *cc, uint32_t cbcr)
 /* ctrl=4/5/6: QMP PHY0 DP PLL/TX at HBR2/HBR/RBR, DISP_CC DP0 link + pixel
  * clocks from the PHY, DP0 mainlink config and link training. Needs ctrl=3 to
  * have succeeded in this boot (COM in DP mode, AUX initialised, sink caps). */
-static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, uint16_t wantMbps)
+static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, uint16_t wantMbps,
+                                         bool allowCombo = true)
 {
     st->linkTrained = st->streamReady = st->desktopPrepared = false;
     if (!st->auxReady) {
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=need_ctrl3 (run ctrl=2 then ctrl=3 first)");
         return EINVAL;
     }
-    if (!desktopPort(p0)) {
+    if (!desktopPort(p0, allowCombo)) {
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=not_dp_alt p0=(v=%d,m=%u,pin=%u,svid=0x%x)",
                  p0.valid ? 1 : 0, p0.mux, p0.pinAssign, p0.svid);
         return EINVAL;
@@ -3275,8 +3308,9 @@ static inline int runCtrl(int cmd, const DpConnectors &connectors)
         st->generation = generation;
     }
     const auto p0 = connectors.info(st->portIndex);
+    const bool allowCombo = connectors.comboEnabled();
     const bool requiresDp = (cmd >= 2 && cmd <= 7) || (cmd >= 16 && cmd <= 18);
-    if (requiresDp && (candidate != st->portIndex || generation != st->generation || !desktopPort(p0))) {
+    if (requiresDp && (candidate != st->portIndex || generation != st->generation || !desktopPort(p0, allowCombo))) {
         snprintf(st->status, sizeof(st->status), "ctrl=%d err=port_changed port=%u", cmd, st->portIndex);
         rc = ENODEV;
     } else if (st->pipeActive && cmd != 20 && cmd != 10 && cmd != 11 && cmd != 12) {
@@ -3291,17 +3325,17 @@ static inline int runCtrl(int cmd, const DpConnectors &connectors)
     } else if (cmd == 1) {
         rc = ctrlDiagLocked(st, p0);
     } else if (cmd == 2) {
-        rc = ctrlPs8830Impl(st, p0, false);
+        rc = ctrlPs8830Impl(st, p0, false, false, allowCombo);
     } else if (cmd == 19) {
-        rc = releasePortLocked(st, p0);
+        rc = releasePortLocked(st, p0, allowCombo);
     } else if (cmd == 20) {
-        rc = ctrlPs8830Impl(st, p0, true);
+        rc = ctrlPs8830Impl(st, p0, true, false, allowCombo);
     } else if (cmd == 3) {
-        rc = ctrlDp0AuxEdidLocked(st, p0);
+        rc = ctrlDp0AuxEdidLocked(st, p0, allowCombo);
     } else if (cmd == 7 || cmd == 8 || (cmd >= 16 && cmd <= 18)) {
         rc = ctrlDp0TpgLocked(st, cmd != 8, cmd >= 16, cmd == 18 ? 144u : cmd == 17 ? 120u : 0u);
     } else if (cmd == 4 || cmd == 5 || cmd == 6) {
-        rc = ctrlDp0LinkTrainLocked(st, p0, cmd == 4 ? 5400u : (cmd == 5 ? 2700u : 1620u));
+        rc = ctrlDp0LinkTrainLocked(st, p0, cmd == 4 ? 5400u : (cmd == 5 ? 2700u : 1620u), allowCombo);
     } else {
         snprintf(st->status, sizeof(st->status), "ctrl=%d err=unsupported", cmd);
         rc = EINVAL;

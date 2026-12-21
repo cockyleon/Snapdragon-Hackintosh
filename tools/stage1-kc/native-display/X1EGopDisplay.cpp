@@ -5115,6 +5115,18 @@ static int x1eExtendSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysc
     }
     return error;
 }
+static int x1eDpComboSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = gX1EDpConnectors.comboEnabled() ? 1 : 0;
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (!error && req->newptr != USER_ADDR_NULL) {
+        if (value < 0 || value > 1) return EINVAL;
+        gX1EDpConnectors.setAllowCombo(value != 0);
+    }
+    return error;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_combo, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpComboSysctl, "I", "Allow 2-lane DP + USB3 Combo ports (mux=3, pin=4/6)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_extend, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EExtend, 0, x1eExtendSysctl, "I", "Use a separate IOMFB for compatible DP sinks (change while stopped)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -5746,10 +5758,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     PE_parse_boot_argn("x1e-dp-auto", &dpAuto, sizeof(dpAuto));
     if (dpAuto >= 1 && dpAuto <= 3)
         __atomic_store_n(&gX1EDp0Auto, dpAuto, __ATOMIC_RELEASE);
+    uint32_t dpCombo = 1u;
+    PE_parse_boot_argn("x1e-dp-combo", &dpCombo, sizeof(dpCombo));
+    gX1EDpConnectors.setAllowCombo(dpCombo != 0u);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_port);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_changes);
     sysctl_register_oid(&sysctl__debug_x1e_dp_clocks);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_auto);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_combo);
     sysctl_register_oid(&sysctl__debug_x1e_dp_extend);
     sysctl_register_oid(&sysctl__debug_x1e_dp_irq);
     sysctl_register_oid(&sysctl__debug_x1e_dp_rates);
@@ -10582,7 +10598,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
     if (st->lock) IOLockLock(st->lock);
     if (cmd == 13 && (gX1EDpConnectors.candidate() != st->portIndex ||
                       gX1EDpConnectors.changes() != st->generation ||
-                      !desktopPort(gX1EDpConnectors.info(st->portIndex)))) {
+                      !gX1EDpConnectors.desktop(gX1EDpConnectors.info(st->portIndex)))) {
         IOLockUnlock(st->lock);
         return ENODEV;
     }
@@ -10641,7 +10657,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         if ((opts & kMirOptWideBus) && st->mode.pclkKhz <= 300000u) {
             const uint32_t hsw = st->mode.hsyncEnd - st->mode.hsyncStart;
             const uint32_t hbp = (st->mode.htotal - st->mode.hsyncEnd) + (st->mode.hsyncStart - st->mode.hdisplay);
-            if ((st->mode.hdisplay & 1u) || (hsw & 1u) || (hbp & 1u)) opts &= ~kMirOptWideBus;
+            if ((st->mode.hdisplay & 1u) || (hsw & 1u) || (hbp & 1u) || (st->mode.pclkKhz & 1u)) opts &= ~kMirOptWideBus;
         }
         if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;

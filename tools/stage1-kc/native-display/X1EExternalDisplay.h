@@ -99,6 +99,13 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
         __atomic_store_n(&display->fExternalOnline, 0u, __ATOMIC_RELEASE);
         display->setExternalVsync(false);
         __atomic_store_n(&display->fExternalIrqBit, 0u, __ATOMIC_RELEASE);
+        display->fExternalWidth = 0u;
+        display->fExternalHeight = 0u;
+        display->fDpuScaledW = 0u;
+        display->fDpuScaledH = 0u;
+        display->fHwGlyphSrcW = 0u;
+        display->fHwGlyphSrcH = 0u;
+        display->fExternalEdid = {};
         display->fDpuPll = false;
         display->hotPlug_notify(0);
         display->setProperty("X1EExternalOnline", false);
@@ -116,6 +123,8 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     display->fExternalHeight = 0u;
     display->fDpuScaledW = 0u;
     display->fDpuScaledH = 0u;
+    display->fHwGlyphSrcW = 0u;
+    display->fHwGlyphSrcH = 0u;
     display->fExternalEdid = link->edidSum;
     const bool hasSize = link->edidLen >= 23u && link->edid[21] > 0u && link->edid[22] > 0u;
     const bool isCys = link->edidSum.valid && link->edidSum.product == 0xbc5au && !strcmp(link->edidSum.mfg, "CYS");
@@ -164,7 +173,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
                link->activeOptions == (kDesktopOptions | kMirOptDualFetch) &&
                gX1EDpConnectors.candidate() == link->portIndex &&
                gX1EDpConnectors.changes() == link->generation &&
-               desktopPort(gX1EDpConnectors.info(link->portIndex));
+               gX1EDpConnectors.desktop(gX1EDpConnectors.info(link->portIndex));
     };
     if (!connected() || fDpuIntfOff != link->hardware().intfBase()) {
         IOLockUnlock(link->lock);

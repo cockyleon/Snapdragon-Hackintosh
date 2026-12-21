@@ -1,7 +1,7 @@
 ---
 id: B02
 title: USB-C 扩展坞 HDMI 输出（2-lane DP + USB 3.0 Combo + 通用 1080p 扩展桌面）
-status: implemented_pending_kc
+status: built_pending_verify
 priority: P2
 env: macos -> linux -> macos
 needs_kc_rebuild: true
@@ -17,7 +17,7 @@ updated: 2026-12-21
 
 # B02：USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用扩展桌面）
 
-> **当前状态（2026-12-21）**：**代码改造与宿主 C++ UBSan 单元测试已全部完成并推送 `dev`**；待切至 Omarchy Linux 重链 `26C60` KC 并部署 ESP 后，回 macOS 实机验收 `1920×1080@60` 扩展桌面与同口 USB 3.0 并存。
+> **当前状态（2026-12-21）**：**已在 Omarchy Linux 补齐加固修复、通过 ASan+UBSan 全套单测，并重编校验 `26C60` KC（`587c0e363ef7a21f...`）**；待确认部署 `/boot` ESP 后切回 macOS 实机验收 `1920×1080@60`（实机 `DELL E2417H`）扩展桌面与同口 USB 3.0 并存。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
 
 ---
 
@@ -54,27 +54,31 @@ updated: 2026-12-21
    - 新增 `dpuExternalSizeValid(w, h, targetW, targetH)`（支持原生 1:1、2× HiDPI 及 ≤1% 比例容差如 `1366×768`），通用化 `dpuExternalGeometry()` 与 `dpuDirectFlip()`；
    - `dp0MirrorCtl()` 与 `externalLinkGated()` 放开任意 `modeFitsDpuLimits()` 外屏进入扩展桌面，热插拔时动态刷新外屏 `fPanelWidth/fPanelHeight/fVideo`、真实 EDID 厂商/型号/物理尺寸/唯一序列号与点距（仍完整保留 `CYS 0xbc5a` 既有一致性）。
 
+5. **Linux 侧复审与加固项（2026-12-21 对照本机 Linux 7.3.6 `phy-qcom-qmp-combo.ko` 与实机 `DELL E2417H` EDID 补齐）**：
+   - 新增 `x1e-dp-combo` 启动参数与 `debug.x1e_dp_combo` 实时开关（默认 `1`，置 `0` 立即关闭 2-lane Combo 并释放端口）；
+   - 修复 `restorePortRouting()` 在扩展坞整坞热拔出（PD 已提前切离 `PHY_MODE=3`）时原路径返回 `false` 导致 `st->route.saved` 永久卡住无法切口的问题（改为关闭 DP PHY `0x02` 并清 `route.saved`）；
+   - `ctrlDp0AuxEdidLocked()` 增加 EDID 首次读取失败时写 `DPCD 0x600=1`（D0）唤醒再重试一次，兼容休眠在 D3 的 DP-to-HDMI 桥芯片；`ctrlPs8830Impl()` 在 `!p0.valid || p0.mux == 0` 恢复时清零为 `00.00.00`；
+   - `X1EExternalDisplay.h` 在拔出与热插拔时同步复位 `fExternalWidth/Height`、`fDpuScaledW/H` 与 `fHwGlyphSrcW/H`（防止换屏后硬件光标缩放缓存残留）；`X1EGopDisplay.cpp` 为 `wideBus` 补齐奇数 `pclkKhz` 守卫。
+
 ---
 
 ## 4. 验证记录
 
-### 4.1 macOS 侧宿主单测（2026-12-21 实测 PASS）
-```bash
-cd tools/stage1-kc/native-display
-clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-omit-frame-pointer test_typec_dp.cpp -o /tmp/test_typec_dp && /tmp/test_typec_dp
-clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-omit-frame-pointer test_dp0d.c -o /tmp/test_dp0d && /tmp/test_dp0d
-```
-- `test_typec_dp: ALL_PASSED`（新增覆盖：Combo PAN 选口与 HPD 拔出、USB3 运行态 `qmpComInitDp` 不碰 `0x0C`/`SW_RESET`、正反插 2-lane Combo `TXA/TXB` 逐字节隔离与拆链恢复、`12× I2C_DEFER` HDMI DDC 容错、`1080p/1440p/4K→1080p` 选模、`1920×1080` 原生与 `3840×2160` HiDPI 扩展桌面几何）
-- `test_dp0d: ALL_PASSED`
+### 4.1 宿主单测与 Linux 26C60 KC 重编校验（2026-12-21 实测 PASS）
+- **macOS 侧 UBSan 单测**：`test_typec_dp` 与 `test_dp0d` 全绿；
+- **Linux 侧 ASan+UBSan 单测**（`-std=c++17/-std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined`）：
+  - `test_typec_dp: ALL_PASSED`（含 `setAllowCombo` 开关切换、热拔出 `curMode != 3` 恢复、以及本机实采 `DELL E2417H` `1920×1080@60` EDID 选模验证）；
+  - `test_dp0d: ALL_PASSED`。
+- **Linux 侧 `26C60` KC 重编与离线校验（2026-12-21 实测 PASS）**：
+  - `KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` 编出 `build/efi/kc-x1e.macho`（`86 MiB`，SHA-256 `587c0e363ef7a21f2cf5e1655fc9d57e73734816c8cd06bf68e62f9d19fe066a`）；
+  - `build/efi/kc-x1e.macho.adt` SHA-256：`d3d5765fef2fa608bab8ae4c4f3881d7a530ad82b420ded14f9ec0c2a685820d`；保留合并版 4-module `kc-x1e.macho.trustcache`（`d752344c...`）；
+  - `python3 tools/stage1-kernel/verify_stage1.py --adt build/efi/kc-x1e.macho.adt` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；
+  - `python3 tools/check-bootargs-len.py config/unixnu.toml` -> `OK: unixnu.toml: 1 entries checked, max 370/1023 bytes`。
 
-### 4.2 待执行：Linux 重编 KC + macOS 实机验收
-1. **切至 Omarchy Linux**：
+### 4.2 待执行：确认部署 `/boot` ESP + macOS 实机验收
+1. **确认后在 Omarchy Linux 部署 ESP**：
    ```bash
-   cd ~/Snapdragon-Hackintosh
-   git pull origin dev
-   KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
-   python3 tools/stage1-kernel/verify_stage1.py
-   sudo bash tools/deploy-esp.sh --esp /boot
+   sudo bash ~/Snapdragon-Hackintosh/tools/deploy-esp.sh --esp /boot
    ```
 2. **切回 macOS 实机核对**：
    ```bash
