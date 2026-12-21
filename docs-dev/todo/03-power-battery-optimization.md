@@ -182,9 +182,9 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
   - **宿主单测（`实测` PASS）**：`test_vpu33_hfi_host.c`（`-Wall -Wextra -Werror -fsanitize=undefined`）全绿。
 - [ ] **L2-4 `CDSP / NPU` 空闲降频/自动挂起与睡眠门控**：
   - 依赖 `L1-2` 的实测瓦数决定优先级；若实测贡献 `>= 0.3 W`，在 `X1ECdspService` / `x1e-npud` 实现空闲撤销 `hmx` / 高频投票或按需拉起。
-- [ ] **L2-5 空闲 USB 控制器动态降轮询 / GDSC 门控**：
-  - 现状：3 个空载 xHCI 控制器每 `50 ms` 唤醒一次且 10 路 USB GDSC 亮屏常电；
-  - 方案：检查 `debug.x1e_usb_idle_backoff` 上限是否可放大至 `200–500 ms`（依赖中断唤醒接入事件而非短周期轮询），并评估无设备连接端口的运行时 PHY/GDSC 省电（需确保 Type-C 热插拔/PD/DP Alt-Mode 零回归）。
+- [ ] **L2-5 空闲 USB 控制器动态降轮询 / GDSC 门控 & ALS 10 Hz 上报节流**：
+  - **ALS 上报节流（已随原彩校准一并合入 `dev`，待 Linux `KC_ONLY=1` 编入）**：[X1ESensors.h](../../tools/stage1-kc/native-display/X1ESensors.h) `shouldDeliverAlsSample()` 将 `tcs3408` 稳态 `10 Hz` HID 投递压降至 `0.5 Hz`（突变仍 `100 ms` 即时响应，削减 `95%` `corebrightnessd` 唤醒，详见 [cpu-thermal-ec-power.md](../done/cpu-thermal-ec-power.md) §3）；
+  - **USB 待推进**：现状 3 个空载 xHCI 控制器每 `50 ms` 唤醒一次且 10 路 USB GDSC 亮屏常电；后续评估放大 `debug.x1e_usb_idle_backoff` 至 `200–500 ms` 与空口 PHY/GDSC 省电（确保 Type-C 热插拔/PD/DP Alt-Mode 零回归）。
 
 ---
 

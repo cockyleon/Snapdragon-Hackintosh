@@ -550,6 +550,39 @@ static void testSensorsTcs3701EndToEnd()
     assert(strstr(sbuf, "alsEv=1 colEv=2") != nullptr);
     assert(strstr(sbuf, "v=[125.50,2400.00") != nullptr);
     assert(strstr(sbuf, "cname=\"TCS3701 Color\"") != nullptr);
+
+    // 8. True Tone chromaticity calibration (daylight locus + low-lux D65) and delivery throttle
+    {
+        // Daylight locus exact at D65 (3127 -> 3291)
+        const uint16_t yD65 = x1e_sns::daylightLocusY10k(3127u);
+        assert(yD65 >= 3288u && yD65 <= 3294u);
+
+        // Dim-room TCS3408 magenta sample (13.10 lux, 6668K, xy=0.3092,0.3198) -> exact neutral D65
+        uint16_t cK = 0, cX = 0, cY = 0;
+        x1e_sns::calibrateAlsColor(1310u, 6668u, 3092u, 3198u, cK, cX, cY);
+        assert(cX == 3127u && cY == 3290u && cK == 6500u);
+
+        // Bright office sample (300 lux, xy=0.3420,0.3497 with -59 magenta bias) -> clamped to y_D - 25
+        x1e_sns::calibrateAlsColor(30000u, 5100u, 3420u, 3497u, cK, cX, cY);
+        const uint16_t yD3420 = x1e_sns::daylightLocusY10k(3420u);
+        assert(cX == 3420u && cY == static_cast<uint16_t>(yD3420 - 25u));
+        assert(cK >= 5000u && cK <= 5300u);
+
+        // Mid-lux transition (37.50 lux = 50% blend between D65 and calibrated warm office)
+        uint16_t mK = 0, mX = 0, mY = 0;
+        x1e_sns::calibrateAlsColor(3750u, 5100u, 3420u, 3497u, mK, mX, mY);
+        assert(mX > 3127u && mX < 3420u);
+        assert(mY > 3290u && mY < cY);
+
+        // Throttle: first sample always delivers; steady-state suppresses <2000ms; big lux jump delivers at 100ms
+        assert(x1e_sns::shouldDeliverAlsSample(1000u, 0u, false, 1300u, 0u, 3127u, 0u, 3290u, 0u));
+        assert(!x1e_sns::shouldDeliverAlsSample(1100u, 1000u, true, 1320u, 1300u, 3127u, 3127u, 3290u, 3290u));
+        assert(!x1e_sns::shouldDeliverAlsSample(2900u, 1000u, true, 1320u, 1300u, 3127u, 3127u, 3290u, 3290u));
+        assert(x1e_sns::shouldDeliverAlsSample(3000u, 1000u, true, 1320u, 1300u, 3127u, 3127u, 3290u, 3290u));
+        assert(x1e_sns::shouldDeliverAlsSample(1100u, 1000u, true, 30000u, 1300u, 3420u, 3127u, 3531u, 3290u));
+        assert(!x1e_sns::shouldDeliverAlsSample(1400u, 1000u, true, 1500u, 1300u, 3127u, 3127u, 3290u, 3290u));
+        assert(x1e_sns::shouldDeliverAlsSample(1500u, 1000u, true, 1500u, 1300u, 3127u, 3127u, 3290u, 3290u));
+    }
 }
 
 } // namespace

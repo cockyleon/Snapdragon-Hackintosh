@@ -4355,8 +4355,14 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sns_status, CTLTYPE_STRING | CTLFLAG_RD 
 static X1EAmbientLightDevice *gX1EAlsDev = nullptr;
 static IOLock *gX1EAlsPendLock = nullptr;
 static thread_call_t gX1EAlsDeliverCall = nullptr;
+static volatile int gX1EAlsCalEnable = 1; // 1=CIE Daylight locus + low-lux D65 calibration + throttle (0=raw)
 static struct {
     bool pending;
+    bool hasSent;
+    uint64_t lastSentMs;
+    uint32_t lastSentLuxCentis;
+    uint16_t lastSentChromX;
+    uint16_t lastSentChromY;
     uint32_t luxCentis;
     uint16_t cctKelvin;
     uint16_t chromX10k;
@@ -4394,14 +4400,43 @@ static void x1eSnsAlsSampleCb(void *ctx, uint32_t luxCentis, uint16_t cctKelvin,
     }
     if (!gX1EAlsDev || !gX1EAlsPendLock || !gX1EAlsDeliverCall)
         return;
+
+    uint16_t outCct = cctKelvin;
+    uint16_t outX = chromX10k;
+    uint16_t outY = chromY10k;
+    const bool calOn = (__atomic_load_n(&gX1EAlsCalEnable, __ATOMIC_ACQUIRE) != 0);
+    if (calOn) {
+        x1e_sns::calibrateAlsColor(luxCentis, cctKelvin, chromX10k, chromY10k, outCct, outX, outY);
+    }
+
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t nowMs = nowNs / 1000000ULL;
+
+    bool shouldSend = true;
     IOLockLock(gX1EAlsPendLock);
-    gX1EAlsPending.luxCentis = luxCentis;
-    gX1EAlsPending.cctKelvin = cctKelvin;
-    gX1EAlsPending.chromX10k = chromX10k;
-    gX1EAlsPending.chromY10k = chromY10k;
-    gX1EAlsPending.pending = true;
+    if (calOn) {
+        shouldSend = x1e_sns::shouldDeliverAlsSample(
+            nowMs, gX1EAlsPending.lastSentMs, gX1EAlsPending.hasSent,
+            luxCentis, gX1EAlsPending.lastSentLuxCentis,
+            outX, gX1EAlsPending.lastSentChromX,
+            outY, gX1EAlsPending.lastSentChromY);
+    }
+    if (shouldSend) {
+        gX1EAlsPending.luxCentis = luxCentis;
+        gX1EAlsPending.cctKelvin = outCct;
+        gX1EAlsPending.chromX10k = outX;
+        gX1EAlsPending.chromY10k = outY;
+        gX1EAlsPending.lastSentMs = nowMs;
+        gX1EAlsPending.lastSentLuxCentis = luxCentis;
+        gX1EAlsPending.lastSentChromX = outX;
+        gX1EAlsPending.lastSentChromY = outY;
+        gX1EAlsPending.hasSent = true;
+        gX1EAlsPending.pending = true;
+    }
     IOLockUnlock(gX1EAlsPendLock);
-    thread_call_enter(gX1EAlsDeliverCall);
+    if (shouldSend)
+        thread_call_enter(gX1EAlsDeliverCall);
 }
 
 static void x1eAlsPublishStart()
@@ -4446,6 +4481,25 @@ static int x1eAlsAutoSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             nullptr, 0, x1eAlsAutoSysctl, "I",
             "X1E auto-start FastRPC sensor_pd + QMI_SNS ALS/Color on ADSP up (0=off, 1=on)");
+
+static int x1eAlsCalSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1EAlsCalEnable, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gX1EAlsCalEnable, val, __ATOMIC_RELEASE);
+    if (gX1EAlsPendLock) {
+        IOLockLock(gX1EAlsPendLock);
+        gX1EAlsPending.hasSent = false; // force immediate re-delivery on mode toggle
+        IOLockUnlock(gX1EAlsPendLock);
+    }
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_cal, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAlsCalSysctl, "I",
+            "X1E True Tone ALS Daylight-locus + low-lux D65 calibration & throttle (0=raw, 1=on)");
 
 static int x1eAlsStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -5653,6 +5707,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_als_status);
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
     sysctl_register_oid(&sysctl__debug_x1e_als_auto);
+    sysctl_register_oid(&sysctl__debug_x1e_als_cal);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
     sysctl_register_oid(&sysctl__debug_x1e_audio_sleep_mode);

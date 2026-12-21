@@ -25,6 +25,13 @@
   - 针对 `qcadsp8380.mbn` `sns_secure_file_service_init` 仅扫前 10 行查找 `output=` 的限制，将 `file=output=/config=/input=` 置顶至第 1–3 行并在 VFS 自动兜底拦截旧配置；
   - 默认 `x1e-als-auto=1` 开机自动拉起。
 - **实测结论**：开机零手动 `sysctl` 即可 `calls=3210 ok=656 wr=533 ram=294 err=0`，`ams AG tcs3408` 上线并驱动 `CoreBrightness → X1EBacklight` 实时自动调光。
+- **2026-12-21 原彩色温偏紫/暗光飘移排查与校准修复（`实测` 定位 + 源码与 UBSan 单测已合入 `dev`，待 Linux `KC_ONLY=1` 编入 KC 实机复测）**：
+  - **现象与根因（`实测`）**：开启「原彩显示（True Tone）」时，`tcs3408` 在暗光（`< 20 lux`，实测 `13.1 lux`）固定上报偏品红坐标 `xy=(0.3092, 0.3198)`（`y` 低于 D65 黑体/日光轨迹 `-0.0092`），导致 `CoreBrightness` 下发 DPU PCC 矩阵 `R=0.990 / G=0.988 / B=0.998`（绿低蓝高、屏幕偏冷偏紫）；同时室内光照在 `13 <-> 340 lux` 间切换时 True Tone 触发 `5–60 s` 长渐变（且关闭自动亮度不会关闭原彩），表现为色温来回漂移；关闭原彩显示后屏幕白点立即恢复正常（`实测` 确认）。此外 `tcs3408` 原始流以 `10 Hz` 高频上报，持续唤醒 `corebrightnessd`。
+  - **已合入修复**（[X1ESensors.h](../../tools/stage1-kc/native-display/X1ESensors.h) + [X1EGopDisplay.cpp](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp) + [test_fastrpc_sensors.cpp](../../tools/stage1-kc/native-display/test_fastrpc_sensors.cpp)）：
+    1. **`calibrateAlsColor()` 日光轨迹投影 + 低照度平滑回 D65**：纯整数 CIE 日光轨迹 `daylightLocusY10k()` 将 `y` 钳制在 `y_D(x) ± 0.0025` 内（消除 `tcs3408` 偏品红偏移）、`x` 限制在 `[0.3050, 0.4450]`（`~2900–7000 K`）；照度 `<= 15 lux` 直接回标准 D65 `(0.3127, 0.3290) / 6500 K`，`15–60 lux` 线性平滑过渡，彻底杜绝暗光发紫与剧烈飘移；
+    2. **`shouldDeliverAlsSample()` 智能节流**：稳态 `2000 ms`（`0.5 Hz`，砍掉 `95%` 无效 `corebrightnessd` 唤醒）、中等变化 `500 ms`、照度突变 `>= 20%` 仍 `100 ms` 即时响应；
+    3. **免 `sudo` 热切开关**：新增 `debug.x1e_als_cal`（默认 `1=校准+节流`，写 `0` 可退回原始透传对比）；原始未校准值仍保留在 `debug.x1e_sns_status` 供排查。
+  - **宿主单测（`实测` PASS）**：`test_fastrpc_sensors.cpp`（`-Wall -Wextra -Werror -fsanitize=undefined`）新增暗光归 D65、强光日光轨迹钳制、中照度渐变与节流全绿 PASS。
 
 ---
 

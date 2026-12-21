@@ -160,6 +160,103 @@ static inline uint16_t chromXyToCctKelvin(uint16_t x10k, uint16_t y10k)
     return static_cast<uint16_t>(cct);
 }
 
+// Pure-integer CIE 1931 Daylight locus y_D(x) in 1e-4 units:
+//   y_D(x) = -3.000 * x^2 + 2.870 * x - 0.275
+// Exact at D65 (x=3127 -> y_D=3291 vs 3290) and tracks natural white across 2700..9000 K.
+static inline uint16_t daylightLocusY10k(uint16_t x10k)
+{
+    const int64_t x = static_cast<int64_t>(x10k);
+    const int64_t y = (-3LL * x * x + 5000LL) / 10000LL + (287LL * x + 50LL) / 100LL - 2750LL;
+    if (y < 2000LL) return 2000u;
+    if (y > 5000LL) return 5000u;
+    return static_cast<uint16_t>(y);
+}
+
+// Calibrate raw TCS3408/TCS3701 color sensor output before feeding macOS CoreBrightness True Tone:
+//   1. Clamp chromaticity x to natural ambient range [3050..4450] (~2900..7000 K).
+//   2. Clamp y within +/-0.0025 (+/-25) of CIE Daylight locus y_D(x), removing TCS3408's
+//      low-y magenta/purple tint bias (e.g. raw xy=(0.3092, 0.3198) sits -0.0092 below D65).
+//   3. Smoothly attenuate toward neutral D65 (3127, 3290) at low lux:
+//        <= 15.00 lux -> exact D65 (eliminates low-SNR dim-room color drift),
+//        15..60 lux   -> linear blend from D65 to calibrated ambient,
+//        >= 60.00 lux -> full calibrated ambient on the Daylight locus.
+//   4. Recompute consistent CCT from calibrated (x, y).
+static inline void calibrateAlsColor(uint32_t luxCentis,
+                                     uint16_t rawCctK, uint16_t rawX10k, uint16_t rawY10k,
+                                     uint16_t &outCctK, uint16_t &outX10k, uint16_t &outY10k)
+{
+    (void)rawCctK;
+    static constexpr uint16_t kD65X = 3127u;
+    static constexpr uint16_t kD65Y = 3290u;
+    static constexpr uint16_t kD65Cct = 6500u;
+    static constexpr uint32_t kLowLuxCentis  = 1500u; // 15.00 lux
+    static constexpr uint32_t kFullLuxCentis = 6000u; // 60.00 lux
+
+    if (luxCentis <= kLowLuxCentis || rawX10k < 1000u || rawX10k > 8000u ||
+        rawY10k < 1000u || rawY10k > 8000u) {
+        outX10k = kD65X;
+        outY10k = kD65Y;
+        outCctK = kD65Cct;
+        return;
+    }
+
+    uint16_t cx = rawX10k;
+    if (cx < 3050u) cx = 3050u;
+    if (cx > 4450u) cx = 4450u;
+
+    const uint16_t yD = daylightLocusY10k(cx);
+    const uint16_t yLo = (yD > 25u) ? static_cast<uint16_t>(yD - 25u) : 0u;
+    const uint16_t yHi = static_cast<uint16_t>(yD + 25u);
+    uint16_t cy = rawY10k;
+    if (cy < yLo) cy = yLo;
+    if (cy > yHi) cy = yHi;
+
+    if (luxCentis < kFullLuxCentis) {
+        const uint32_t span = kFullLuxCentis - kLowLuxCentis;
+        const uint32_t w = luxCentis - kLowLuxCentis;
+        const int64_t bx = static_cast<int64_t>(kD65X) +
+            ((static_cast<int64_t>(cx) - static_cast<int64_t>(kD65X)) * static_cast<int64_t>(w)) /
+            static_cast<int64_t>(span);
+        const int64_t by = static_cast<int64_t>(kD65Y) +
+            ((static_cast<int64_t>(cy) - static_cast<int64_t>(kD65Y)) * static_cast<int64_t>(w)) /
+            static_cast<int64_t>(span);
+        cx = static_cast<uint16_t>(bx);
+        cy = static_cast<uint16_t>(by);
+    }
+
+    outX10k = cx;
+    outY10k = cy;
+    outCctK = chromXyToCctKelvin(cx, cy);
+}
+
+// Throttle steady-state 10 Hz TCS3408 indications before HID delivery to cut corebrightnessd wakeups:
+//   - Large lux jump (>= 20% and >= 5.00 lux): deliver immediately (>= 100 ms spacing).
+//   - Moderate change (>= 5% / >= 1.00 lux or |dx|>=15 or |dy|>=15): deliver at >= 500 ms.
+//   - Steady state: heartbeat at >= 2000 ms (cuts steady wakeups by 95%).
+static inline bool shouldDeliverAlsSample(uint64_t nowMs, uint64_t lastSentMs, bool hasSent,
+                                          uint32_t luxC, uint32_t prevLuxC,
+                                          uint16_t cx, uint16_t prevCx,
+                                          uint16_t cy, uint16_t prevCy)
+{
+    if (!hasSent || nowMs < lastSentMs)
+        return true;
+    const uint64_t dt = nowMs - lastSentMs;
+    const uint32_t dLux = (luxC >= prevLuxC) ? (luxC - prevLuxC) : (prevLuxC - luxC);
+    const uint32_t dx = (cx >= prevCx) ? (cx - prevCx) : (prevCx - cx);
+    const uint32_t dy = (cy >= prevCy) ? (cy - prevCy) : (prevCy - cy);
+
+    const bool bigLux = (dLux >= 500u) && (prevLuxC == 0u || dLux * 5u >= prevLuxC);
+    if (bigLux)
+        return dt >= 100u;
+
+    const bool modChange = (dLux >= 100u && (prevLuxC == 0u || dLux * 20u >= prevLuxC)) ||
+                           (dx >= 15u) || (dy >= 15u);
+    if (modChange)
+        return dt >= 500u;
+
+    return dt >= 2000u;
+}
+
 static inline uint32_t pbPutVarint(uint8_t *out, uint32_t pos, uint32_t cap, uint64_t v)
 {
     while (pos < cap) {
