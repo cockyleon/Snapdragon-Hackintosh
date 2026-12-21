@@ -1,7 +1,7 @@
 # Snapdragon-Hackintosh (`dev`) 任务看板与多 Agent 协作入口
 
-> **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `27.3.0` / KC `3fd40792`）  
-> **当前分支**：`cockyleon/Snapdragon-Hackintosh` `dev`（已合并 `exp/deep-sleep-pr29`，固化 `x1e-sleep=1 x1e-gpu-slumber=1`，`unixnu.toml` `405/1023 B`）  
+> **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `27.3.0` / KC `d9822857`）  
+> **当前分支**：`cockyleon/Snapdragon-Hackintosh` `dev`（已固化 `x1e-sleep=1 x1e-gpu-slumber=1`、恢复 CPUIdle/OSI 与均衡 GPU DCVS，`unixnu.toml` `370/1023 B`）  
 > **上游参考**：`sqlsec/Snapdragon-Hackintosh` `main`（已合入至 `f3b09b6` 精选 + 社区 PR #26 / #29 / #30 全量闭环）  
 > **最后更新**：2026-12-21
 
@@ -30,7 +30,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | 🔧 待 Linux `KC_ONLY=1` 重编 Wi-Fi `event 55` 修复 | `168470ce` 实机验收：**A1(`platform-name`)/A2(`IORTC`)/A4(FastRPC)/AWDL/GPU 基线全绿**（零 Siri 崩溃）；定位并修复 A3 角色匹配提前至 `4.4 s` 触发 `x1e_a80211_driver_available()` 毒化 `gDriverAvailablePosted` 致 `airportd` 报 `DriverUnavailable(37)` 不自动连网回归，已落盘 `X1EApple80211.cpp` 待 Linux 重编 KC 复测 | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
+| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | 🔧 `d9822857` KC 已重编（合入 Wi-Fi `event 55` 与省电修复）待复测 | `168470ce` 实机验收：**A1(`platform-name`)/A2(`IORTC`)/A4(FastRPC)/AWDL/GPU 基线全绿**（零 Siri 崩溃）；已将 `f9de0ea` Wi-Fi `event 55` 修复（消除 `DriverUnavailable(37)`）与 `B06 §4` 省电修复（`unixnu.toml` 恢复 CPUIdle/OSI + GPU 默认均衡 DCVS）一并重编进 `26C60` KC (`d9822857`)，待进 macOS 复测冷启秒连与续航 | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---
@@ -39,7 +39,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 暂缓原因 | 任务文档 |
 | :---: | :--- | :--- | :--- | :--- |
-| **P3** | `B06` | 深度睡眠功耗继续下探（`VPU33`/`CDSP`/`USB` 睡眠门控与 `CXSD`/`AOSD` 探索） | 当前 `T06` 已达成 `99.89%` APSS 断电与 `0.203 s` 秒醒；待补测无虚电 1–2 h 稳态功耗基线后，再按需依次推进 `VPU33`/`CDSP`/`USB` 门控（压至 `~0.5–0.6 W`）与 `CXSD`/`AOSD` 探索（冲刺 `~0.3–0.4 W`） | [06-deep-sleep-subwatt-and-aosd.md](backlog/06-deep-sleep-subwatt-and-aosd.md) |
+| **P3** | `B06` | 深度睡眠功耗继续下探（`VPU33`/`CDSP`/`USB` 睡眠门控与 `CXSD`/`AOSD` 探索） | 亮屏耗电三大元凶已全部落盘修复（动态壁纸 VPU33 旁路已实机验收 `-20.5 °C`、`unixnu.toml` CPUIdle/OSI 与 GPU 默认均衡 DCVS 已编入 `d9822857` KC 待复测）；深睡待补测无虚电 1–2 h 稳态基线后依次推进 `VPU33`/`CDSP`/`USB` 门控与 `CXSD`/`AOSD` | [06-deep-sleep-subwatt-and-aosd.md](backlog/06-deep-sleep-subwatt-and-aosd.md) |
 | **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游处于实验性独立构建（已通三口冷启/CL0/XDomain/雷电网桥 3.189 Gbps），代码尚未合入公开仓库或日用 KC，待开源后第一时间评估 | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
 | **P3** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo） | 需防重置同口活动 USB 3.0；日常可用纯 C-to-HDMI/DP（`mux=2`）绕过 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |

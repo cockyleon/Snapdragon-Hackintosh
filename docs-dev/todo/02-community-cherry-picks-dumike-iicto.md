@@ -1,7 +1,7 @@
 ---
 id: T02
 title: 社区精选借鉴（dumike/yoga-83ed-macos-handoff + iicto/X1EAudio-MicNS & X1EControlBar）
-status: verified-with-wifi-fix-pending-kc-rebuild
+status: deployed-pending-macos-verify
 priority: P2
 env: macos + linux
 needs_kc_rebuild: true
@@ -14,6 +14,8 @@ files_touched:
   - tools/stage1-kc/native-wifi/X1EApple80211.cpp
   - tools/stage1-kc/native-display/X1EFastRpcStd.h
   - tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+  - tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+  - config/unixnu.toml
 updated: 2026-12-21
 ---
 
@@ -143,5 +145,18 @@ updated: 2026-12-21
      1. 新增 `gClientSeen`（首次进入 `handle()` 置位）：`x1e_a80211_driver_available()` 在 `gClientSeen == false`（开机 `t = 4.4 s` 早于 `airportd`）时不再提前置位 `gDriverAvailablePosted`，避免毒化后续 `kCardCaps` 补发；
      2. 新增 `gDriverAvailableOnPowerOn`（`power set 0` 清零）：`case kPower` 打开射频（`on == true`，含幂等 `already on` 分支，此时 `airportd` 已 100% 完成 `interfaceAdded` 与 `keventMonitor` 注册）与 `x1e_a80211_post_wake()` 均确保随 `kEvPowerChanged` 一并发送 `kEvDriverAvailable`（`event 55`），同时覆盖冷启、`airportd` 重启与深睡唤醒三条路径。
    - **下一步（切 Linux 跑 `KC_ONLY=1` 一趟闭环）**：
-     - `KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh && python3 tools/stage1-kernel/verify_stage1.py && sudo bash tools/deploy-esp.sh --esp /boot`；
+     - `X1E_KC_PROFILE=26C60 KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh && python3 tools/stage1-kernel/verify_stage1.py --macho build/xnu-x1e/26C60/efi/kernel-x1e.macho --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt && sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60`；
      - 回 macOS 复测冷启 Wi-Fi 秒级自动连网（确认 `airportd` 零 `DriverUnavailable`、`debug.x1e_wifi_a80211_log` 在 `31.x s` 出现 `event 55`）及一次短深睡唤醒自动重连，全绿后即可将 A1–A4 与 GPU 快速自愈汇入 `docs-dev/done/`。
+
+### 5.4 Linux 侧同步 + Wi-Fi `event 55` 与亮屏省电修复重编（2026-12-21，`实测` 离线校验 PASS，待部署复测）
+1. **同步 macOS 提交**：快进同步 `f9de0ea`（`X1EApple80211.cpp` `event 55` 修复）与 `7363ba0`/`33db468`（`x1e-vt-encoderd` 动态壁纸 VPU33 旁路与省电验收）至 Linux `dev`。
+2. **随同合入 `B06 §4` 两项亮屏省电修复**：
+   - `config/unixnu.toml`：移除排查期残留的 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，恢复默认 `osi=1 + cpuidle level=1`（同时解锁 macOS 侧免重启热测 `sysctl -w machdep.x1e_cpuidle_level=2`），`args` 缩至 **`370 / 1023 B`**；
+   - `tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp`：调整默认 GPU DCVS 档位为 `compute_boost=0`（原 `11`）、`dcvs_target=65`（原 `35`）、`dcvs_swap_opp=3`（原 `5`）、`anim_opp=3`（原 `7`，4 档阶梯仍随负载自动拉升至 `800/1000/1250 MHz` 且轻载不锁 `BW 7/8`）、`wakeOpp=5`（原 `7`），全部保留 boot-arg 与 `sysctl`/`X1EControlBar` 覆盖能力。
+3. **重编产物与离线校验（`X1E_KC_PROFILE=26C60`，全绿）**：
+   - `kc-x1e.macho`：`85.22 MiB`（`108` entries、`438,404` chained pointers、`444` 非重叠段、`94` Apple kext UUID 匹配，`kern.uuid=e8697a6e-f0db-3b5b-8404-59e58bfa82b4`），SHA-256 `d9822857ed05996bf4f34c1ea62fe678cf3a1fcf484f2bf293d340236cb682ae`；
+   - `kc-x1e.macho.adt`：`20,552 B`，SHA-256 `e225ec711be651b738b5b89c267568d0cd08290303a05c1185ede81de79e7c2a`；
+   - `kc-x1e.macho.gpuaddon`：SHA-256 `b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+   - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+   - 二进制特征串全命中（含新增 `a80211: post_wake link_down + driver_available + power_changed posted` 及全部 A1–A4 / GPU 快速自愈特征串）；
+   - 离线与宿主回归全绿：`verify_stage1.py`、`verify_26c60.py`、`check-bootargs-len.py`（`370/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_gpu_dcvs` / `test_gpu_slumber` / `test_sleep_board_power`。
