@@ -31,9 +31,9 @@
 - **稳定性与真实负载**：
   - 直连 15 s 空闲（`--idle-only`）`rc=0`；直连 `SIGKILL`（`--kill-only`）`2048.49 ms` 干净回收，无 `?E+` 或 `X1ECdspUserClient` 泄漏；Method 8 短缓冲 3/3 返回 `-3` 不崩会话；
   - 全局 `com.x1e.aned` 实况文本 6/6 逐字节一致（热态 `1.05–1.36 s`）；正式 Metal 插件 24 层同步/异步 NPU 分流 `1.69×–1.72×`（`cos=1.000000`、`8/8 errors=0`）。
-- **2026-12-21 `x1e-aned` `DualProbe` `einsum` 90 °C 烧核死循环根治（`实测` 定位 + 源码编译签名 PASS，待热部署）**：
+- **2026-12-21 `x1e-aned` `DualProbe` `einsum` 90 °C 烧核死循环根治（✅ 已热部署实机验收 PASS）**：
   - **根因（`实测`）**：插电后 `mediaanalysisd` 发起 `4,137` 次 ANE 推理，遇到含 `einsum` 算子的模型（`key=x1e_baa23295a6e85dcd`）时，NPU 已成功执行（`npuOk=1`），但 `X1EAneCpuRef.hpp` 缺 `einsum` 算子报 `cpu ref: unsupported MIL op einsum`，导致 `DualProbe` 既无法晋升 `NpuOnly` 又丢弃结果触发无限重试，单核 `3.42 GHz` 满载 `14m19s` 将 SoC 推上 `90 °C`；
   - **两层根治修复**（[X1EAneCpuRef.hpp](../../tools/cdsp-npu/ane_bridge/X1EAneCpuRef.hpp) + [x1e_aned.mm](../../tools/cdsp-npu/ane_system/x1e_aned.mm)）：
     1. 在 `X1EAneCpuRef.hpp` 补齐 2-input `einsum` CPU 参考实现（基于 `par_sgemm` 支持任意轴置换 + 批处理矩阵乘，UBSan 直乘 + `bhik,bhjk->bijh` 转置单测全过），使该模型正常通过 `DualProbe` 精度校验后晋升 `NpuOnly`；
     2. 在 `x1e_aned.mm` 为未来任意缺失 CPU 参考算子的模型新增 per-key **`cpuRefUnsupportedKeys` 熔断器**（首遇即缓存跳过慢速 CPU 解释器，永不再死循环烧核），并对重复 `compileModel failed` 日志限频（前 3 次 + 每 100 次打 1 条）；
-  - **构建与签名**：已编译签名 `build/cdsp-npu/x1e-aned`（`codesign --verify --strict` PASS，SHA-256 `08427febd6ba52376e3e5b9442c89314a907754ee537a43685a6a49b228eb4b0`）。
+  - **构建与实机热部署验收（`2026-12-21 13:47`，`实测` PASS）**：已替换 `/usr/local/libexec/x1e-aned`（原版备份 `.bak`，新版 SHA-256 `08427febd6ba52376e3e5b9442c89314a907754ee537a43685a6a49b228eb4b0`，`codesign --verify --strict` PASS），`launchctl kickstart` 后 PID `3356` 稳定运行在 **`0.0%` CPU**、XPC 监听与 `ANEDriver IOKit tunnel` 全通，`x1e-npud` 在线零错误，SoC 回落至 **`50.2 °C / ec_temp=42 °C / 2789 RPM`**。

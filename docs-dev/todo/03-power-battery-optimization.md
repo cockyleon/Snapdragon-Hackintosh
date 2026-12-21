@@ -133,7 +133,7 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
 - [x] **L0-1 动态航拍壁纸 `VPU33` 死锁与 `78%` CPU 拒帧风暴根治**（`7363ba0` / `33db468`，已安装 `/usr/local/libexec/x1e-vt-encoderd`）：动态壁纸流畅播放，稳态 `0.0%` CPU、零锁 DDR BW7，整机降 `-20.5 °C`（详录见 §6）。
 - [x] **L0-2 恢复 `osi=1 + cpuidle=1` 默认值与解锁 `level=2` 簇留存**（`f4fb74f` / `d9822857`）：`unixnu.toml` 去掉 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`，已验证 `level=2` 与 `pd_mode=4` 深睡零冲突。
 - [x] **L0-3 下调 GPU 默认 DCVS 档位**（`f4fb74f` / `d9822857`）：默认 `compute_boost=0 / dcvs_target=65 / dcvs_swap_opp=3 / anim_opp=3 / wakeOpp=5`，轻载不再锁 `1250 MHz / BW 8`。
-- [x] **L0-4 根治 `x1e-aned` `DualProbe` 缺 `einsum` 引发 `mediaanalysisd` 90 °C / 99.4% CPU 烧核死循环（`2026-12-21` 已编译签名，待 `sudo` 热替换）**：[X1EAneCpuRef.hpp](../../tools/cdsp-npu/ane_bridge/X1EAneCpuRef.hpp) 补齐 `einsum` 参考算子（UBSan 数学校验 PASS）使模型正常通过 DualProbe 晋升 `NpuOnly` + [x1e_aned.mm](../../tools/cdsp-npu/ane_system/x1e_aned.mm) 新增 `cpuRefUnsupportedKeys` 熔断与 `compileModel failed` 日志限频（`build/cdsp-npu/x1e-aned` SHA-256 `08427febd6ba52376e3e5b9442c89314a907754ee537a43685a6a49b228eb4b0`）。
+- [x] **L0-4 根治 `x1e-aned` `DualProbe` 缺 `einsum` 引发 `mediaanalysisd` 90 °C / 99.4% CPU 烧核死循环（✅ `2026-12-21 13:47` 已热部署验收 PASS）**：[X1EAneCpuRef.hpp](../../tools/cdsp-npu/ane_bridge/X1EAneCpuRef.hpp) 补齐 `einsum` 参考算子（UBSan PASS）使模型正常晋升 `NpuOnly` + [x1e_aned.mm](../../tools/cdsp-npu/ane_system/x1e_aned.mm) 新增 `cpuRefUnsupportedKeys` 熔断与 `compileModel failed` 日志限频；已热替换 `/usr/local/libexec/x1e-aned`（SHA-256 `08427feb...`，`.bak` 已留存），PID `3356` 稳在 `0.0%` CPU、SoC 回落 `50.2 °C / 42 °C EC`。
 
 ### 待推进项（P1 优先队列）
 
