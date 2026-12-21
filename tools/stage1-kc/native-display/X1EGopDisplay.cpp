@@ -414,6 +414,8 @@ private:
     void setExternalVsync(bool enabled);
     uint32_t fExternalWidth = 0, fExternalHeight = 0;
     x1e_typec_dp::ExternalTimings fExternalTimings{};
+    x1e_typec_dp::EdidSummary fExternalEdid{};
+    uint32_t fExternalWidthMm = 344u, fExternalHeightMm = 215u;
     IOReturn switchExternalRate(uint32_t hz);
     void setExternalTiming(const x1e_typec_dp::VideoMode &mode);
     bool createExternalHead(IOService *provider);
@@ -5236,7 +5238,7 @@ static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     return SYSCTL_OUT(req, &value, sizeof(value));
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_port, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-            nullptr, 0, x1eDp0PortSysctl, "I", "Four-lane DP request (1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect)");
+            nullptr, 0, x1eDp0PortSysctl, "I", "DP request (4-lane or 2-lane Combo: 1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect)");
 
 static int x1eDp0ChangesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -10304,7 +10306,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         const uint64_t w = ioSurfaceWidth(surface);
         const uint64_t h = ioSurfaceHeight(surface);
         fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
-        const bool sizeValid = fPanel ? (w >= 1280u && w <= 4096u && !(w & 1u) && h <= 2560u && w * 5u == h * 8u)
+        const bool sizeValid = fPanel ? x1e_typec_dp::dpuExternalSizeValid(w, h, fPanelWidth, fPanelHeight)
                                       : (w == fVideo.v_width && h == fVideo.v_height);
         if (fmtInfo.kind == x1e_10bit::kScanUnsupported || !sizeValid) {
             fDpuLastFbW = static_cast<uint32_t>(w);
@@ -10632,9 +10634,15 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
     } else {
         char err[128] = {};
         uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
+        const bool modeFits = modeFitsDpuLimits(st->mode) &&
+            st->mode.hdisplay <= fVideo.v_width && st->mode.vdisplay <= fVideo.v_height;
         const bool extend = __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && fExternalHead &&
-            fExternalHead->fDpuRefreshGate && st->edidSum.product == 0xbc5au && !strcmp(st->edidSum.mfg, "CYS") &&
-            st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
+            fExternalHead->fDpuRefreshGate && modeFits && opts == kDesktopOptions;
+        if ((opts & kMirOptWideBus) && st->mode.pclkKhz <= 300000u) {
+            const uint32_t hsw = st->mode.hsyncEnd - st->mode.hsyncStart;
+            const uint32_t hbp = (st->mode.htotal - st->mode.hsyncEnd) + (st->mode.hsyncStart - st->mode.hdisplay);
+            if ((st->mode.hdisplay & 1u) || (hsw & 1u) || (hbp & 1u)) opts &= ~kMirOptWideBus;
+        }
         if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
         const uint32_t control = mirrorCtl(opts);
@@ -10642,8 +10650,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         const bool conflict = ((opts & (kMirOptDma1 | kMirOptCursor)) && (!(gX1ECursorFix & 8) ||
                               (internalFetch & 2u))) || ((opts & (kMirOptDualFetch | kMirOptCursor)) &&
                               gX1ECursorPipe == 1) || ((opts & kMirOptDualFetch) && (internalFetch & (1u << 18)));
-        const bool supported = st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
-            (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay));
+        const bool supported = modeFits;
         rc = (on || conflict) ? EBUSY : (!supported ? EINVAL : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts));
         if (rc != 0) {
             snprintf(st->status, sizeof(st->status), "mirror %s", on ? "err=already_on" : conflict ?
@@ -11490,7 +11497,15 @@ bool XnuDisplay::createDisplayAttributes()
     // displayUUID binding remains invariant across x1e-notch-mode 0/1/2.
     const uint32_t serialW = fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width);
     const uint32_t serialH = fRenderHeight ? fRenderHeight : static_cast<uint32_t>(fVideo.v_height);
-    const uint32_t displaySerial = fPanel ? 0x01010125u :
+    uint32_t extSerial = 0x01010125u;
+    if (fPanel && fExternalEdid.valid && !(fExternalEdid.product == 0xbc5au && strcmp(fExternalEdid.mfg, "CYS") == 0)) {
+        extSerial = (uint32_t(uint8_t(fExternalEdid.mfg[0])) << 24) ^
+                    (uint32_t(uint8_t(fExternalEdid.mfg[1])) << 16) ^
+                    (uint32_t(uint8_t(fExternalEdid.mfg[2])) << 8) ^
+                    uint32_t(fExternalEdid.product) ^ ((width << 16) | height);
+        if (!extSerial) extSerial = 0x01010126u;
+    }
+    const uint32_t displaySerial = fPanel ? extSerial :
         ((serialW == 1280 && serialH == 800) ? 0 : (serialW << 16 | serialH));
     do {
         if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !colors ||
@@ -11530,10 +11545,13 @@ bool XnuDisplay::createDisplayAttributes()
         }
         if (!timingsOk)
             break;
-        if (!(appendString(product, "ManufacturerID", fPanel ? "CYS" : "APP") &&
-              appendNumber(product, "ProductID", fPanel ? 0xbc5a : 0xa068) &&
+        const char *extMfg = (fExternalEdid.valid && fExternalEdid.mfg[0]) ? fExternalEdid.mfg : "CYS";
+        const uint32_t extProd = fExternalEdid.valid ? uint32_t(fExternalEdid.product) : 0xbc5au;
+        const char *extName = (fExternalEdid.valid && fExternalEdid.monitorName[0]) ? fExternalEdid.monitorName : "TYPEC";
+        if (!(appendString(product, "ManufacturerID", fPanel ? extMfg : "APP") &&
+              appendNumber(product, "ProductID", fPanel ? extProd : 0xa068) &&
               appendNumber(product, "SerialNumber", displaySerial) &&
-              appendString(product, "ProductName", fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
+              appendString(product, "ProductName", fPanel ? extName : "Built-in PROLED XDR Display") &&
               appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
               appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
             break;
@@ -11549,8 +11567,8 @@ bool XnuDisplay::createDisplayAttributes()
               attributes->setObject("Chromaticity", chromaticity) && attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanFalse) &&
               attributes->setObject("DefaultWhitePoint", whitePoint) && attributes->setObject("SupportsStandby", kOSBooleanTrue) &&
               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
-              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? 34u : (kWidthMM + 5) / 10) &&
-              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? 22u : (kHeightMM + 5) / 10) &&
+              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? ((fExternalWidthMm + 5u) / 10u) : (kWidthMM + 5) / 10) &&
+              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? ((fExternalHeightMm + 5u) / 10u) : (kHeightMM + 5) / 10) &&
               appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
               appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
             break;
@@ -11726,7 +11744,7 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
 IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
 {
     const uint32_t dispW = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));
-    *pitch = static_cast<unsigned int>(dispW * 25.46 / (fPanel ? 344u : kWidthMM) + 0.5);
+    *pitch = static_cast<unsigned int>(dispW * 25.46 / (fPanel ? (fExternalWidthMm ? fExternalWidthMm : 344u) : kWidthMM) + 0.5);
     return kIOReturnSuccess;
 }
 

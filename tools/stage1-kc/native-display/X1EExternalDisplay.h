@@ -107,8 +107,20 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     }
     const auto &mode = link->mode;
     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
-    if (!total || mode.hdisplay != 2560u || mode.vdisplay != 1600u ||
+    if (!total || !x1e_typec_dp::modeFitsDpuLimits(mode) ||
         !(link->activeOptions & x1e_typec_dp::kMirOptDualFetch)) return kIOReturnBadArgument;
+    display->fVideo.v_width = display->fRenderWidth = display->fPanelWidth = mode.hdisplay;
+    display->fVideo.v_height = display->fRenderHeight = display->fPanelHeight = mode.vdisplay;
+    display->fVideo.v_rowBytes = mode.hdisplay * 4u;
+    display->fExternalWidth = 0u;
+    display->fExternalHeight = 0u;
+    display->fDpuScaledW = 0u;
+    display->fDpuScaledH = 0u;
+    display->fExternalEdid = link->edidSum;
+    const bool hasSize = link->edidLen >= 23u && link->edid[21] > 0u && link->edid[22] > 0u;
+    const bool isCys = link->edidSum.valid && link->edidSum.product == 0xbc5au && !strcmp(link->edidSum.mfg, "CYS");
+    display->fExternalWidthMm = isCys ? 344u : (hasSize ? uint32_t(link->edid[21]) * 10u : 530u);
+    display->fExternalHeightMm = isCys ? 215u : (hasSize ? uint32_t(link->edid[22]) * 10u : 300u);
     display->fDpuIntfOff = link->hardware().intfBase();
     const bool rates = __atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE);
     display->fExternalTimings.build(mode, link->edid, link->edidLen, rates ? link->linkMbps : 0u, link->linkLanes);
@@ -122,8 +134,8 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     display->setExternalVsync(true);
     display->scheduleNextVBL();
     display->hotPlug_notify(1);
-    IOLog("X1EExternal: hotplug port=%u rate=%u timings=%u\n", link->portIndex, display->fRefreshHz,
-          display->fTimingCount);
+    IOLog("X1EExternal: hotplug port=%u %ux%u@%u timings=%u\n", link->portIndex, mode.hdisplay, mode.vdisplay,
+          display->fRefreshHz, display->fTimingCount);
     return kIOReturnSuccess;
 }
 
@@ -259,7 +271,7 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
     if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) || !fPanel->fDpuSmmuReady)
         return false;
     if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
-        if (!dpuExternalGeometry(fDpuMdp, options, width, height)) return false;
+        if (!dpuExternalGeometry(fDpuMdp, options, width, height, fPanelWidth, fPanelHeight)) return false;
         fExternalWidth = width;
         fExternalHeight = height;
         dpuExternalCursorLayer(fDpuMdp, options, false);

@@ -41,7 +41,7 @@
 | 优先级 | 任务 ID | 任务名称 | 暂缓原因 | 任务文档 |
 | :---: | :--- | :--- | :--- | :--- |
 | **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游已于 `c0d3d98` 开源（默认 `X1E_USB4=0`），但仅含 Host Router/XDomain/雷电网桥（缺 PCIe/USB3/DP 隧道）；运行期启用与 DP/USB3 端口独占、PR #29 深睡（无同步休眠钩子/RPMh 不撤票/SMMU 未重建）及 `T03` 续航存在中高风险，暂缓合入日用 KC | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
-| **P3** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo） | 需防重置同口活动 USB 3.0；日常可用纯 C-to-HDMI/DP（`mux=2`）绕过 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
+| **P2** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用 1080p 扩展桌面） | **代码与 UBSan 单测已落地 `dev`（待切 Linux 重编部署 KC 实测）**：无损 Combo PHY、PS8830 增量写、HDMI AUX 32× DEFER、2-lane 选模与通用 1080p/HDMI 扩展桌面已全部补齐 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |
 
 ---

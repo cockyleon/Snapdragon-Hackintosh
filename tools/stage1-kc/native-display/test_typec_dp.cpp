@@ -147,6 +147,7 @@ struct MockAux {
     uint32_t goCount = 0u;
     uint32_t phyClearWrites = 0u;
     bool     nackI2c = false;
+    uint32_t deferRemaining = 0u;
     uint8_t  reply[17] = {};
 };
 
@@ -190,6 +191,7 @@ void auxWr(void *c, uint32_t off, uint32_t v)
             assert(((v & kDpAuxTransNoSendStop) != 0u) == !rd);
             assert(m->fifo[2] == 0x50u && (m->fifo[0] & 0xEFu) == 0u);
             if (m->nackI2c) { m->intr |= kDpIntrAuxDone | kDpIntrI2cNack; return; }
+            if (m->deferRemaining > 0u) { --m->deferRemaining; m->intr |= kDpIntrAuxDone | kDpIntrI2cDefer; return; }
             if (!rd) {
                 assert(m->fifoLen == 5u && len == 1u);
                 m->edidPtr = m->fifo[4];
@@ -243,6 +245,13 @@ void testAuxEdidMock()
     }
     EdidSummary es{};
     assert(parseEdidBlock0(out, es) && es.hActive == 1920u && strcmp(es.monitorName, "CYSBC5A") == 0);
+
+    /* I2C DEFER from slow 100 kHz DP-to-HDMI DDC bridge (12 defers > old 7 limit) succeeds */
+    m.goCount = 0u;
+    m.deferRemaining = 12u;
+    uint8_t off = 0u;
+    assert(dpAuxTransfer(io, kAuxI2cWrMot, 0x50u, &off, 1u, true) == 0);
+    assert(m.deferRemaining == 0u && m.goCount == 13u);
 
     /* I2C NACK must fail fast (no 7x retry loop) */
     m.nackI2c = true;
@@ -369,6 +378,43 @@ void testPortRouting()
     assert(phy.regs[power] == original.regs[power]);
     const uint32_t after = phy.writes;
     assert(restorePortRouting(io, route) && phy.writes == after);
+
+    /* Combo mode (USB3 + 2-lane DP) routing save/restore preserves active USB3 half */
+    for (int flip = 0; flip < 2; ++flip) {
+        MockPhy cphy{};
+        for (uint32_t idx = 0; idx < sizeof(cphy.regs) / sizeof(uint32_t); ++idx)
+            cphy.regs[idx] = 0xA0u | (idx & 0x0Fu);
+        cphy.regs[kQmpComPowerDownCtrl / 4] = 0x01u;
+        cphy.regs[kQmpComPhyModeCtrl / 4] = 0x01u;
+        cphy.regs[kQmpComSwReset / 4] = 0x00u;
+        cphy.regs[kQmpComSwiCtrl / 4] = 0x00u;
+        cphy.regs[kQmpComTypecCtrl / 4] = flip ? 0x03u : 0x02u;
+        cphy.regs[kQmpComResetOvrdCtrl / 4] = 0x30u;
+        const MockPhy snap = cphy;
+        MmioOps cio{&cphy, phyRd, phyWr, auxDelay};
+        const uint8_t mask = dpTxBlockMask(2u, flip != 0, true);
+        assert(mask == (flip ? 0x1u : 0x2u));
+        PortRouting croute{};
+        savePortRouting(cio, croute, true, mask);
+        assert(qmpComInitDp(cio, static_cast<uint8_t>(flip), true));
+        assert(cphy.regs[kQmpComPhyModeCtrl / 4] == 0x03u);
+        assert(cphy.regs[kQmpComResetOvrdCtrl / 4] == 0x30u);
+        assert(qmpDpPhyPowerOn(cio, rate, 2u, flip != 0, true).err == kPhyErrNone);
+        assert(qmpDpSetSwing(cio, 5400u, 1u, 1u, mask));
+        const uint32_t usbOff = flip ? kQmpTxbOff : kQmpTxaOff;
+        const uint32_t dpOff = flip ? kQmpTxaOff : kQmpTxbOff;
+        /* USB3 TX block must be byte-for-byte untouched throughout bring-up */
+        assert(memcmp(&cphy.regs[usbOff / 4], &snap.regs[usbOff / 4], 0x200u) == 0);
+        assert(cphy.regs[(dpOff + kQmpTxTransceiverBiasEn) / 4] == 0x3Fu);
+        assert(cphy.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) / 4] == (flip ? 0x6Du : 0x75u));
+        /* Teardown restores DP TX half & returns COM mode to USB3 (0x01) without touching USB3 TX */
+        assert(restorePortRouting(cio, croute) && !croute.saved);
+        assert(cphy.regs[kQmpComPhyModeCtrl / 4] == 0x01u);
+        assert(cphy.regs[kQmpComSwReset / 4] == 0x00u);
+        assert(cphy.regs[kQmpComResetOvrdCtrl / 4] == 0x30u);
+        assert(memcmp(&cphy.regs[usbOff / 4], &snap.regs[usbOff / 4], 0x200u) == 0);
+        assert(memcmp(&cphy.regs[dpOff / 4], &snap.regs[dpOff / 4], 0x200u) == 0);
+    }
 }
 
 void testPhyAndLinkTrain()
@@ -577,6 +623,87 @@ void testQmpComInitDp()
         assert(s.regs[x1e_typec_dp::kQmpComSwiCtrl >> 2] == 0x00u);
         assert(s.regs[x1e_typec_dp::kQmpComSwReset >> 2] == 0x00u);
     }
+
+    /* Case 3: Active USB3 running in Combo mode -> NEVER asserts USB3 reset (0x0C) or SW_RESET */
+    {
+        MockQmpComState s{};
+        s.regs[x1e_typec_dp::kQmpComPhyModeCtrl >> 2] = 0x01u;
+        s.regs[x1e_typec_dp::kQmpComSwReset >> 2] = 0x00u;
+        s.regs[x1e_typec_dp::kQmpComPowerDownCtrl >> 2] = 0x01u;
+        s.regs[x1e_typec_dp::kQmpComSwiCtrl >> 2] = 0x00u;
+        s.regs[x1e_typec_dp::kQmpComTypecCtrl >> 2] = 0x02u;
+        s.regs[x1e_typec_dp::kQmpComResetOvrdCtrl >> 2] = 0x30u;
+        x1e_typec_dp::MmioOps io{&s, mockQmpRd, mockQmpWr, mockDelayUs};
+        assert(x1e_typec_dp::qmpComInitDp(io, 0u, true));
+        for (uint32_t i = 0; i < s.wrCnt; ++i) {
+            assert(s.wrOff[i] != x1e_typec_dp::kQmpComSwReset);
+            assert(s.wrOff[i] != x1e_typec_dp::kQmpComPowerDownCtrl);
+            if (s.wrOff[i] == x1e_typec_dp::kQmpComResetOvrdCtrl)
+                assert((s.wrVal[i] & 0x0Cu) == 0u);
+        }
+        assert(s.regs[x1e_typec_dp::kQmpComPhyModeCtrl >> 2] == 0x03u);
+        assert(s.regs[x1e_typec_dp::kQmpComResetOvrdCtrl >> 2] == 0x30u);
+    }
+}
+
+void testComboEdidAnd1080pExtend()
+{
+    using namespace x1e_typec_dp;
+    /* Live dock PAN word: p1(v=1,o=0,m=3,pin=4,hpd=1,svid=0xff01) selects port 1 (code 3) */
+    DpConnectors conn{};
+    const uint32_t dockHdmi = packPort(0u, 3u, 4u, 0xff01u, true);
+    const uint32_t dockNoHpd = packPort(0u, 3u, 4u, 0xff01u, false);
+    conn.update(1u, dockHdmi);
+    assert(conn.candidate() == 1u && conn.request() == 3u && conn.changes() == 1u);
+    conn.update(1u, dockNoHpd);
+    assert(conn.candidate() == kPortCount && conn.request() == 0u && conn.changes() == 2u);
+
+    /* 1080p@60 HDMI monitor EDID (standard CEA-861: 148.5 MHz, 2200x1125) */
+    uint8_t edid1080[128] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
+    writeDtd(edid1080 + 54u, 14850u, 1920u, 280u, 1080u, 45u);
+    edid1080[62] = 88u; edid1080[63] = 44u; edid1080[64] = 0x45u; edid1080[71] = 0x1Eu;
+    fillEdidChecksum(edid1080);
+    VideoMode vm{};
+    assert(selectEdidVideoMode(edid1080, 128u, 2u, 2700u, 5400u, vm));
+    assert(vm.hdisplay == 1920u && vm.vdisplay == 1080u && vm.pclkKhz == 148500u);
+    assert(selectEdidVideoMode(edid1080, 128u, 2u, 5400u, 5400u, vm));
+    assert(!selectEdidVideoMode(edid1080, 128u, 2u, 1620u, 5400u, vm));
+
+    /* 1440p@60 HDMI monitor on 2-lane dock: HBR rejected when HBR2 available, HBR2 succeeds */
+    uint8_t edid1440[128] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
+    writeDtd(edid1440 + 54u, 24150u, 2560u, 160u, 1440u, 41u);
+    edid1440[62] = 48u; edid1440[63] = 32u; edid1440[64] = 0x35u; edid1440[71] = 0x1Au;
+    fillEdidChecksum(edid1440);
+    assert(!selectEdidVideoMode(edid1440, 128u, 2u, 2700u, 5400u, vm));
+    assert(selectEdidVideoMode(edid1440, 128u, 2u, 5400u, 5400u, vm));
+    assert(vm.hdisplay == 2560u && vm.vdisplay == 1440u);
+
+    /* 4K@60 preferred + 1080p@60 secondary DTD on 2-lane dock -> falls back cleanly to 1080p@60 */
+    uint8_t edid4k[128] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
+    writeDtd(edid4k + 54u, 53325u, 3840u, 160u, 2160u, 62u);
+    edid4k[62] = 48u; edid4k[63] = 32u; edid4k[64] = 0x35u; edid4k[71] = 0x1Au;
+    writeDtd(edid4k + 72u, 14850u, 1920u, 280u, 1080u, 45u);
+    edid4k[80] = 88u; edid4k[81] = 44u; edid4k[82] = 0x45u; edid4k[89] = 0x1Eu;
+    fillEdidChecksum(edid4k);
+    assert(selectEdidVideoMode(edid4k, 128u, 2u, 5400u, 5400u, vm));
+    assert(vm.hdisplay == 1920u && vm.vdisplay == 1080u && vm.pclkKhz == 148500u);
+
+    /* Generic 1080p extended desktop geometry (native 1080p + 2x HiDPI 4K + 1366x768) */
+    static uint32_t mdp[0x10000 / 4];
+    memset(mdp, 0, sizeof(mdp));
+    const uint32_t opts = kDesktopOptions | kMirOptDualFetch | kIndependentFetch;
+    assert(dpuExternalGeometry(mdp, opts, 1920u, 1080u, 1920u, 1080u));
+    assert(mdp[(kMdpVig2 + kSsppSrcSize) / 4] == ((1080u << 16) | 960u));
+    assert(mdp[(kMdpVig2 + kSsppOutSize) / 4] == ((1080u << 16) | 960u));
+    assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 960u);
+    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 960u);
+    assert(mdp[(kMdpVig2 + 0xa04u) / 4] == (1u << 14)); /* 1:1 scaler bypass */
+    assert(dpuExternalGeometry(mdp, opts, 3840u, 2160u, 1920u, 1080u));
+    assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1920u);
+    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 960u);
+    assert(dpuExternalSizeValid(1366u, 768u, 1920u, 1080u));
+    assert(!dpuExternalSizeValid(1920u, 1200u, 1920u, 1080u));
+    assert(!dpuExternalGeometry(mdp, opts, 1920u, 1200u, 1920u, 1080u));
 }
 
 void testVideoStreamMath()
@@ -851,6 +978,9 @@ void testDpuMirror()
     assert(!desktopPort(unpackPort(packPort(1, 2, 3, 0xff01, false))));
     assert(!desktopPort(unpackPort(packPort(0, 3, 3, 0xff01, true))));
     assert(!desktopPort(unpackPort(packPort(0, 2, 4, 0xff01, true))));
+    assert(desktopPort(unpackPort(packPort(0, 3, 4, 0xff01, true))));
+    assert(desktopPort(unpackPort(packPort(1, 3, 6, 0xff01, true))));
+    assert(!desktopPort(unpackPort(packPort(0, 3, 4, 0xff01, false))));
     assert(!desktopPort(unpackPort(0)));
     /* Formula reproduces the live Linux eDP INTF_5 state (2944x1840@90, wide bus) */
     VideoMode e{};
@@ -1126,6 +1256,7 @@ int main()
     testGeniI2cMock();
     testClockAndGdscOffsets();
     testQmpComInitDp();
+    testComboEdidAnd1080pExtend();
     printf("test_typec_dp: ALL_PASSED\n");
     return 0;
 }
