@@ -161,3 +161,27 @@ updated: 2026-12-21
   - **macOS 宿主单测与门禁复核（`实测` PASS）**：`bash -n tools/deploy-esp.sh` 与 `check-bootargs-len.py`（`370/1023 bytes`）全绿；macOS `-fsanitize=undefined` 下 `test_typec_dp: ALL_PASSED`、`test_dp0d: ALL_PASSED`。
 - **待插扩展坞完成终验**：
   1. 在 `0511cc3b` 下重新插入扩展坞接 HDMI，复核外屏实际画面输出、鼠标/窗口跨屏、同口 `USB3.0 Hub` + `RTL8153` 有线网不断连、热插拔二次点亮以及 `X1EExternalDisplay` 的 `X1EDpuFlips` 计数。
+
+### 4.7 深睡醒后需插拔扩展坞 + AOC `CU34G2XP` `3440×1440` 带鱼屏误落 `1720×1440` 模糊根因与修复（2026-12-21 已单测+重编真 `26C60` KC `1e81b49c` 待确认部署）
+- **实测现象与根因（`实测`，`/var/log/x1e-dp0.log` + iSC `seq=299` + 本机 Linux 7.3.6 `card1-DP-1` 实采 EDID/DPU 寄存器）**：
+  1. **深睡醒后必须插拔扩展坞才能识别外屏**：
+     - `x1e-sleep` 醒后 `post-wake GWDT escort` 持硬件看门狗 **180 s**（`0038-x1e-s2idle-system-sleep.patch:581`）；`X1EGopDisplay.cpp` 的 `x1eSetHardwareWatchdogLocked()` 发现 `(before & 1) && !owned` 直接返回 `EBUSY`；
+     - `/var/log/x1e-dp0.log` 实测醒后连续 3 次 `debug.x1e_hw_wdog=1 failed (Resource busy)`，40 s 内撞满 `failures == 3` 永久放弃重连，直到物理插拔递增 `changes` 才重置；此外 `x1eSystemSleepWakeHandler` 在 `kIOMessageSystemWillSleep` 前未卸载活动 DP0 管线，短睡未掉 HPD 时 `portActive` 会残留失效状态。
+  2. **AOC `CU34G2XP` 34 寸带鱼屏（原生 `3440×1440@59.973Hz`, `pclk=319750 kHz`）极其模糊**：
+     - `2-lane HBR2 (5.4G x2)` 有效带宽 `360 MHz` 足以承载 `3440×1440@60`（`319.75 MHz`，88.8%），且本机 Linux `dri/128/kms` 实证该屏正由与 `X1ETypecDp.h` 相同的 `CTL_1 + LM_2/LM_3 (0x05a006b8) + MERGE_3D_1 + INTF_0 wide-bus (0x07080010 / 0x0028ad48)` 管线点亮；
+     - 但 `modeFitsDpuLimits()` 硬编码 `hdisplay <= 2560` 且 `dp0MirrorCtl()` 额外限制 `hdisplay <= fVideo.v_width (2944)`，导致 3 条 `3440×1440` DTD 全部被拒、被迫回退到 EDID 里的 PbP 半屏模式 **`1720×1440@60`** 横向拉伸 2× 显示。
+- **已落地修复**：
+  1. **深睡自动重连外屏**：
+     - [X1EGopDisplay.cpp](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp)：① `x1eSetHardwareWatchdogLocked()` 新增 `gX1EHwWdogBorrowed` 借用外部活动 GWDT（`value=1` 时刷新并借用而不返 `EBUSY`，`value=0` 时仅清借用标志而不关闭 `x1e-sleep` 护航，**无需重编 macOS 用户态 `/usr/local/libexec/x1e-dp0d` 即可立刻生效**，并同步惠及 `switchExternalRate()`）；② `x1eSystemSleepWakeHandler()` 在 `kIOMessageSystemWillSleep` 入口主动 `dp0MirrorCtl(14)` + `runCtrl(19)` 卸载活动 DP0，确保醒后无论扩展坞是否掉 HPD 均干净重建；
+     - [x1e-dp0d.c](../../tools/stage1-kc/native-display/x1e-dp0d.c) + [test_dp0d.c](../../tools/stage1-kc/native-display/test_dp0d.c)：合入 macOS 侧 `postWakeGwdtBusy` (`EBUSY` 视为已有硬件看门狗保护) 改动。
+  2. **解锁原生 `3440×1440@60`（及 4-lane `3840×2160`）与 HiDPI 硬件缩放**：
+     - [X1ETypecDp.h](../../tools/stage1-kc/native-display/X1ETypecDp.h)：放宽 `modeFitsDpuLimits()` 至 `3840×2160`（`>2560` 要求 4 像素对齐）；放宽 `dpuExternalSizeValid()` 至输入 `5120×2560`（每 VIG 管线 `<=2560` QSEED4 上限，支持 `3440×1440` 原生、`1720×720 HiDPI` 及最高 `2560×1072@2x = 5120×2144` `41.9 MiB <= 48 MiB` 槽位）、输出 `3840×2160`；`dpuMirrorEnable()` 在 `split && dual` 下改用 `part * mixerWidth` 消除首帧镜像 `VIG_3` 跨越 `LM_2/LM_3` 分界；
+     - [X1EGopDisplay.cpp](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp)：`dp0MirrorCtl()` 解除 `hdisplay <= fVideo.v_width` 限制并对 `>2560` 强制校验 `Split | DualFetch | WideBus`。
+- **验证与新版真 `26C60` KC 产物（2026-12-21 `实测` PASS，待用户确认部署 `/boot` ESP）**：
+  - Linux ASan+UBSan（`-O2 -Wall -Wextra -Werror -fsanitize=address,undefined`）：`test_typec_dp: ALL_PASSED`（新增实采 AOC `CU34G2XP` `3440×1440@60` 选模、`intf_0` `0x07080010/0x0028ad48/0x00004650/0x07070050` 与 `dp_link` `MVID=0x95e2/NVID=0xfd20` 逐位比对、以及 `5120×2144` HiDPI + `LM_2/LM_3` 校验）、`test_dp0d: ALL_PASSED`；
+  - `X1E_KC_PROFILE=26C60 KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` 产物：
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho` SHA-256：**`1e81b49c5df70ea49f08343ded0ef940eb54cbab412cc69a15323c47aeb1c313`**（`Darwin 27.3.0` / `x1e_sleep_pd_mode` / `X1EGpuSmmuFaults` / `borrowed active external GWDT` / `PreSleep detached external DP0` 全含）；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.adt` SHA-256：`434945d771762ed64a97a399d9f2c9cd7f59c96f8230edbb6f918b388fb345f6`；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.gpuaddon` SHA-256：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.trustcache` SHA-256：`d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+    - `verify_stage1.py` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；`check-bootargs-len.py` -> `370/1023 bytes`。

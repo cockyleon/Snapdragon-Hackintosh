@@ -783,7 +783,8 @@ void testComboEdidAnd1080pExtend()
     assert(selectEdidVideoMode(edid1440, 128u, 2u, 5400u, 5400u, vm));
     assert(vm.hdisplay == 2560u && vm.vdisplay == 1440u);
 
-    /* 4K@60 preferred + 1080p@60 secondary DTD on 2-lane dock -> falls back cleanly to 1080p@60 */
+    /* 4K@60 preferred + 1080p@60 secondary DTD on 2-lane dock -> falls back cleanly to 1080p@60;
+     * on 4-lane HBR2 -> selects native 3840x2160@60 directly. */
     uint8_t edid4k[128] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
     writeDtd(edid4k + 54u, 53325u, 3840u, 160u, 2160u, 62u);
     edid4k[62] = 48u; edid4k[63] = 32u; edid4k[64] = 0x35u; edid4k[71] = 0x1Au;
@@ -792,9 +793,32 @@ void testComboEdidAnd1080pExtend()
     fillEdidChecksum(edid4k);
     assert(selectEdidVideoMode(edid4k, 128u, 2u, 5400u, 5400u, vm));
     assert(vm.hdisplay == 1920u && vm.vdisplay == 1080u && vm.pclkKhz == 148500u);
+    assert(selectEdidVideoMode(edid4k, 128u, 4u, 5400u, 5400u, vm));
+    assert(vm.hdisplay == 3840u && vm.vdisplay == 2160u && vm.pclkKhz == 533250u);
 
-    /* Generic 1080p extended desktop geometry (native 1080p + 2x HiDPI 4K + 1366x768) */
-    static uint32_t mdp[0x10000 / 4];
+    /* AOC CU34G2XP 3440x1440@59.973Hz (pclk=319750kHz) + 1720x1440 PbP fallback on 2-lane HBR2:
+     * HBR (2.7G x2) rejects preferred so x1e-dp0d upgrades to HBR2; HBR2 selects native 3440x1440@60
+     * and reproduces live Linux 7.3.6 intf_0 & dp_link registers bit-for-bit. */
+    uint8_t edidUw[128] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
+    writeDtd(edidUw + 54u, 31975u, 3440u, 160u, 1440u, 41u);
+    edidUw[62] = 48u; edidUw[63] = 32u; edidUw[64] = 0x3Au; edidUw[71] = 0x1Au;
+    writeDtd(edidUw + 72u, 20975u, 1720u, 624u, 1440u, 53u);
+    edidUw[80] = 128u; edidUw[81] = 184u; edidUw[82] = 0x3Au; edidUw[89] = 0x1Cu;
+    fillEdidChecksum(edidUw);
+    assert(!selectEdidVideoMode(edidUw, 128u, 2u, 2700u, 5400u, vm));
+    assert(selectEdidVideoMode(edidUw, 128u, 2u, 5400u, 5400u, vm));
+    assert(vm.hdisplay == 3440u && vm.vdisplay == 1440u && vm.pclkKhz == 319750u);
+    const DpuIntfRegs uwIntf = dpuIntfRegsFor(vm, true);
+    assert(uwIntf.hsync == 0x07080010u && uwIntf.vPeriod == 0x0028ad48u &&
+           uwIntf.vPw == 0x00004650u && uwIntf.actHctl == 0x07070050u);
+    uint32_t uwM = 0u, uwN = 0u, uwMvid = 0u, uwNvid = 0u;
+    DpRate r54{};
+    assert(dpRateFor(5400u, r54) && rcgComputeMn(r54.vcoDivKhz, vm.pclkKhz, uwM, uwN));
+    dpMvidNvid(5400u, uwM, uwN, uwMvid, uwNvid);
+    assert(uwMvid == 0x95e2u && uwNvid == 0xfd20u);
+
+    /* Generic 1080p + 3440x1440 extended desktop geometry (native + 2x HiDPI up to 5120x2144) */
+    static uint32_t mdp[0x60000 / 4];
     memset(mdp, 0, sizeof(mdp));
     const uint32_t opts = kDesktopOptions | kMirOptDualFetch | kIndependentFetch;
     assert(dpuExternalGeometry(mdp, opts, 1920u, 1080u, 1920u, 1080u));
@@ -806,8 +830,23 @@ void testComboEdidAnd1080pExtend()
     assert(dpuExternalGeometry(mdp, opts, 3840u, 2160u, 1920u, 1080u));
     assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1920u);
     assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 960u);
+    assert(dpuExternalGeometry(mdp, opts, 3440u, 1440u, 3440u, 1440u));
+    assert(mdp[(kMdpVig2 + kSsppOutSize) / 4] == ((1440u << 16) | 1720u));
+    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1720u);
+    assert(mdp[(kMdpVig2 + 0xa04u) / 4] == (1u << 14)); /* 1:1 native 3440x1440 bypass */
+    assert(dpuExternalGeometry(mdp, opts, 5120u, 2144u, 3440u, 1440u)); /* 2560x1072 @ 2x HiDPI */
+    assert(mdp[(kMdpVig2 + kSsppSrcSize) / 4] == ((2144u << 16) | 2560u));
+    assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 2560u);
+    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1720u);
+    /* Initial mirror of 2944x1840 onto 3440x1440 split-LM keeps VIG_3 inside LM_3 (outXy == 1720) */
+    mdp[(kMdpVig0 + kSsppImgSize) / 4] = (1840u << 16) | 2944u;
+    MirrorReport uwRep{};
+    dpuMirrorEnable(mdp, nullptr, vm, kDesktopOptions | kMirOptDualFetch, uwRep);
+    assert(mdp[(kMdpLm2 + kLmOutSize) / 4] == 0x05a006b8u && mdp[(kMdpLm3 + kLmOutSize) / 4] == 0x05a006b8u);
+    assert(mdp[(kMdpVig2 + kSsppOutXy) / 4] == 0u && mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1720u);
     assert(dpuExternalSizeValid(1366u, 768u, 1920u, 1080u));
     assert(!dpuExternalSizeValid(1920u, 1200u, 1920u, 1080u));
+    assert(!dpuExternalSizeValid(3440u, 1440u, 1920u, 1080u));
     assert(!dpuExternalGeometry(mdp, opts, 1920u, 1200u, 1920u, 1080u));
 }
 

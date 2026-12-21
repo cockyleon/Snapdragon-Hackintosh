@@ -34,11 +34,19 @@ static int readValue(const char *name)
     return value;
 }
 
+static bool writeValueErr(const char *name, int value, int *errOut)
+{
+    if (errOut) *errOut = 0;
+    if (sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0) return true;
+    int err = errno;
+    if (errOut) *errOut = err;
+    fprintf(stderr, "%s=%d failed (%s)\n", name, value, strerror(err));
+    return false;
+}
+
 static bool writeValue(const char *name, int value)
 {
-    if (sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0) return true;
-    fprintf(stderr, "%s=%d failed (%s)\n", name, value, strerror(errno));
-    return false;
+    return writeValueErr(name, value, NULL);
 }
 
 static bool control(int command)
@@ -85,9 +93,11 @@ static bool guardedChange(int orientation, int policy, int changes, bool recover
 {
     if (readValue(heartbeatKey) != 0 || readValue(hardwareKey) != 0) return false;
     if (!writeValue(heartbeatKey, 20)) return false;
-    bool armed = writeValue(hardwareKey, 1);
+    int hwErr = 0;
+    bool armed = writeValueErr(hardwareKey, 1, &hwErr);
+    const bool hwProtected = (armed && readValue(hardwareKey) == 1) || (!armed && hwErr == EBUSY);
     bool passed = false;
-    if (armed && readValue(hardwareKey) == 1) {
+    if (hwProtected) {
         if (recoverUSB) {
             passed = plugged(orientation, policy, changes) && writeValue(usbKey, 1);
             fprintf(stderr, "USB2 display port recovery %s\n", passed ? "requested" : "not completed");

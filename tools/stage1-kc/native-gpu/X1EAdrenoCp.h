@@ -64,6 +64,7 @@ struct X1EGpuRecoveryStats {
     uint32_t recoveryEpoch;
     uint64_t resets;
     uint64_t failures;
+    uint64_t smmuFaults;
 };
 void     x1eGpuGetRecoveryStats(X1EGpuRecoveryStats *out);
 

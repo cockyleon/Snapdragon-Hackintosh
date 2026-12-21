@@ -463,6 +463,7 @@ struct CpState {
     volatile uint32_t recoveryEpoch = 0;
     volatile uint64_t recoveries = 0;
     volatile uint64_t recoveryFailures = 0;
+    volatile uint64_t smmuFaults = 0;
     IOSimpleLock     *statusLock = nullptr;
     IOBufferMemoryDescriptor *statusMd = nullptr;
     volatile NativeAdrenoSharedStatus *statusPage = nullptr;
@@ -1350,6 +1351,7 @@ static bool recoverHungGpuLocked(const char *reason)
     // 1b. Terminate any stalled GPU SMMU CB0 fault BEFORE halting GBIF so GBIF_HALT_ACK
     // cannot stall 150ms against a pending SMMU fault transaction.
     if (fsr != 0u) {
+        __atomic_add_fetch(&gCp.smmuFaults, 1ULL, __ATOMIC_RELAXED);
         if (gCp.ptLock)
             IOLockLock(gCp.ptLock);
         wr32(smmu, gCp.cb0Off + 0x08u, 1u); // CB0_RESUME: TNR=1 (terminate stalled tx)
@@ -1448,9 +1450,11 @@ static bool recoverHungGpuLocked(const char *reason)
         updateSharedStatus();
         __atomic_add_fetch(&gCp.irqEpoch, 1u, __ATOMIC_RELEASE);
         thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gCp.irqEpoch)));
-        IOLog("[x1e-gpu] *** GPU HANG RECOVERY SUCCEEDED (reason=%s, resets=%llu, epoch=%u, RBBM_STATUS3=%#x) ***\n",
+        IOLog("[x1e-gpu] *** GPU HANG RECOVERY SUCCEEDED (reason=%s, resets=%llu, smmuFaults=%llu, epoch=%u, RBBM_STATUS3=%#x) ***\n",
               reason ? reason : "unknown",
-              static_cast<unsigned long long>(gCp.recoveries), ep,
+              static_cast<unsigned long long>(gCp.recoveries),
+              static_cast<unsigned long long>(__atomic_load_n(&gCp.smmuFaults, __ATOMIC_RELAXED)),
+              ep,
               gpuRd(gpu, kRegRbbmStatus3));
         return true;
     }
@@ -1950,9 +1954,8 @@ static void servicePreemptLocked()
             const uint32_t stuckLoaded = gCp.preempt.loadedRing;
             markPreemptDeadLocked("switch-timeout-1s");
             if (stuckLoaded != 0u || (cntl & 1u)) {
-                const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
                 const bool recOk = recoverHungGpuLocked("preempt-switch-timeout");
-                if (curFsr != 0u || !recOk) {
+                if (!recOk) {
                     __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
                     updateSharedStatus();
                 }
@@ -2766,9 +2769,8 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                         !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) &&
                         __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) == startEpoch &&
                         static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                        const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
                         const bool recOk = recoverHungGpuLocked("fence-timeout-irq");
-                        if (curFsr != 0u || !recOk) {
+                        if (!recOk) {
                             __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
                             updateSharedStatus();
                         }
@@ -2827,7 +2829,11 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                               static_cast<unsigned long long>(gCp.irqTotal),
                               static_cast<unsigned long long>(gCp.irqFence));
                         const bool recOk = recoverHungGpuLocked(fastReason);
-                        if (lockedFsr != 0u || !recOk) {
+                        if (!recOk) {
+                            // Only treat unrecoverable GPU reset failure as fatal context loss (gCp.faults).
+                            // Recoverable SMMU faults keep all clients' TTBR0 BO mappings intact; gCp.suspends
+                            // + gCp.recoveryEpoch notify NativeMetal to purge PM4/IB pools without bumping
+                            // address_space_generation and bricking WindowServer with StaleGeneration.
                             __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
                             updateSharedStatus();
                         }
@@ -2899,9 +2905,8 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                 if (timeoutNs >= 500000000ULL && gCp.recoverEnabled && gxOn &&
                     !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) &&
                     static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                    const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
                     const bool recOk = recoverHungGpuLocked("fence-timeout-poll");
-                    if (curFsr != 0u || !recOk) {
+                    if (!recOk) {
                         __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
                         updateSharedStatus();
                     }
@@ -2998,6 +3003,7 @@ void x1eGpuGetRecoveryStats(X1EGpuRecoveryStats *out)
     out->recoveryEpoch   = __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE);
     out->resets          = __atomic_load_n(&gCp.recoveries, __ATOMIC_RELAXED);
     out->failures        = __atomic_load_n(&gCp.recoveryFailures, __ATOMIC_RELAXED);
+    out->smmuFaults      = __atomic_load_n(&gCp.smmuFaults, __ATOMIC_RELAXED);
 }
 
 void x1eGpuGetPreemptStats(X1EGpuPreemptStats *out)

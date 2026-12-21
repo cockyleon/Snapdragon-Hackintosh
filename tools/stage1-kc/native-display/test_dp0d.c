@@ -22,7 +22,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
 
 enum Scenario { replug, disconnect, failTraining, failAux, changeDuringTraining, manual, otherOwner, moveCable,
                 fastest, noExtension, serviceRestart, stalledUSB, failedRateRestart, failedRateInUse,
-                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB };
+                savedLowRate, savedLowRateRestart, bootADSP, bootNoADSP, overcurrentUSB, postWakeGwdtBusy };
 static struct {
     enum Scenario scenario;
     int tick, policy, port, changes, armed, heartbeat;
@@ -33,7 +33,7 @@ static struct {
 static unsigned simulatedSleep(unsigned seconds)
 {
     assert(seconds == 1);
-    if (sim.armed) return 0;
+    if (sim.armed || (sim.scenario == postWakeGwdtBusy && sim.heartbeat == 20)) return 0;
     assert(sim.heartbeat == 0 || sim.scenario == otherOwner);
     ++sim.tick;
     if (sim.scenario == bootADSP && sim.tick == 10) {
@@ -65,7 +65,7 @@ static unsigned simulatedSleep(unsigned seconds)
 
 static int simulatedDelay(unsigned microseconds)
 {
-    assert(sim.armed && sim.heartbeat == 20 && microseconds > 0);
+    assert((sim.armed || sim.scenario == postWakeGwdtBusy) && sim.heartbeat == 20 && microseconds > 0);
     return 0;
 }
 
@@ -90,7 +90,7 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
         return 0;
     }
     if (!strcmp(name, "debug.x1e_dp0_ctrl")) {
-        assert(in && size == sizeof(int) && sim.armed && sim.heartbeat == 20);
+        assert(in && size == sizeof(int) && (sim.armed || sim.scenario == postWakeGwdtBusy) && sim.heartbeat == 20);
         switch (*(int *)in) {
         case 2:
             if (sim.scenario == bootADSP) assert(sim.tick >= 14 && sim.port == 6);
@@ -150,7 +150,14 @@ static int simulatedSysctl(const char *name, void *out, size_t *length, void *in
     assert(slot);
     if (in) {
         assert(size == sizeof(int));
-        if (slot == &sim.armed) assert(sim.heartbeat == 20);
+        if (slot == &sim.armed) {
+            assert(sim.heartbeat == 20);
+            if (sim.scenario == postWakeGwdtBusy) {
+                assert(*(int *)in == 1);
+                errno = EBUSY;
+                return -1;
+            }
+        }
         if (slot == &sim.heartbeat && !*(int *)in) assert(!sim.armed);
         *slot = *(int *)in;
     } else {
@@ -225,6 +232,8 @@ int main(void)
     assert(sim.starts == 1 && sim.activations == 1);
     simulate(overcurrentUSB);
     assert(sim.recoveries == 0 && sim.activations == 1);
+    simulate(postWakeGwdtBusy);
+    assert(sim.starts == 1 && sim.releases == 0 && sim.activations == 1 && sim.mode == 17 && !sim.armed);
     puts("test_dp0d: ALL_PASSED");
     return 0;
 }

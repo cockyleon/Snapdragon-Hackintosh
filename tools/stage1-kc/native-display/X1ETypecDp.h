@@ -1579,8 +1579,9 @@ static inline bool dpComputeTu(uint32_t pclkKhz, uint32_t bpp, uint32_t lanes, u
 
 static inline bool modeFitsDpuLimits(const VideoMode &m)
 {
-    return m.hdisplay >= 640u && m.hdisplay <= 2560u && (m.hdisplay & 1u) == 0u &&
-           m.vdisplay >= 480u && m.vdisplay <= 1840u && m.pclkKhz > 0u;
+    const bool evenOk = (m.hdisplay <= 2560u) ? ((m.hdisplay & 1u) == 0u) : ((m.hdisplay & 3u) == 0u);
+    return m.hdisplay >= 640u && m.hdisplay <= 3840u && evenOk &&
+           m.vdisplay >= 480u && m.vdisplay <= 2160u && m.pclkKhz > 0u;
 }
 
 static inline uint16_t dpMaxRateMbpsFromCap(uint8_t bwCode)
@@ -1954,9 +1955,10 @@ static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts,
 static inline bool dpuExternalSizeValid(uint64_t width, uint64_t height,
                                         uint32_t targetWidth = 2560u, uint32_t targetHeight = 1600u)
 {
-    if (width < 640u || width > 4096u || (width & 1u) || height < 480u || height > 2560u ||
-        targetWidth < 640u || targetWidth > 2560u || (targetWidth & 1u) ||
-        targetHeight < 480u || targetHeight > 1840u)
+    const bool targetEvenOk = (targetWidth <= 2560u) ? ((targetWidth & 1u) == 0u) : ((targetWidth & 3u) == 0u);
+    if (width < 640u || width > 5120u || (width & 1u) || height < 480u || height > 2560u ||
+        targetWidth < 640u || targetWidth > 3840u || !targetEvenOk ||
+        targetHeight < 480u || targetHeight > 2160u)
         return false;
     if (width > 4u * uint64_t(targetWidth) || uint64_t(targetWidth) > 4u * width ||
         height > 4u * uint64_t(targetHeight) || uint64_t(targetHeight) > 4u * height)
@@ -2083,6 +2085,7 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
         rep.h = imgH;
     }
     const uint32_t pipeCount = dual ? 2u : 1u;
+    const uint32_t mixerWidth = split ? m.hdisplay / 2u : m.hdisplay;
     const uint32_t srcWidth = rep.w / pipeCount;
     const uint32_t dstWidth = (scale ? m.hdisplay : rep.w) / pipeCount;
     const uint32_t srcSize = (rep.h << 16) | srcWidth;
@@ -2097,7 +2100,7 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
         W(pipe + kSsppImgSize, rep.imgSize);
         W(pipe + kSsppSrcXy, (rep.sy << 16) | (rep.sx + part * srcWidth));
         W(pipe + kSsppOutSize, outSize);
-        W(pipe + kSsppOutXy, part * dstWidth);
+        W(pipe + kSsppOutXy, (split && dual) ? (part * mixerWidth) : (part * dstWidth));
         if (!dma) dpuMirrorScaler(mdp, pipe, srcSize, outSize);
         for (uint32_t c = 0; c < 3u; ++c) {            /* SW pixel extension: none, fetch the rectangle */
             W(pipe + 0x100u + 0x10u * c, 0u);
@@ -2108,7 +2111,6 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
 
     /* LM_2: LM_0's blend configuration, full-width output, left mixer */
     rep.lmOp = opaque ? 2u : (R(kMdpLm0 + kLmOpMode) & ~(1u << 31));
-    const uint32_t mixerWidth = split ? m.hdisplay / 2u : m.hdisplay;
     for (uint32_t side = 0; side <= static_cast<uint32_t>(split); ++side) {
         const uint32_t base = side ? kMdpLm3 : kMdpLm2;
         for (uint32_t off = 0x20u; off < kLmCopyEnd; off += 4u) W(base + off, R(kMdpLm0 + off));

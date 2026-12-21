@@ -1157,6 +1157,7 @@ static IOMemoryMap *gX1EGwdtCtrlMap = nullptr;
 static volatile uint32_t *gX1EGwdtRefreshReg = nullptr;
 static volatile uint32_t *gX1EGwdtCtrlReg = nullptr;
 static volatile int gX1EHwWdogState = 0;
+static volatile bool gX1EHwWdogBorrowed = false;
 static volatile int gX1EHbWdogSecs = 0;
 static uint64_t gX1EHbWdogDeadlineAbs = 0;
 static thread_call_t gX1EHbWdogCall = nullptr;
@@ -1261,8 +1262,28 @@ static int x1eSetHardwareWatchdogLocked(int value)
 {
     if (!x1eGwdtMapLocked()) return EIO;
     const bool owned = __atomic_load_n(&gX1EHwWdogState, __ATOMIC_ACQUIRE) != 0;
+    const bool borrowed = __atomic_load_n(&gX1EHwWdogBorrowed, __ATOMIC_ACQUIRE);
     const uint32_t before = gX1EGwdtCtrlReg[0];
-    if ((before & 1u) && !owned) return EBUSY;
+    if (value == 0 && borrowed) {
+        // Release a borrowed external GWDT (e.g. x1e-sleep 180s post-wake escort) without disarming it.
+        __atomic_store_n(&gX1EHwWdogBorrowed, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EHwWdogState, 0, __ATOMIC_RELEASE);
+        IOLog("[X1E-HW-WDOG] released borrowed external GWDT (WCS=0x%x unchanged)\n", before);
+        return 0;
+    }
+    if ((before & 1u) && !owned) {
+        if (value == 1) {
+            // An external kernel owner (such as x1e-sleep's post-wake GWDT escort) already has GWDT armed:
+            // refresh it and borrow hardware protection so x1e-dp0d / rate switch succeeds immediately after wake.
+            gX1EGwdtRefreshReg[0] = 1u;
+            __builtin_arm_dsb(0xf);
+            __atomic_store_n(&gX1EHwWdogBorrowed, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gX1EHwWdogState, 1, __ATOMIC_RELEASE);
+            IOLog("[X1E-HW-WDOG] borrowed active external GWDT (WCS=0x%x)\n", before);
+            return 0;
+        }
+        return EBUSY;
+    }
     if (value && !(before & 1u)) {
         gX1EGwdtCtrlReg[2] = kX1EGwdtOffset;
         if (((gX1EGwdtCtrlReg[0xfccu / 4u] >> 16) & 0xfu) == 1u)
@@ -5503,6 +5524,17 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         const uint64_t tStart = x1eSleepCoordNowMs();
         uint64_t hidMs = 0, gpuMs = 0, cpuMs = 0;
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
+        if (auto *dpSt = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE)) {
+            bool dpBusy = false;
+            if (dpSt->lock) IOLockLock(dpSt->lock);
+            dpBusy = dpSt->pipeActive || dpSt->route.saved || dpSt->retimerSaved;
+            if (dpSt->lock) IOLockUnlock(dpSt->lock);
+            if (dpBusy) {
+                const int rc14 = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(14) : ENODEV;
+                const int rc19 = x1e_typec_dp::runCtrl(19, gX1EDpConnectors);
+                IOLog("[x1e-sleep] PreSleep detached external DP0 (rc14=%d rc19=%d)\n", rc14, rc19);
+            }
+        }
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
             __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 0, __ATOMIC_RELEASE);
@@ -10650,23 +10682,24 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
     } else {
         char err[128] = {};
         uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
-        const bool modeFits = modeFitsDpuLimits(st->mode) &&
-            st->mode.hdisplay <= fVideo.v_width && st->mode.vdisplay <= fVideo.v_height;
+        const bool modeFits = modeFitsDpuLimits(st->mode);
         const bool extend = __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && fExternalHead &&
             fExternalHead->fDpuRefreshGate && modeFits && opts == kDesktopOptions;
-        if ((opts & kMirOptWideBus) && st->mode.pclkKhz <= 300000u) {
+        if ((opts & kMirOptWideBus) && st->mode.pclkKhz <= 300000u && st->mode.hdisplay <= 2560u) {
             const uint32_t hsw = st->mode.hsyncEnd - st->mode.hsyncStart;
             const uint32_t hbp = (st->mode.htotal - st->mode.hsyncEnd) + (st->mode.hsyncStart - st->mode.hdisplay);
             if ((st->mode.hdisplay & 1u) || (hsw & 1u) || (hbp & 1u) || (st->mode.pclkKhz & 1u)) opts &= ~kMirOptWideBus;
         }
-        if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
+        if ((extend || st->mode.pclkKhz > 300000u || st->mode.hdisplay > 2560u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
         const uint32_t control = mirrorCtl(opts);
         const uint32_t internalFetch = fDpuMdp[(kMdpCtl0 + kCtlFetchActive) / 4u];
         const bool conflict = ((opts & (kMirOptDma1 | kMirOptCursor)) && (!(gX1ECursorFix & 8) ||
                               (internalFetch & 2u))) || ((opts & (kMirOptDualFetch | kMirOptCursor)) &&
                               gX1ECursorPipe == 1) || ((opts & kMirOptDualFetch) && (internalFetch & (1u << 18)));
-        const bool supported = modeFits;
+        const bool wideModeOk = (st->mode.hdisplay <= 2560u) ||
+            ((opts & (kMirOptSplit | kMirOptDualFetch | kMirOptWideBus)) == (kMirOptSplit | kMirOptDualFetch | kMirOptWideBus));
+        const bool supported = modeFits && wideModeOk;
         rc = (on || conflict) ? EBUSY : (!supported ? EINVAL : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts));
         if (rc != 0) {
             snprintf(st->status, sizeof(st->status), "mirror %s", on ? "err=already_on" : conflict ?

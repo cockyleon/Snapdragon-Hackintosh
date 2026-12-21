@@ -2235,6 +2235,7 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuDcvsWakeBoosts", dcvs.wakeBoosts, 64);
     svc->setProperty("X1EGpuRecoverEnabled", rec.enabled);
     svc->setProperty("X1EGpuResets", rec.resets, 64);
+    svc->setProperty("X1EGpuSmmuFaults", rec.smmuFaults, 64);
     svc->setProperty("X1EGpuRecoveryFailures", rec.failures, 64);
     svc->setProperty("X1EGpuRecoveryEpoch", rec.recoveryEpoch, 32);
     svc->setProperty("X1EGpuPoisoned", rec.poisoned);
