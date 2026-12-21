@@ -4607,7 +4607,7 @@ static int x1eAudioCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAudioCtrlSysctl, "I",
-            "X1E AudioReach (1=tone, 2=mic, 4=stop, 60=30s DOUT trial, 61=restore)");
+            "X1E AudioReach (1=tone, 2=mic, 4=stop, 60=30s DOUT trial, 61=restore, 62=reinit-amps)");
 
 static volatile uint32_t gX1EDpuSleepMode = 1u; /* M3: 默认 0 保亮屏，可热切 1 实测停 DPU INTF_5 扫描 */
 static volatile uint32_t gX1EDpuIntfPaused = 0u;

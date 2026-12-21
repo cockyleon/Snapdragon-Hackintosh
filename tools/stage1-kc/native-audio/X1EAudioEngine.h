@@ -329,6 +329,7 @@ struct EngineState {
     volatile uint64_t wakeOk = 0;
     volatile uint64_t lastSleepMs = 0;
     volatile uint64_t lastWakeMs = 0;
+    volatile uint64_t wakeAmpReinits = 0;
 
     IOLock *lock = nullptr;
     // GPR RX answer ring (filled on GLINK poll thread, consumed on audio thread)
@@ -1275,6 +1276,65 @@ static void initWsaAndSwr()
           gEng.ampSupplyCfg[0], gEng.ampSupplyCfg[1], gEng.ampSupplyCfg[2], gEng.ampSupplyCfg[3]);
 }
 
+static uint32_t reinitWsa884xAmps()
+{
+    if (!gEng.swr0.mmio.va && !gEng.swr2.mmio.va)
+        return 0u;
+    bool pulsedSdN = false;
+    auto pulseSdNOnce = [&]() {
+        if (pulsedSdN || !gEng.lpiMap.va)
+            return;
+        pulsedSdN = true;
+        const uintptr_t lpi = gEng.lpiMap.va;
+        wr32(lpi, 12u * 0x1000u + 4u, 0u);
+        wr32(lpi, 13u * 0x1000u + 4u, 0u);
+        IOSleep(10);
+        wr32(lpi, 12u * 0x1000u + 4u, 2u);
+        wr32(lpi, 13u * 0x1000u + 4u, 2u);
+        IOSleep(15);
+    };
+
+    uint32_t inited = 0u;
+    const struct { SwrMaster *swr; uint64_t phys; unsigned baseIdx; } buses[2] = {
+        { &gEng.swr0, kWsa0SwrPhys, 0u },
+        { &gEng.swr2, kWsa2SwrPhys, 2u },
+    };
+    for (unsigned b = 0; b < 2u; ++b) {
+        SwrMaster &swr = *buses[b].swr;
+        if (!swr.mmio.va)
+            continue;
+        uint32_t devSt = 0u;
+        for (unsigned i = 0; i < 10u; ++i) {
+            devSt = rd32(swr.mmio.va, 0x1090u);
+            if ((devSt & 0x3Cu) == 0x14u)
+                break;
+            IOSleep(5);
+        }
+        if ((devSt & 0x3Cu) != 0x14u) {
+            pulseSdNOnce();
+            (void)swr.bringUp(buses[b].phys);
+            devSt = rd32(swr.mmio.va, 0x1090u);
+        }
+        swr.linkStatus = rd32(swr.mmio.va, 0x5064u);
+        swr.devStatus = devSt;
+        for (uint8_t dev = 1; dev <= 2; ++dev) {
+            if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u)
+                continue;
+            initWsa884xChip(swr, dev,
+                            gEng.ampOtpId[buses[b].baseIdx + (dev - 1u)],
+                            gEng.ampSupplyCfg[buses[b].baseIdx + (dev - 1u)]);
+            inited++;
+        }
+    }
+    sampleAmplifiers();
+    if (inited > 0u)
+        __atomic_add_fetch(&gEng.wakeAmpReinits, 1ULL, __ATOMIC_RELAXED);
+    IOLog("X1EAudio: reinitWsa884xAmps inited=%u swr0=0x%x swr2=0x%x vphx=%x/%x/%x/%x\n",
+          inited, gEng.swr0.devStatus, gEng.swr2.devStatus,
+          gEng.ampSupplyCfg[0], gEng.ampSupplyCfg[1], gEng.ampSupplyCfg[2], gEng.ampSupplyCfg[3]);
+    return inited;
+}
+
 static void bringUpLpassHardware()
 {
     gEng.stage = 41;
@@ -1727,6 +1787,11 @@ static void workerThread(void *, wait_result_t)
             cancelDout();
         } else if (sreq == 60u) {
             startDoutTrial();
+        } else if (sreq == 62u) {
+            const bool wasActive = gEng.speakersActive;
+            if (wasActive) disableSpeakersHardware();
+            (void)reinitWsa884xAmps();
+            if (wasActive) enableSpeakersHardware();
         } else if (sreq && (gEng.spkRunning || gEng.micRunning || gEng.stage == 70)) {
             IOLog("X1EAudio: ignored repeated bring-up step %u while serving\n", sreq);
         } else if (sreq == 10u) {
@@ -1856,6 +1921,11 @@ static inline void resumeFromSystemSleep()
         __atomic_fetch_and(&shared->sleepQuiesceMask, ~(1u << 6), __ATOMIC_RELEASE);
     if (__atomic_load_n(&gEng.railsOff, __ATOMIC_ACQUIRE) != 0u) {
         setWsaRailsPower(true);
+        // Cutting ldob15 (vdd-1p8) / ldob12 (vdd-io) during sleep resets all 4 WSA8845 chips to POR
+        // defaults (wiping kInitTable DSM/Boost, CONFIG_2S UVLO overrides, and write-only ANA_WO_CTL_0).
+        // Re-program all 4 chips while workerThread is still parked so speakers work immediately on wake.
+        IOSleep(15);
+        (void)reinitWsa884xAmps();
     }
     __atomic_store_n(&gEng.parkReq, 0u, __ATOMIC_RELEASE);
     if (gEng.lock) {
@@ -1866,15 +1936,16 @@ static inline void resumeFromSystemSleep()
     __atomic_store_n(&gEng.suspended, 0u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gEng.wakeOk, 1ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&gEng.lastWakeMs, nowMs() - t0, __ATOMIC_RELEASE);
-    IOLog("X1EAudio: PostWake done in %llu ms (rail=0x%x)\n",
+    IOLog("X1EAudio: PostWake done in %llu ms (rail=0x%x reinit=%llu)\n",
           static_cast<unsigned long long>(__atomic_load_n(&gEng.lastWakeMs, __ATOMIC_RELAXED)),
-          gEng.railMask);
+          gEng.railMask,
+          static_cast<unsigned long long>(__atomic_load_n(&gEng.wakeAmpReinits, __ATOMIC_RELAXED)));
 }
 
 static inline void formatSleepStats(char *buf, size_t cap)
 {
     snprintf(buf, cap,
-             "mode=%u susp=%u parked=%u rails_off=%u rail=0x%x sleep_ok=%llu wake_ok=%llu last_sleep_ms=%llu last_wake_ms=%llu",
+             "mode=%u susp=%u parked=%u rails_off=%u rail=0x%x sleep_ok=%llu wake_ok=%llu reinit=%llu last_sleep_ms=%llu last_wake_ms=%llu",
              __atomic_load_n(&gEng.sleepMode, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gEng.suspended, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gEng.workerParked, __ATOMIC_ACQUIRE),
@@ -1882,6 +1953,7 @@ static inline void formatSleepStats(char *buf, size_t cap)
              gEng.railMask,
              static_cast<unsigned long long>(__atomic_load_n(&gEng.sleepOk, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&gEng.wakeOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gEng.wakeAmpReinits, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&gEng.lastSleepMs, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&gEng.lastWakeMs, __ATOMIC_RELAXED)));
 }
