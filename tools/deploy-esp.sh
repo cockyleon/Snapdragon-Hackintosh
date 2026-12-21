@@ -41,6 +41,14 @@ for f in "${sources[@]}"; do
   [ -s "$f" ] || { echo "missing or empty $f (build it first)" >&2; exit 1; }
 done
 python3 "$ROOT/tools/check-bootargs-len.py" "$ROOT/config/unixnu.toml"
+# Guard against accidentally deploying a stale legacy (Darwin 25.5.0 / pre-PR#29) KC when x1e-sleep=1 is active.
+if grep -q 'x1e-sleep=1' "$ROOT/config/unixnu.toml"; then
+  if ! grep -aqF 'x1e_sleep_pd_mode' "$KC_OUT/kc-x1e.macho" || ! grep -aqF 'Darwin Kernel Version 27.3.0:' "$KC_OUT/kc-x1e.macho"; then
+    echo "ERROR: $KC_OUT/kc-x1e.macho lacks Darwin 27.3.0 / PR #29 deep-sleep (x1e_sleep_pd_mode) while unixnu.toml enables x1e-sleep=1." >&2
+    echo "Hint: rebuild & deploy with X1E_KC_PROFILE=26C60 and --kc-profile 26C60." >&2
+    exit 1
+  fi
+fi
 TOTAL=$(du -cb "${sources[@]}" | tail -1 | cut -f1)
 FREE=$(( $(stat -f -c '%a*%S' "$ESP") ))
 echo "ESP $ESP: need $((TOTAL / 1048576)) MiB, free $((FREE / 1048576)) MiB"

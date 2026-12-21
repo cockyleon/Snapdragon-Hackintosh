@@ -41,7 +41,7 @@
 | 优先级 | 任务 ID | 任务名称 | 暂缓原因 | 任务文档 |
 | :---: | :--- | :--- | :--- | :--- |
 | **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游已于 `c0d3d98` 开源（默认 `X1E_USB4=0`），但仅含 Host Router/XDomain/雷电网桥（缺 PCIe/USB3/DP 隧道）；运行期启用与 DP/USB3 端口独占、PR #29 深睡（无同步休眠钩子/RPMh 不撤票/SMMU 未重建）及 `T03` 续航存在中高风险，暂缓合入日用 KC | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
-| **P2** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用 1080p 扩展桌面） | 🔧 **`ba0fb866` KC 已在 Linux 重编并离线校验全绿（含 GPU/HFI/`boot.sh` 防崩溃修复 + LTTPR/TPS4 修复，待确认写入 `/boot` 实测）**：本机 Linux `/dev/drm_dp_aux1` 实锤 PS8830 为 1-LTTPR Non-Transparent（`0xF0000=20.1e.80.aa`）；合入 LTTPR 逐段训练与 `outReply` 诊断并对照 `msm.ko` 修正 `kDpStateTps4`（`0x10->0x08` / `1<<6`），ASan+UBSan 全绿 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
+| **P2** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用 1080p 扩展桌面） | 🔧 **已重编真 `26C60`（Darwin `27.3.0` + PR #29 深睡）KC `0511cc3b` 并部署 `/boot` ESP，待切回 macOS 复测深睡与 HDMI**：复盘 `ba0fb866` 合盖重启系构建/部署漏传 `X1E_KC_PROFILE=26C60` / `--kc-profile 26C60` 误链旧版 `legacy`（`12-19` Darwin `25.5.0`，无 PR #29 深睡与 GWDT 修复）所致；已为 `deploy-esp.sh` 加装门禁并更正 `ENV-AND-RULES.md`，现以真 `26C60` 内核重编并部署 `0511cc3b`（含 LTTPR/TPS4 + GPU/HFI 修复） | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |
 
 ---

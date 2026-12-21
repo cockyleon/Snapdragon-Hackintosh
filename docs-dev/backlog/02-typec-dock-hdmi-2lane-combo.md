@@ -17,7 +17,7 @@ updated: 2026-12-21
 
 # B02：USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用扩展桌面）
 
-> **当前状态（2026-12-21）**：**`4f0061c4` KC 在 macOS 实测已精准定位根因**：写 `0x100..0x104` 全部成功，唯独读 `0x202` 报 `aux(op=5 rc=-11 intr=0x1000)`（NACK/DEFER）。在 Omarchy Linux 7.3.6 实时读取本机 `/dev/drm_dp_aux1`（`DELL E2417H` 在线）**实锤确认**板载 PS8830 为 **1-LTTPR Non-Transparent 模式**（`0xF0000 = 20 1e 80 aa 04 00 01 07`、`0xF0030 = 77 04 01`、`0x100 = 14 82 ... 10 01`、`0x202 = 77 00 01`）。现已合入 macOS 侧未提交的 **LTTPR 逐段训练（`0xF0003=0x55->0xAA`、`LTTPR1 -> DPRX`、保宿主 QMP PHY 摆幅、失败回退 Transparent、`outReply` 原始回复字节诊断）**，并对照本机 `msm.ko` 反汇编修正致命位错误 **`kDpStateTps4`（`0x10 -> 0x08`、`MAINLINK_READY` `1<<7 -> 1<<6`）**；Linux ASan+UBSan 全绿，已基于纯净 `dev`（含 `0646c29` GPU 复位/HFI/`boot.sh` 防崩溃修复，排除 `feat/adaptive-power`）重编校验新版 `26C60` KC（**`ba0fb8662a6dec35...`**），待确认部署 `/boot` ESP 后切回 macOS 实测点亮。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
+> **当前状态（2026-12-21）**：**`ba0fb866` 合盖睡眠硬重启已 100% 定位根因并修复重编为真 `26C60` KC `0511cc3b`（已部署 `/boot` ESP，待切回 macOS 复测）**：`17:57` 重编 `ba0fb866` 与 `17:59` 部署时因漏传 `X1E_KC_PROFILE=26C60` / `--kc-profile 26C60`，误链入了 `12-19` 的旧版 `legacy` 内核（`Darwin 25.5.0`，不含 `0046` PR #29 原生深睡与 GWDT 基址修复，iSC 实测打出 `[x1e-sleep] init: ... stage=3 flags=0` 与 `armed shutdown watchdog (15 s)`），合盖即触发旧 S2Idle + 反向 GWDT 硬重启。现已在 `tools/deploy-esp.sh` 加装 `Darwin 27.3.0` + `x1e_sleep_pd_mode` 强制门禁、更正 `ENV-AND-RULES.md`，并以 `X1E_KC_PROFILE=26C60 KC_ONLY=1` 重编并部署新版 **`0511cc3b2f2de9f5...`**（含 PR #29 原生深睡 + `0646c29` GPU/HFI 修复 + `d579ed6` LTTPR/TPS4 修复）。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
 
 ---
 
@@ -129,12 +129,29 @@ updated: 2026-12-21
     - 保留合并版 4-module `build/efi/kc-x1e.macho.trustcache`（`d752344c...`）；
     - `verify_stage1.py` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；`check-bootargs-len.py` -> `370/1023 bytes`。
 
-### 4.5 待执行：确认部署 `/boot` ESP + macOS 复测
-1. **确认后在 Omarchy Linux 部署 `/boot` ESP**：
+### 4.5 `ba0fb866` 合盖硬重启复盘与真 `26C60` KC（`0511cc3b`）重编部署（2026-12-21 实测定位 + 已部署待复测）
+- **实测现象（`实测`）**：`17:59` 部署 `ba0fb866` 后进 macOS（`~18:00–18:07`），合盖睡眠等风扇停转后不久风扇重新起转，开盖已进入跑码重启画面（`18:07:53` 自动经 UniXNU 默认项重进 macOS，APFS 日志显示 `disk0s4 reloading after unclean unmount, checkpoint xid 185740, superblock xid 184331`）。
+- **根因实锤（`实测`）**：
+  - iSC 日志环显示 `ba0fb866` 实际运行的是 `[x1e-sleep] init: enable=1 poll=50 ms max_s=0 kbd=1 stage=3 flags=0` 与 `[x1e-reboot] armed shutdown watchdog (15 s)`；
+  - 核查二进制确认 `17:57` 构建 `build/efi/kc-x1e.macho` (`ba0fb866`) 时漏传 `X1E_KC_PROFILE=26C60`，导致 `build-kc-x1e.sh` 默认走 `legacy` 链接了 `12-19 01:13` 的旧 `Darwin Kernel Version 25.5.0` 内核（`2bf12655`，不含 `0046` PR #29 深度睡眠与 GWDT 修复），且 `deploy-esp.sh` 亦未传 `--kc-profile 26C60` 将该旧核 KC 刷入 `/boot`。
+- **修复与重新构建部署（`实测` PASS）**：
+  - 为 `tools/deploy-esp.sh` 增加门禁：`unixnu.toml` 启用 `x1e-sleep=1` 时强制校验目标 KC 必含 `Darwin Kernel Version 27.3.0:` 与 `x1e_sleep_pd_mode`，否则拒绝部署；同步更正 `docs-dev/ENV-AND-RULES.md` 构建/部署命令；
+  - 执行 `X1E_KC_PROFILE=26C60 KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh` 重编真 `26C60` KC（基于 `12-21 01:05` `8ef63540` `Darwin 27.3.0` PR #29 内核）：
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho` SHA-256：**`0511cc3b2f2de9f530aeca97a26642f4ff7771bdd9b5ac9aa0f51e8c5938b6b3`**（确认含 `Darwin Kernel Version 27.3.0:`、`x1e_sleep_pd_mode`、`[x1e-sleep] psci probe:`、`HANG RECOVERY skipped`、`lttpr`）；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.adt` SHA-256：`41f8f120a046e8a8715cc0b41cc135725b20ff8f672f28762c186761dc72c457`；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.gpuaddon` SHA-256：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
+    - `build/xnu-x1e/26C60/efi/kc-x1e.macho.trustcache` SHA-256：`d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
+    - `verify_stage1.py --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；`check-bootargs-len.py` -> `370/1023 bytes`；
+  - 执行 `sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60` 完成 ESP 备份、写入与 SHA-256 校验（`BootOrder` 不变）。
+
+### 4.6 待执行：切回 macOS 复测（深睡 + HDMI）
+1. **先确认真 `26C60` PR #29 内核已上线且合盖深睡正常**：
    ```bash
-   sudo bash ~/Snapdragon-Hackintosh/tools/deploy-esp.sh --esp /boot
+   uname -a
+   sysctl debug.x1e_sleep_pd_mode machdep.x1e_sleep
    ```
-2. **切回 macOS 实机核对**：
+   - 确认 `Darwin Kernel Version 27.3.0` 与 `debug.x1e_sleep_pd_mode = 4`，再做 1 次合盖深睡与开盖秒醒验证。
+2. **复测外接扩展坞 HDMI**：
    ```bash
    tail -n 30 /var/log/x1e-dp0.log
    sysctl debug.x1e_typec_status debug.x1e_dp0_port debug.x1e_dp0_changes debug.x1e_dp0_status

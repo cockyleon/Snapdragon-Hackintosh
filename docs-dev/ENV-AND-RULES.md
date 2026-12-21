@@ -64,13 +64,14 @@
     ```bash
     sudo bash ~/Snapdragon-Hackintosh/tools/fetch-xnu-log.sh build/xnu-crash-$(date +%Y%m%d-%H%M%S).log
     ```
-- **常用 Linux 构建与部署命令**：
+- **常用 Linux 构建与部署命令（务必显式指定 `26C60` Profile，否则会默认回落到旧版 `legacy` Darwin 25.5.0 内核！）**：
   - 仅重链 kext / KC（不改 XNU 内核本体）：
     ```bash
-    KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
-    python3 tools/stage1-kernel/verify_stage1.py
-    sudo bash tools/deploy-esp.sh --esp /boot
+    X1E_KC_PROFILE=26C60 KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
+    python3 tools/stage1-kernel/verify_stage1.py --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt
+    sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60
     ```
+  - 说明：`build-kc-x1e.sh` 未设 `X1E_KC_PROFILE` 时默认走 `legacy`（`build/xnu-x1e/kernel-x1e-kc.macho`，旧版无 PR #29 深睡的 `25.5.0` 内核），`deploy-esp.sh` 已加门禁校验（`unixnu.toml` 含 `x1e-sleep=1` 时拒绝部署缺少 `Darwin 27.3.0` / `x1e_sleep_pd_mode` 的 KC）。
   - 交叉编译 NativeMetal `91d38c1`：
     ```bash
     SKIP_RUST=1 bash tools/stage4-native-metal/build-bundle-91d38c1-linux.sh
