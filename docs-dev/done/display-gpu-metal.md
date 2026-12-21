@@ -20,7 +20,7 @@
   - **已落地修复**：
     1. [X1EAdrenoCp.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp)：新增 `gCp.resetting` 原子标志阻断 `RBBM_SW_RESET_CMD` 期间 `gpuIrqHandler` 硬中断访问 GX MMIO；将 `x1eGpuWaitFence`（IRQ `FAST HANG` / IRQ `TIMEOUT` / poll `TIMEOUT`）所有 `gpuRd` 全部收口至 `cpLockAcquire(5u)` 锁内并校验 `!slumbering && x1eGmuIsGxPowered()`；`recoverHungGpuLocked()` 入口校验 GX 上电、在 GBIF halt 前先终止并清除已挂起 SMMU CB0 故障（`CB0_RESUME=1` + W1C `CB0_FSR`），并在 `wakeFromSlumberLocked()` 原地复位同步加 `gCp.resetting` 护栏；
     2. [X1EGpuSlumberPolicy.h](../../tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h) + [X1EAdrenoGmu.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp)：`initHfiQueues()` 启动清零 CMD/RSP/DBG 三环，抽出 `consumeHfiRspStep()` 对每条已消费/重同步的 F2H 响应槽清零，并对 16 B 对齐尾槽（`ridx % 4 == 3` 且 `rDwords == 0`）按 1 dword 跳过清零而不丢弃后续有效 ACK；
-  - **验证（`实测` PASS）**：Linux ASan+UBSan `test_gpu_slumber`（含新增 HFI 响应环残留 `0x8` + 后继 ACK 不丢 + 绕环单测）、`test_gpu_dcvs`、`test_gpu_route2` 全绿；`KC_ONLY=1` 编出 `kc-x1e.macho`（`688c159f...`），`verify_stage1.py` 与 `check-bootargs-len.py` 全绿（待确认部署 `/boot` ESP 后实机复测）。
+  - **验证（`实测` PASS）**：Linux ASan+UBSan `test_gpu_slumber`（含新增 HFI 响应环残留 `0x8` + 后继 ACK 不丢 + 绕环单测）、`test_gpu_dcvs`、`test_gpu_route2` 全绿；已切回纯净 `dev` 重编不含 `feat/adaptive-power` 的 `26C60` KC：`kc-x1e.macho`（`af4964715c32f4d7f965f463d1702dc87ea890ce3bb73a47fbbb9588a9769c5e`）、`kc-x1e.macho.adt`（`a9cc5460...`）、保留合并版 4-module `trustcache`（`d752344c...`），`verify_stage1.py` 与 `check-bootargs-len.py`（`370/1023 B`）全绿（待确认部署 `/boot` ESP 后实机复测）。
 - **实测结论**：`3fd40792` 冷启直达桌面零卡 `X1EBacklight`、Slumber 热唤醒 `4.19–4.61 ms`（`fail=0`），连续 5 轮 `pmset displaysleepnow` 与 13 轮强制 Slumber 压测及多轮 `pd_mode=4` 整簇断电深睡中 DPU/eDP D3 100% 零错（`ls=77.77.01`）、`WindowServer` 稳定零卡死；Geekbench 7 Metal ~19k–21k 零 GPU reset。
 
 ---
