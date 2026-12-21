@@ -161,34 +161,34 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
     2. **离电放宽调频器内核唤醒周期**：`govTickIntervalMs()` 将 `gov=4` 周期由 `6/16 ms`（`167 Hz`）放宽至 **`16/32 ms`（`62.5/31 Hz`）**，减少 `62–81%` 调频唤醒；
     3. **保留可选低电量封顶接口**：`debug.x1e_cpufreq_batt_max_opp`（默认 `12` 不限速，手动降为 `8/7` 即低电量模式）、`debug.x1e_cpufreq_max_opp`（默认 `12`），`debug.x1e_cpufreq_clusters` 追加 `cap=... batt=... eco=...`。
   - **宿主单测（`实测` PASS）**：`clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined tools/stage1-kc/native-display/test_cpufreq_policy.cpp` → **`test_cpufreq_policy: ALL PASSED (15/15)`**。
-  - **Linux 一键编译部署命令（下回切 Linux 直接跑）**：
-    ```bash
-    git pull --ff-only origin dev
-    X1E_KC_PROFILE=26C60 KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
-    python3 tools/stage1-kernel/verify_stage1.py --macho build/xnu-x1e/26C60/efi/kernel-x1e.macho --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt
-    sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60
-    ```
-- [ ] **L2-2 亮屏运行时 PCIe ASPM L1 / L1SS（NVMe + Wi-Fi WCN7850，潜在收益 `~1–1.8 W`，零性能损失；源码 + UBSan 单测已合入 `dev`，默认安全启动待实机热测验证）**：
+  - **实机状态（`2026-12-21 13:13`，`实测` 新 KC 已上线）**：`debug.x1e_cpufreq_max_opp=12`、`debug.x1e_cpufreq_batt_max_opp=12`、`debug.x1e_cpufreq_batt_eco=1` 已生效，`debug.x1e_cpufreq_clusters` 正确输出 `cap=12(3417600kHz) batt=0 eco=0`（当前插电 `ext=Yes`）；待拔电实测 `batt=1 eco=1` 下的稳态亮屏功耗（与 `12.1–12.6 W` 基线对照）。
+- [ ] **L2-2 亮屏运行时 PCIe ASPM L1 / L1SS（NVMe + Wi-Fi WCN7850，潜在收益 `~1–1.8 W`，零性能损失；✅ `2026-12-21` 单变量实机热测全绿 PASS，待离电长测稳态后可改默认开启）**：
   - **已实现改动**（[X1EBoardPower.h](../../tools/stage1-kc/native-display/X1EBoardPower.h) + [X1ENVMeBlock.cpp](../../tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp) + [X1EWifi.cpp](../../tools/stage1-kc/native-wifi/X1EWifi.cpp) + [test_sleep_board_power.cpp](../../tools/stage1-kc/native-display/test_sleep_board_power.cpp)）：
-    1. 新增 `x1e_board_pwr::pcieAspmSetMode()` 统一处理 `0 ↔ 1(L1) ↔ 2(L1+L1SS)` 切换，严格先恢复启动态原始寄存器再应用新档位，与系统睡眠/唤醒自动衔接（如运行态 `L1` 进睡自动升 `L1+L1SS`，醒后自动退回运行态 `L1`）；
-    2. 新增两个免 `sudo` 热切开关（默认 `0` 保证冷启 100% 安全，亦支持 boot-arg `x1e-nvme-aspm-runtime` / `x1e-wifi-aspm-runtime`）：
-       - `debug.x1e_nvme_aspm_runtime`（`0=off, 1=L1, 2=L1+L1SS`，`debug.x1e_nvme_aspm_stats` 追加 `rt=` 字段）
-       - `debug.x1e_wifi_aspm_runtime`（`0=off, 1=L1, 2=L1+L1SS`，`debug.x1e_wifi_aspm_stats` 追加 `rt=` 字段）
-    3. **宿主单测（`实测` PASS）**：`test_sleep_board_power.cpp`（`-Wall -Wextra -Werror -fsanitize=undefined`）`test_pcie_aspm` 新增 `L1 -> sleep L1+L1SS -> wake L1 -> off` 全链路验证全绿；
-    4. **编入 KC 后单变量验证顺序**：先单独热开 `sysctl -w debug.x1e_nvme_aspm_runtime=1` 跑高强度磁盘读写 + 15 分钟功耗对比，稳后再单测 `=2` 与 `debug.x1e_wifi_aspm_runtime=1`；确认零稳定性风险后再改为默认开启。
-- [ ] **L2-3 `VPU33` 空闲自动断电 + 睡眠断电（亮屏 + 深睡双收益，零性能损失；源码已合入 `dev` 默认开启，待 Linux `KC_ONLY=1` 编入 KC 实机验证）**：
+    1. 新增 `x1e_board_pwr::pcieAspmSetMode()` 与免 `sudo` 热切 `debug.x1e_nvme_aspm_runtime` / `debug.x1e_wifi_aspm_runtime`（默认 `0` 安全启动，支持 `1=L1`、`2=L1+L1SS` 及 boot-arg），与睡眠/唤醒无缝衔接；
+    2. **单变量实机验收（`2026-12-21 13:14–13:15`，`实测` 全绿 PASS）**：
+       - **NVMe `rt=1`（L1）**：`rp lctl=0x4a` / `ep lctl=0x142`（L1+ClockPM 生效），32 MiB 写入+fsync+回读 SHA-256 全匹配（写 **`564.1 MiB/s`** / 读 **`1143.5 MiB/s`**）；
+       - **NVMe `rt=2`（L1+L1SS）**：`applied=2`，空闲 `1.5 s` 落入 L1.2 后唤醒回读 32 MiB SHA-256 全匹配（写 **`531.6 MiB/s`** / 读 **`822.9 MiB/s`**）；
+       - **Wi-Fi `rt=1`（L1）**：`rp lctl=0x4a` / `ep lctl=0x42`（且 UEFI 既置 L1SS `ctl=0x40a0460f/0x40a0000f`），`ping 223.5.5.5` **`5/5` 零丢包**（min `8.999 ms`）；
+       - **下一步**：拔电长跑实测亮屏功率降幅并做一次合盖深睡/唤醒闭环，确认零回归后可把默认 `runtime` 改为开机直开。
+- [x] **L2-3 `VPU33` 空闲自动断电 + 睡眠断电（亮屏 + 深睡双收益，零性能损失；✅ `2026-12-21` 实机验收全绿 PASS）**：
   - **已实现改动**（[X1EVpu33Engine.h](../../tools/stage1-kc/native-video/X1EVpu33Engine.h) + [X1EVpu33Decoder.h](../../tools/stage1-kc/native-video/X1EVpu33Decoder.h) + [X1EGopDisplay.cpp](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp)）：
-    1. **空闲 `10 s` 自动断电**：任意编码/解码会话关闭或自检结束后，若无活动/隔离会话，延迟 `10 s`（免 `sudo` 可调 `debug.x1e_vpu_idle_sec`，`0=关闭`，支持 boot-arg `x1e-vpu-idle-sec`）自动执行硬件已验证的 `powerOffVpuLocked()`（关断 `MVS0 + MVS0C` 双 GDSC、停 PLL0、切 XO）+ `QCOM_SCM_PAS_SHUTDOWN(9)`，保留 SMMU 页表与 4 MiB HFI UC 映射（不触碰共享 `mxc/mmcx/MM1` 轨）；
+    1. **空闲 `10 s` 自动断电**：任意编码/解码会话关闭或自检结束后，若无活动/隔离会话，延迟 `10 s`（免 `sudo` 可调 `debug.x1e_vpu_idle_sec`，`0=关闭`，支持 boot-arg `x1e-vpu-idle-sec`）自动执行 `powerOffVpuLocked()`（关断 `MVS0 + MVS0C` 双 GDSC、停 PLL0、切 XO）+ `QCOM_SCM_PAS_SHUTDOWN(9)`，保留 SMMU 页表与 4 MiB HFI UC 映射（不触碰共享 `mxc/mmcx/MM1` 轨）；
     2. **按需无感唤醒（零性能损失）**：`isReady()` 在 `idleSuspended=true` 时仍对 `x1e-vt-encoderd` 返回就绪；下次开视频编/解码时 `ensureReadyLocked()` 自动拉起时钟与固件恢复满速 `481 MHz`；
-    3. **接入系统睡眠协调器**：`x1eSystemSleepWakeHandler(kIOMessageSystemWillSleep)` 直接调用 `x1e_vpu33::prepareForSystemSleep()`，确保合盖深睡前 `VPU33` 100% 断电且醒后不浪费启动耗时（同步推进深睡 `S1-1`）；
-    4. **可观测与手测**：`debug.x1e_vpu_ctrl=98` 可手动触发空闲断电；`debug.x1e_vpu_status` 新增 `idleOff=<n> wake=<n> slpOff=<n> idleSec=<sec>` 与 `[IDLE_OFF / SLEEP_OFF (MVS0/MVS0C collapsed)]`。
-  - **宿主单测（`实测` PASS）**：`test_vpu33_hfi_host.c`（`-Wall -Wextra -Werror -fsanitize=undefined`）全绿。
+    3. **接入系统睡眠协调器**：`x1eSystemSleepWakeHandler(kIOMessageSystemWillSleep)` 直接调用 `x1e_vpu33::prepareForSystemSleep()`（同步完成深睡 `S1-1`）。
+  - **实机验收（`2026-12-21 13:13–13:16`，`实测` 全绿 PASS）**：
+    - 冷启即自动进入 `mvs0=0MHz ctrl=0 sysErr=0 rst=0 enc=4 idleOff=1 wake=0 [IDLE_OFF (MVS0/MVS0C collapsed, n=1)]`；
+    - 通过 VideoToolbox 发起 720p HEVC 硬件编码（5 帧），从 `IDLE_OFF` 无感唤醒至 `mvs0=481MHz [READY (SW_ON)]`，**`5/5` 帧硬件编码通过**（`enc 4 -> 9`, `lastUs=1196`, `wake=1`, `err=0`）；
+    - 关闭会话后 `3 s`（临时设为 `3 s` 实测后复归 `10 s`）再次自动断电回 **`mvs0=0MHz idleOff=2 wake=1 [IDLE_OFF (MVS0/MVS0C collapsed, n=2)]`**。
 - [ ] **L2-4 `CDSP / NPU` 空闲降频/自动挂起与睡眠门控**：
   - 依赖 `L1-2` 的实测瓦数决定优先级；若实测贡献 `>= 0.3 W`，在 `X1ECdspService` / `x1e-npud` 实现空闲撤销 `hmx` / 高频投票或按需拉起。
-- [ ] **L2-5 空闲 USB 控制器动态降轮询 / GDSC 门控 & ALS 抗抖节流**：
-  - **ALS 抗抖稳定器 + 节流（已编入 `428d4f5a` KC，ASan+UBSan PASS，待实机复测）**：[X1ESensors.h](../../tools/stage1-kc/native-display/X1ESensors.h) 新增 `AlsStabilizer`（`600 ms` 照度 EMA + CIE 日光轨迹投影 + `6 s` 色度 Q8 EMA + `±45/±35` 死区滞回 + `3000 ms` 稳态心跳，削减 `96.7%` `corebrightnessd` 唤醒并根治 15–60 lux / 阴影反射触发的原彩色温来回跳，详见 [cpu-thermal-ec-power.md](../done/cpu-thermal-ec-power.md) §3）；
-  - **USB 空口总线降轮询（已编入 `428d4f5a` KC，待实机复测）**：[X1EUsbXhci.cpp](../../tools/stage1-kc/native-usb/X1EUsbXhci.cpp) `gUsbIdleBackoff=1` 新增空口深退避档位（无连接端口且连续空闲 `>= 10 s` 时由 `50 ms` 放宽至 **`200 ms`**，3 条空口总线总唤醒由 `60 Hz -> 15 Hz`；接入设备仍 `<= 0.2 s` 感知并立即切回 `1 ms`；有设备连接的总线保持 `50 ms`）；后续再评估空口 PHY/GDSC 门控。
-- [ ] **L2-6 根治 `kernel_task` 1,175 次/秒空闲唤醒源（已编入 `428d4f5a` KC，ASan+UBSan + `verify_stage1.py` 全绿，待部署实机复测）**：
+- [x] **L2-5 空闲 USB 控制器动态降轮询 & ALS 抗抖节流（✅ `2026-12-21` `428d4f5a` KC 实机验收全绿 PASS）**：
+  - **ALS 抗抖稳定器 + 节流（`实测` PASS）**：[X1ESensors.h](../../tools/stage1-kc/native-display/X1ESensors.h) `AlsStabilizer` + `debug.x1e_als_cal=1` 实机生效：原始 `tcs3408` `colEv=1217` 次事件经稳定器过滤后仅向 HID 投递 **`reports=81` 次（削减 `93.3%` 唤醒，2 s 稳态 `81 -> 81` 零增量）**，白点稳在 `xy=(0.3173, 0.3323) / 6241 K`（零偏紫/零跳变，详见 [cpu-thermal-ec-power.md](../done/cpu-thermal-ec-power.md) §3）；
+  - **USB 空口总线降轮询（`实测` PASS）**：`debug.x1e_usb_idle_stats` 实测 `backoff=1 bus0(w=2333 ev=3 cur=200ms) bus1(w=2333 ev=3 cur=200ms) bus2(w=2334 ev=3 cur=200ms)`，3 条空口总线已自动由 `50 ms`（`60 Hz`）降频至 **`200 ms`（`15 Hz`，`-75%`）**；后续再评估空口 PHY/GDSC 门控。
+- [x] **L2-6 根治 `kernel_task` 1,175 次/秒空闲唤醒源（✅ `2026-12-21` `428d4f5a` KC 实机验收全绿 PASS）**：
+  - **实机对比（`d9822857` -> `428d4f5a`，`实测` PASS）**：
+    - `kernel_task` CPU 占用由 **`11.7%` 腰斩至 `5.2%`（`-55.6%`）**；
+    - `kernel_task` 空闲唤醒率由 **`1,175 次/秒`** 骤降至 **`~230 次/秒`（含冷启期，削减约 `80%`）**；
+    - 功能零回归：`debug.x1e_fastrpc_status` `calls=3210 ok=656 err=0`，`debug.x1e_cdsp_stats` `stage=11 invOk=31 invErr=0 aneCalls=28 irqEn=1 irqOk=132`。
   - **根因定位（`源码核实`，直接解释 §3.8 `kernel_task` 53 分钟 `373.8 万` 唤醒 / `11.7%` CPU）**：
     1. **[X1EFastRpcStd.h](../../tools/stage1-kc/native-display/X1EFastRpcStd.h) ADSP `sensor_pd` `reverseLoopThreadEntry` 空闲死循环 `1,000 Hz`（绝对头号元凶，占 `~998 次/秒`）**：`X1E_FRPC_LISTENER_NEXT2` 以 `timeoutMs=0` 无限等待时，原 `invokeSyncSlot()` 每 **`1 ms`** 唤醒一次、抢 `gX1EBattLock` 并轮询非缓存 SMEM GLINK，持续阻止 CPUIdle `level=2` 簇留存与 DDR 降频；
     2. **[X1ECdspService.cpp](../../tools/stage1-kc/native-cdsp/X1ECdspService.cpp) `glinkPollerThread` 空闲唤醒 `200 Hz`**：`activeForeground==0` 时即使硬件 CDSP IRQ（`irq=1`）已正常挂接并会调用 `kickPoller()`，仍每 **`5 ms`** 固定唤醒一次；
