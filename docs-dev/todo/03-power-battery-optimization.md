@@ -134,11 +134,15 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
 ### 待推进项（P1 优先队列）
 
 #### 第一批：免改内核、可在 macOS 直接 A/B 实测量化收益（单次 10–15 分钟纯电池对照）
-- [ ] **L1-1 排查 `debug.x1e_input_boost=0`、`debug.x1e_ddr_bw_floor=0`、`debug.x1e_gpu_slumber_ms=300`、`debug.x1e_dpu_90hz=60` 在线 A/B 实测（进行中，`11:30:48` 起跑）**：
-  - `2026-12-21 11:30:48` 已免重启应用上述 4 项安全参数（均免 `sudo`、`debug.x1e_dpu_90hz` 写 `60` 已切回 `0=60Hz`，`ec_temp` 由 `43 -> 39 °C`），基线起点：`t1=1797823848`，`64%`，`5405 mAh @ 7661 mV` = **`41,408 mWh`**（对比调优前 `11:23:05 -> 11:29:51` `12.24 W`）；
-  - **两项关键新发现（`实测` + `源码核实`）**：
+- [ ] **L1-1 在线参数排查（`2026-12-21 11:30–11:32` 首轮踩雷已复盘，禁止再压低 `gpu_slumber_ms`）**：
+  - **踩雷复盘（`实测` FAIL → 硬重启）**：`11:30:44` 同时施加 `input_boost=0`、`ddr_bw_floor=0`、`gpu_slumber_ms=300`、`dpu_90hz=60` 后：
+    - `11:30:45.228` `60 Hz` 切换成功，随后 43 秒内 `WindowServer` 稳定以 `16.6 ms/帧`（60.0 fps）正常合成；
+    - **`11:31:20.602` 后 `X1EAdrenoProbe` DCVS 线程（原每 `6.0 s` 固定打点）率先卡死失联**；
+    - `11:31:28.434` 全机日志断流冻结，约 `55 s` 后（`45 s` SBSA GWDT 硬看门狗 + `10 s` UEFI）于 `11:32:23` 硬重启（APFS 出现 `apfs_trim_to_prev_fsize`）；
+    - **根因定位（`实测` + `推断`）**：`debug.x1e_gpu_slumber_ms=300` + `ddr_bw_floor=0` 首次在**亮屏活跃桌面（`dispOff=false`）**触发高频运行态 GMU Slumber 进出抖动，大概率与活跃提交/SMMU/DCVS 并发撞上 GX 断电窗口引发 NoC 总线挂死；**红线：`debug.x1e_gpu_slumber_ms` 保持默认 `3000 ms`（仅锁屏/深睡进 Slumber），后续必须单变量逐项测试，严禁再把多个电源参数打包同改**。
+  - **两项关键架构发现（`实测` + `源码核实`）**：
     1. **`gov=4` 的 `6 ms` 短采样窗口 + `lowFreqSatUtil=70%` 存在“低频瞬爆误跳 `3.42 GHz`”根因**：[X1ECpuFreqPolicy.h:135-138](../../tools/stage1-kc/native-display/X1ECpuFreqPolicy.h#L135-L138) 中，在 `<= 1.44 GHz` 时单核在单个 `6 ms` 切片内只要忙 `>= 4.2 ms`（`70%`）即直接跳满 **`3,417.6 MHz`**（即便 `input_boost=0` 且 1 秒平均负载仅 `3%–18%`，三簇仍频繁冲顶 `3.42 GHz` 并连带拉高 `DDR 4224 MHz / LLCC 1066 MHz`）；
-    2. **`X1EControlBar`（v1.5.0）高频重绘菜单栏阻断 GPU Slumber**：`sample 2350` 实证主线程 `CFRunLoopDoTimer` 高频触发 `-[NSStatusItem _updateReplicants] -> _redrawReplicantSnapshot`，既产生 **`~116 次/秒`** 空闲唤醒（53 分钟 `37.1 万` 次、`POWER=7.0`），又与 Electron 动画一起使 `gpu_slumber_ms=300` 仍难以获得连续 `300 ms` 零提交窗口。
+    2. **`X1EControlBar`（v1.5.0）高频重绘菜单栏**：`sample 2350` 实证主线程 `CFRunLoopDoTimer` 高频触发 `-[NSStatusItem _updateReplicants] -> _redrawReplicantSnapshot`，产生 **`~116 次/秒`** 空闲唤醒（53 分钟 `37.1 万` 次、`POWER=7.0`）。
 - [ ] **L1-2 停/启 `x1e-npud`（CDSP）A/B 功耗对照**：
   - 测量停用 `x1e-npud` 并确认 CDSP 退投票（或空闲降频）前后亮屏功耗差，量化 CDSP 常驻实际吃掉多少瓦（同结果亦直接指导深睡 `S1-2`）。
 - [ ] **L1-3 显示 `60 Hz` vs `90 Hz`（`debug.x1e_dpu_90hz`）离电功耗 A/B 对照**：
