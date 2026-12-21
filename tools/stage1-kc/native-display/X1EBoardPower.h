@@ -443,4 +443,20 @@ static inline void pcieAspmExitSleep(const MmioBus &rpCfg, const MmioBus &epCfg,
     st.appliedMode = 0u;
 }
 
+// 运行时/睡眠统一切换 ASPM 模式 (0=恢复启动态关闭, 1=L1, 2=L1+L1SS)
+// 变更前严格恢复启动态保存值，避免 L1 <-> L1+L1SS 切换覆盖原始 saved 字段
+static inline uint32_t pcieAspmSetMode(const MmioBus &rpCfg, const MmioBus &epCfg,
+                                       uint32_t targetMode, PcieAspmState &st)
+{
+    if (targetMode == 0u) {
+        pcieAspmExitSleep(rpCfg, epCfg, st);
+        return 0u;
+    }
+    if (st.active && st.appliedMode == targetMode)
+        return st.appliedMode;
+    if (st.active)
+        pcieAspmExitSleep(rpCfg, epCfg, st);
+    return pcieAspmEnterSleep(rpCfg, epCfg, targetMode, st);
+}
+
 } // namespace x1e_board_pwr

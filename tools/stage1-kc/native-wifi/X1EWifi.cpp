@@ -141,8 +141,10 @@ volatile uint64_t gWifiLastWakeMs = 0ULL;
 // Campaign B2: Wi-Fi PCIe4 ASPM L1/L1SS 睡眠节能（默认 0 仅只读探测，可热切 1=L1, 2=L1+L1SS）
 void xlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 volatile uint32_t gWifiAspmSleep = 2u; /* 默认 2 (L1+L1SS 已实机验证)，可 boot-arg/sysctl 热退回 0..1 */
+volatile uint32_t gWifiAspmRuntime = 0u; /* T03: 运行时 ASPM (0=off[默认安全启动], 1=L1, 2=L1+L1SS) */
 volatile uint64_t gWifiAspmOk = 0ULL;
 x1e_board_pwr::PcieAspmState gWifiAspmState = {};
+IOLock *gWifiAspmLock = nullptr;
 
 static uint32_t wifiMapRd32(void *ctx, uint32_t off)
 {
@@ -154,31 +156,40 @@ static void wifiMapWr32(void *ctx, uint32_t off, uint32_t val)
 }
 static void wifiDelayUs(void *, uint32_t us) { IODelay(us); }
 
-static void wifiAspmEnterSleep()
+static uint32_t wifiAspmApplyMode(uint32_t targetMode, const char *reason)
 {
-    const uint32_t mode = __atomic_load_n(&gWifiAspmSleep, __ATOMIC_ACQUIRE);
     if (!gDbi.va || !gCfg.va)
-        return;
+        return 0u;
+    if (!gWifiAspmLock) gWifiAspmLock = IOLockAlloc();
+    if (gWifiAspmLock) IOLockLock(gWifiAspmLock);
     x1e_board_pwr::MmioBus rpBus = { &gDbi, wifiMapRd32, wifiMapWr32, wifiDelayUs };
     x1e_board_pwr::MmioBus epBus = { &gCfg, wifiMapRd32, wifiMapWr32, wifiDelayUs };
-    const uint32_t applied = x1e_board_pwr::pcieAspmEnterSleep(rpBus, epBus, mode, gWifiAspmState);
+    const uint32_t applied = x1e_board_pwr::pcieAspmSetMode(rpBus, epBus, targetMode, gWifiAspmState);
     if (applied > 0u) {
         __atomic_add_fetch(&gWifiAspmOk, 1ULL, __ATOMIC_RELAXED);
-        xlog("ASPM enter (mode=%u applied=%u rp_cap=%#x ep_cap=%#x rp_l1ss=%#x ep_l1ss=%#x)\n",
-             mode, applied, gWifiAspmState.rp.lnkCap, gWifiAspmState.ep.lnkCap,
-             gWifiAspmState.rp.l1ssCap, gWifiAspmState.ep.l1ssCap);
     }
+    xlog("ASPM %s (want=%u applied=%u rp_cap=%#x ep_cap=%#x rp_l1ss=%#x ep_l1ss=%#x)\n",
+         reason, targetMode, applied, gWifiAspmState.rp.lnkCap, gWifiAspmState.ep.lnkCap,
+         gWifiAspmState.rp.l1ssCap, gWifiAspmState.ep.l1ssCap);
+    if (gWifiAspmLock) IOLockUnlock(gWifiAspmLock);
+    return applied;
+}
+
+static void wifiAspmEnterSleep()
+{
+    const uint32_t sleepMode = __atomic_load_n(&gWifiAspmSleep, __ATOMIC_ACQUIRE);
+    const uint32_t rtMode = __atomic_load_n(&gWifiAspmRuntime, __ATOMIC_ACQUIRE);
+    const uint32_t want = (sleepMode > rtMode) ? sleepMode : rtMode;
+    if (want > 0u)
+        (void)wifiAspmApplyMode(want, "sleep-enter");
 }
 
 static void wifiAspmExitSleep()
 {
-    if (!gWifiAspmState.active || !gDbi.va || !gCfg.va)
+    const uint32_t rtMode = __atomic_load_n(&gWifiAspmRuntime, __ATOMIC_ACQUIRE);
+    if (!gWifiAspmState.active && rtMode == 0u)
         return;
-    x1e_board_pwr::MmioBus rpBus = { &gDbi, wifiMapRd32, wifiMapWr32, wifiDelayUs };
-    x1e_board_pwr::MmioBus epBus = { &gCfg, wifiMapRd32, wifiMapWr32, wifiDelayUs };
-    x1e_board_pwr::pcieAspmExitSleep(rpBus, epBus, gWifiAspmState);
-    xlog("ASPM exit restored (rp_ctl=%#x ep_ctl=%#x)\n",
-         gWifiAspmState.rpSavedLnkCtl, gWifiAspmState.epSavedLnkCtl);
+    (void)wifiAspmApplyMode(rtMode, "sleep-exit");
 }
 uint32_t gTxQueueMax = 1024, gTxQueueKb = 2048;
 IOSimpleLock *gCfgLock = nullptr;
@@ -1375,6 +1386,21 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_aspm_sleep,
                   nullptr, 0, wifiAspmSleepSysctl, "I",
                   "X1E Campaign B2: Wi-Fi PCIe4 ASPM in sleep (0=probe, 1=L1, 2=L1+L1SS)");
 
+int wifiAspmRuntimeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gWifiAspmRuntime, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    __atomic_store_n(&gWifiAspmRuntime, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    (void)wifiAspmApplyMode(static_cast<uint32_t>(val), "runtime-sysctl");
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_aspm_runtime,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, wifiAspmRuntimeSysctl, "I",
+                  "X1E T03: Wi-Fi runtime PCIe4 ASPM (0=off, 1=L1, 2=L1+L1SS)");
+
 int wifiAspmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr) return EPERM;
@@ -1385,10 +1411,11 @@ int wifiAspmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
         x1e_board_pwr::pcieProbePort(rb, rp);
         x1e_board_pwr::pcieProbePort(eb, ep);
     }
-    char buf[320] = {};
+    char buf[352] = {};
     snprintf(buf, sizeof(buf),
-             "mode=%u ok=%llu active=%u applied=%u rp(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x) ep(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x)",
+             "mode=%u rt=%u ok=%llu active=%u applied=%u rp(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x) ep(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x)",
              __atomic_load_n(&gWifiAspmSleep, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gWifiAspmRuntime, __ATOMIC_ACQUIRE),
              static_cast<unsigned long long>(__atomic_load_n(&gWifiAspmOk, __ATOMIC_RELAXED)),
              gWifiAspmState.active ? 1u : 0u, gWifiAspmState.appliedMode,
              rp.expOff, rp.lnkCap, rp.lnkCtlBoot, rp.l1ssOff, rp.l1ssCap, rp.l1ssCtl1Boot,
@@ -1555,7 +1582,16 @@ void bsdServicesStart()
     sysctl_register_oid(&sysctl__debug_x1e_wifi_sleep_mode);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_sleep_stats);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_sleep);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_runtime);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_stats);
+    {
+        uint32_t wifiAspmRt = 0u;
+        if (PE_parse_boot_argn("x1e-wifi-aspm-runtime", &wifiAspmRt, sizeof(wifiAspmRt)) && wifiAspmRt <= 2u) {
+            __atomic_store_n(&gWifiAspmRuntime, wifiAspmRt, __ATOMIC_RELEASE);
+            if (wifiAspmRt > 0u)
+                (void)wifiAspmApplyMode(wifiAspmRt, "boot-runtime");
+        }
+    }
     x1e_wifi_awdl_register_sysctl();
     const uint8_t *d;
     size_t n;

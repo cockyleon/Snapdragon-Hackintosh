@@ -305,8 +305,10 @@ X1ENVMeBlock *X1ENVMeBlock::s_instance_ = nullptr;
 namespace {
 volatile uint32_t gNvmeSleepMode = 2u; /* 0=off, 1=flush+stop-timer, 2=flush+NVMe SetFeatures(PS3/PS4) */
 volatile uint32_t gNvmeAspmSleep = 2u; /* Campaign B2: 默认 2 (L1+L1SS 已实机验证)，可 boot-arg/sysctl 热退回 0..1 */
+volatile uint32_t gNvmeAspmRuntime = 0u; /* T03: 运行时 ASPM (0=off[默认安全启动], 1=L1, 2=L1+L1SS) */
 volatile uint64_t gNvmeAspmOk = 0ULL;
 x1e_board_pwr::PcieAspmState gNvmeAspmState = {};
+IOLock *gNvmeAspmLock = nullptr;
 bool gNvmeSysctlsRegistered = false;
 
 static uint32_t nvmeMapRd32(void *ctx, uint32_t off)
@@ -319,42 +321,44 @@ static void nvmeMapWr32(void *ctx, uint32_t off, uint32_t val)
 }
 static void nvmeDelayUs(void *, uint32_t us) { IODelay(us); }
 
-static void nvmeAspmEnterSleep()
+static uint32_t nvmeAspmApplyMode(uint32_t targetMode, const char *reason)
 {
-    const uint32_t mode = __atomic_load_n(&gNvmeAspmSleep, __ATOMIC_ACQUIRE);
+    if (!gNvmeAspmLock) gNvmeAspmLock = IOLockAlloc();
+    if (gNvmeAspmLock) IOLockLock(gNvmeAspmLock);
     Mapping rp, ep;
-    if (!rp.map_io(kEcamRootPort, 0x1000) || !ep.map_io(kEcamSSD, 0x1000)) {
-        ep.release();
-        rp.release();
-        return;
-    }
-    x1e_board_pwr::MmioBus rpBus = { &rp, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
-    x1e_board_pwr::MmioBus epBus = { &ep, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
-    const uint32_t applied = x1e_board_pwr::pcieAspmEnterSleep(rpBus, epBus, mode, gNvmeAspmState);
-    if (applied > 0u) {
-        __atomic_add_fetch(&gNvmeAspmOk, 1ULL, __ATOMIC_RELAXED);
-        IOLog("[x1e-nvme] ASPM enter (mode=%u applied=%u rp_cap=%#x ep_cap=%#x rp_l1ss=%#x ep_l1ss=%#x)\n",
-              mode, applied, gNvmeAspmState.rp.lnkCap, gNvmeAspmState.ep.lnkCap,
+    uint32_t applied = gNvmeAspmState.appliedMode;
+    if (rp.map_io(kEcamRootPort, 0x1000) && ep.map_io(kEcamSSD, 0x1000)) {
+        x1e_board_pwr::MmioBus rpBus = { &rp, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
+        x1e_board_pwr::MmioBus epBus = { &ep, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
+        applied = x1e_board_pwr::pcieAspmSetMode(rpBus, epBus, targetMode, gNvmeAspmState);
+        if (applied > 0u) {
+            __atomic_add_fetch(&gNvmeAspmOk, 1ULL, __ATOMIC_RELAXED);
+        }
+        IOLog("[x1e-nvme] ASPM %s (want=%u applied=%u rp_cap=%#x ep_cap=%#x rp_l1ss=%#x ep_l1ss=%#x)\n",
+              reason, targetMode, applied, gNvmeAspmState.rp.lnkCap, gNvmeAspmState.ep.lnkCap,
               gNvmeAspmState.rp.l1ssCap, gNvmeAspmState.ep.l1ssCap);
     }
     ep.release();
     rp.release();
+    if (gNvmeAspmLock) IOLockUnlock(gNvmeAspmLock);
+    return applied;
+}
+
+static void nvmeAspmEnterSleep()
+{
+    const uint32_t sleepMode = __atomic_load_n(&gNvmeAspmSleep, __ATOMIC_ACQUIRE);
+    const uint32_t rtMode = __atomic_load_n(&gNvmeAspmRuntime, __ATOMIC_ACQUIRE);
+    const uint32_t want = (sleepMode > rtMode) ? sleepMode : rtMode;
+    if (want > 0u)
+        (void)nvmeAspmApplyMode(want, "sleep-enter");
 }
 
 static void nvmeAspmExitSleep()
 {
-    if (!gNvmeAspmState.active)
+    const uint32_t rtMode = __atomic_load_n(&gNvmeAspmRuntime, __ATOMIC_ACQUIRE);
+    if (!gNvmeAspmState.active && rtMode == 0u)
         return;
-    Mapping rp, ep;
-    if (rp.map_io(kEcamRootPort, 0x1000) && ep.map_io(kEcamSSD, 0x1000)) {
-        x1e_board_pwr::MmioBus rpBus = { &rp, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
-        x1e_board_pwr::MmioBus epBus = { &ep, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
-        x1e_board_pwr::pcieAspmExitSleep(rpBus, epBus, gNvmeAspmState);
-        IOLog("[x1e-nvme] ASPM exit restored (rp_ctl=%#x ep_ctl=%#x)\n",
-              gNvmeAspmState.rpSavedLnkCtl, gNvmeAspmState.epSavedLnkCtl);
-    }
-    ep.release();
-    rp.release();
+    (void)nvmeAspmApplyMode(rtMode, "sleep-exit");
 }
 
 static uint64_t nvmeNowMs()
@@ -427,6 +431,21 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm_sleep,
                   nullptr, 0, x1eNvmeAspmSleepSysctl, "I",
                   "X1E Campaign B2: NVMe PCIe ASPM in sleep (0=probe, 1=L1, 2=L1+L1SS)");
 
+static int x1eNvmeAspmRuntimeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gNvmeAspmRuntime, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    __atomic_store_n(&gNvmeAspmRuntime, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    (void)nvmeAspmApplyMode(static_cast<uint32_t>(val), "runtime-sysctl");
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm_runtime,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eNvmeAspmRuntimeSysctl, "I",
+                  "X1E T03: NVMe runtime PCIe ASPM (0=off, 1=L1, 2=L1+L1SS)");
+
 static int x1eNvmeAspmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr) return EPERM;
@@ -440,10 +459,11 @@ static int x1eNvmeAspmStatsSysctl(struct sysctl_oid *, void *, int, struct sysct
     }
     mEp.release();
     mRp.release();
-    char buf[320] = {};
+    char buf[352] = {};
     snprintf(buf, sizeof(buf),
-             "mode=%u ok=%llu active=%u applied=%u rp(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x) ep(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x)",
+             "mode=%u rt=%u ok=%llu active=%u applied=%u rp(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x) ep(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x)",
              __atomic_load_n(&gNvmeAspmSleep, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gNvmeAspmRuntime, __ATOMIC_ACQUIRE),
              static_cast<unsigned long long>(__atomic_load_n(&gNvmeAspmOk, __ATOMIC_RELAXED)),
              gNvmeAspmState.active ? 1u : 0u, gNvmeAspmState.appliedMode,
              rp.expOff, rp.lnkCap, rp.lnkCtlBoot, rp.l1ssOff, rp.l1ssCap, rp.l1ssCtl1Boot,
@@ -1340,10 +1360,17 @@ X1ENVMeBlock::start(IOService *provider)
     if (PE_parse_boot_argn("x1e-nvme-aspm-sleep", &nvmeAspm, sizeof(nvmeAspm)) && nvmeAspm <= 2u) {
         __atomic_store_n(&gNvmeAspmSleep, nvmeAspm, __ATOMIC_RELEASE);
     }
+    uint32_t nvmeAspmRt = 0u;
+    if (PE_parse_boot_argn("x1e-nvme-aspm-runtime", &nvmeAspmRt, sizeof(nvmeAspmRt)) && nvmeAspmRt <= 2u) {
+        __atomic_store_n(&gNvmeAspmRuntime, nvmeAspmRt, __ATOMIC_RELEASE);
+        if (nvmeAspmRt > 0u)
+            (void)nvmeAspmApplyMode(nvmeAspmRt, "boot-runtime");
+    }
     if (!gNvmeSysctlsRegistered) {
         sysctl_register_oid(&sysctl__debug_x1e_nvme_sleep_mode);
         sysctl_register_oid(&sysctl__debug_x1e_nvme_sleep_stats);
         sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm_sleep);
+        sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm_runtime);
         sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm_stats);
         gNvmeSysctlsRegistered = true;
     }

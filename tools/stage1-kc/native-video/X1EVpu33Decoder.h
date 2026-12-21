@@ -887,6 +887,7 @@ static void decCloseLocked(uint32_t slot)
         s.stage = DecStage::Faulted;
         IOLog("[x1e-vpu33] DEC no CLOSE ack slot=%u sid=%#x, pinning DMA\n", slot, s.sid);
     }
+    scheduleIdlePowerOffLocked();
 }
 
 static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)

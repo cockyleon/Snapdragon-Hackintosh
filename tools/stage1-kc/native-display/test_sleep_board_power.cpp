@@ -206,6 +206,26 @@ static void test_pcie_aspm()
     x1e_board_pwr::pcieAspmExitSleep(rb, eb, st);
     assert(!st.active);
     assert(log.ops.size() == 4u);
+
+    // Runtime L1 -> sleep upgrade to L1+L1SS -> wake back to runtime L1 -> disable back to boot
+    assert(x1e_board_pwr::pcieAspmSetMode(rb, eb, 1u, st) == 1u);
+    assert(st.active && st.appliedMode == 1u);
+    assert((rp.cfg[0x80u / 4u] & 0xFFFFu) == 0x0042u);
+    assert(rp.cfg[0x208u / 4u] == 0x400A0000u); // L1SS not enabled in L1-only mode
+
+    assert(x1e_board_pwr::pcieAspmSetMode(rb, eb, 2u, st) == 2u);
+    assert(st.active && st.appliedMode == 2u);
+    assert(rp.cfg[0x208u / 4u] == 0x400A000Du); // L1SS enabled for sleep
+
+    assert(x1e_board_pwr::pcieAspmSetMode(rb, eb, 1u, st) == 1u);
+    assert(st.active && st.appliedMode == 1u);
+    assert(rp.cfg[0x208u / 4u] == 0x400A0000u); // restored L1SS, kept L1
+
+    assert(x1e_board_pwr::pcieAspmSetMode(rb, eb, 0u, st) == 0u);
+    assert(!st.active && st.appliedMode == 0u);
+    assert((rp.cfg[0x80u / 4u] & 0xFFFFu) == 0x0040u);
+    assert((ep.cfg[0x80u / 4u] & 0xFFFFu) == 0x0040u);
+    assert(rp.cfg[0x208u / 4u] == 0x400A0000u);
     printf("[PASS] test_pcie_aspm\n");
 }
 

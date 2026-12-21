@@ -165,12 +165,21 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
     python3 tools/stage1-kernel/verify_stage1.py --macho build/xnu-x1e/26C60/efi/kernel-x1e.macho --adt build/xnu-x1e/26C60/efi/kc-x1e.macho.adt
     sudo bash tools/deploy-esp.sh --esp /boot --kc-profile 26C60
     ```
-- [ ] **L2-2 亮屏运行时 PCIe ASPM L1 / L1SS（NVMe + Wi-Fi WCN7850，潜在收益 `~1–1.8 W`）**：
-  - 现状：驱动内已有完整的 `aspm_sleep` 寄存器编程逻辑且硬件 `l1ss cap` 就绪，仅限于系统睡眠开启；
-  - 方案：先单独在 NVMe 侧试跑运行时 ASPM L1（再试 L1SS）做高强度读写稳定性压测，再评估 WCN7850 Wi-Fi 侧运行态 L1（重点盯紧 MHI 中断/唤醒延迟与 802.1X 不断流），均通过 `sysctl` 开关灰度放行。
-- [ ] **L2-3 `VPU33` 空闲自动断电 + 睡眠断电（亮屏 + 深睡双收益，潜在收益 `~0.3–0.8 W`）**：
-  - 现状：`tools/stage1-kc/native-video/X1EVpu33Engine.h` 尚无空闲/睡眠断电钩子，开机后 `mvs0=481MHz + GDSC` 永久常亮；
-  - 方案：在无活动编码/解码会话超 `N` 秒（以及 `PreSleep`）自动关 `mvs0` 时钟与 VPU GDSC，下次会话到来按需重新拉起，并用 `x1e-vt-encoderd` + 4K HEVC/H.264 播放反复唤醒回归。
+- [ ] **L2-2 亮屏运行时 PCIe ASPM L1 / L1SS（NVMe + Wi-Fi WCN7850，潜在收益 `~1–1.8 W`，零性能损失；源码 + UBSan 单测已合入 `dev`，默认安全启动待实机热测验证）**：
+  - **已实现改动**（[X1EBoardPower.h](../../tools/stage1-kc/native-display/X1EBoardPower.h) + [X1ENVMeBlock.cpp](../../tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp) + [X1EWifi.cpp](../../tools/stage1-kc/native-wifi/X1EWifi.cpp) + [test_sleep_board_power.cpp](../../tools/stage1-kc/native-display/test_sleep_board_power.cpp)）：
+    1. 新增 `x1e_board_pwr::pcieAspmSetMode()` 统一处理 `0 ↔ 1(L1) ↔ 2(L1+L1SS)` 切换，严格先恢复启动态原始寄存器再应用新档位，与系统睡眠/唤醒自动衔接（如运行态 `L1` 进睡自动升 `L1+L1SS`，醒后自动退回运行态 `L1`）；
+    2. 新增两个免 `sudo` 热切开关（默认 `0` 保证冷启 100% 安全，亦支持 boot-arg `x1e-nvme-aspm-runtime` / `x1e-wifi-aspm-runtime`）：
+       - `debug.x1e_nvme_aspm_runtime`（`0=off, 1=L1, 2=L1+L1SS`，`debug.x1e_nvme_aspm_stats` 追加 `rt=` 字段）
+       - `debug.x1e_wifi_aspm_runtime`（`0=off, 1=L1, 2=L1+L1SS`，`debug.x1e_wifi_aspm_stats` 追加 `rt=` 字段）
+    3. **宿主单测（`实测` PASS）**：`test_sleep_board_power.cpp`（`-Wall -Wextra -Werror -fsanitize=undefined`）`test_pcie_aspm` 新增 `L1 -> sleep L1+L1SS -> wake L1 -> off` 全链路验证全绿；
+    4. **编入 KC 后单变量验证顺序**：先单独热开 `sysctl -w debug.x1e_nvme_aspm_runtime=1` 跑高强度磁盘读写 + 15 分钟功耗对比，稳后再单测 `=2` 与 `debug.x1e_wifi_aspm_runtime=1`；确认零稳定性风险后再改为默认开启。
+- [ ] **L2-3 `VPU33` 空闲自动断电 + 睡眠断电（亮屏 + 深睡双收益，零性能损失；源码已合入 `dev` 默认开启，待 Linux `KC_ONLY=1` 编入 KC 实机验证）**：
+  - **已实现改动**（[X1EVpu33Engine.h](../../tools/stage1-kc/native-video/X1EVpu33Engine.h) + [X1EVpu33Decoder.h](../../tools/stage1-kc/native-video/X1EVpu33Decoder.h) + [X1EGopDisplay.cpp](../../tools/stage1-kc/native-display/X1EGopDisplay.cpp)）：
+    1. **空闲 `10 s` 自动断电**：任意编码/解码会话关闭或自检结束后，若无活动/隔离会话，延迟 `10 s`（免 `sudo` 可调 `debug.x1e_vpu_idle_sec`，`0=关闭`，支持 boot-arg `x1e-vpu-idle-sec`）自动执行硬件已验证的 `powerOffVpuLocked()`（关断 `MVS0 + MVS0C` 双 GDSC、停 PLL0、切 XO）+ `QCOM_SCM_PAS_SHUTDOWN(9)`，保留 SMMU 页表与 4 MiB HFI UC 映射（不触碰共享 `mxc/mmcx/MM1` 轨）；
+    2. **按需无感唤醒（零性能损失）**：`isReady()` 在 `idleSuspended=true` 时仍对 `x1e-vt-encoderd` 返回就绪；下次开视频编/解码时 `ensureReadyLocked()` 自动拉起时钟与固件恢复满速 `481 MHz`；
+    3. **接入系统睡眠协调器**：`x1eSystemSleepWakeHandler(kIOMessageSystemWillSleep)` 直接调用 `x1e_vpu33::prepareForSystemSleep()`，确保合盖深睡前 `VPU33` 100% 断电且醒后不浪费启动耗时（同步推进深睡 `S1-1`）；
+    4. **可观测与手测**：`debug.x1e_vpu_ctrl=98` 可手动触发空闲断电；`debug.x1e_vpu_status` 新增 `idleOff=<n> wake=<n> slpOff=<n> idleSec=<sec>` 与 `[IDLE_OFF / SLEEP_OFF (MVS0/MVS0C collapsed)]`。
+  - **宿主单测（`实测` PASS）**：`test_vpu33_hfi_host.c`（`-Wall -Wextra -Werror -fsanitize=undefined`）全绿。
 - [ ] **L2-4 `CDSP / NPU` 空闲降频/自动挂起与睡眠门控**：
   - 依赖 `L1-2` 的实测瓦数决定优先级；若实测贡献 `>= 0.3 W`，在 `X1ECdspService` / `x1e-npud` 实现空闲撤销 `hmx` / 高频投票或按需拉起。
 - [ ] **L2-5 空闲 USB 控制器动态降轮询 / GDSC 门控**：

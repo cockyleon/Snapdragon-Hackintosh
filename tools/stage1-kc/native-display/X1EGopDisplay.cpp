@@ -4851,7 +4851,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vtpv_armio_compat, CTLTYPE_INT | CTLFLAG
 static int x1eVpuStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char out[320];
+    char out[384];
     x1e_vpu33::formatStatus(out, sizeof(out));
     return SYSCTL_OUT(req, out, strlen(out) + 1u);
 }
@@ -4871,7 +4871,21 @@ static int x1eVpuCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eVpuCtrlSysctl, "I",
-            "X1E 5.39: VPU33 control (0=close sessions, 1=RO probe, 2=boot+SYS_INIT, 3=HEVC selftest, 4=AVC selftest, 20-22=dec selftest)");
+            "X1E 5.39: VPU33 control (0=close sessions, 1=RO probe, 2=boot+SYS_INIT, 3=HEVC selftest, 4=AVC selftest, 20-22=dec selftest, 98=idle power-off, 99=hot-reset)");
+
+static int x1eVpuIdleSecSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = static_cast<int>(x1e_vpu33::getIdleSec());
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3600) return EINVAL;
+    x1e_vpu33::setIdleSec(static_cast<uint32_t>(val));
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_idle_sec, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eVpuIdleSecSysctl, "I",
+            "X1E T03: VPU33 idle auto power-off delay in seconds (0=off, default 10)");
 
 static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -5450,6 +5464,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 usbFn();
             }
         }
+        x1e_vpu33::prepareForSystemSleep();
         x1eBoardGdscEnterSleep();
         x1e_audio::prepareForSystemSleep();
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
@@ -5668,6 +5683,12 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_armio_compat);
     sysctl_register_oid(&sysctl__debug_x1e_vpu_status);
     sysctl_register_oid(&sysctl__debug_x1e_vpu_ctrl);
+    sysctl_register_oid(&sysctl__debug_x1e_vpu_idle_sec);
+    {
+        uint32_t vpuIdleArg = 10u;
+        if (PE_parse_boot_argn("x1e-vpu-idle-sec", &vpuIdleArg, sizeof(vpuIdleArg)) && vpuIdleArg <= 3600u)
+            x1e_vpu33::setIdleSec(vpuIdleArg);
+    }
     sysctl_register_oid(&sysctl__debug_x1e_typec_status);
     sysctl_register_oid(&sysctl__debug_x1e_typec_log);
     sysctl_register_oid(&sysctl__debug_x1e_typec_pan);
