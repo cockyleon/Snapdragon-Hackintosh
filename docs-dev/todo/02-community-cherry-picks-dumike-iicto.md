@@ -24,7 +24,7 @@ updated: 2026-12-21
 ## 1. 调研背景与覆盖仓库（2026-12-21）
 已本地拉取并逐项与当前 `dev`（`26C60` / KC `3fd40792`）源码及实机状态比对：
 1. **`iicto/X1EAudio-MicNS`**：基于与本仓库逐字节一致的 `X1EAudioAbi.h`（`实测` `diff -u` 无差异），在用户态 `X1EAudio.driver` 内嵌 RNNoise，采用单插件双设备（原设备 `Yoga Slim 7x Audio` + 独立降噪麦 `Yoga Slim 7x Mic (Noise Reduced)`）与分方向引用计数，零内核改动。
-2. **`iicto/X1EControlBar`（v1.5.0）**：纯 SwiftUI + AppKit 菜单栏监控与调控工具（融合 `Kanepan/X1EControlBar`），支持三级功耗源（`debug.x1e_power` PLD / `debug.x1e_cpu_power_mw` / X1E-78-100 物理估算）、30 分钟曲线、PSCI/DDR 诊断、30 列 CSV 录制、PMIC 限充与 EC 协同（仓库内另附 `EC163-v3-port-quiet55-64KiB.bin` 修改版 EC 固件参考，**遵循固件红线严禁自动刷写**）。
+2. **`iicto/X1EControlBar`（v1.7.0）**：纯 SwiftUI + AppKit 菜单栏监控与调控工具（融合 `Kanepan/X1EControlBar`），支持三级功耗源（`debug.x1e_power` PLD / `debug.x1e_cpu_power_mw` / X1E-78-100 物理估算）、30 分钟曲线、PSCI/DDR 诊断、30 列 CSV 录制、PMIC 限充与 EC 协同，v1.6.0–v1.7.0 新增仿 SoundSource 四扬声器音效工坊（13 套预设 + 10 段 EQ）与 AI 降噪麦控制台（CoreAudio 一键切麦 / 全局闭麦 / 热调参数）（仓库内另附 `EC163-v3-port-quiet55-64KiB.bin` 修改版 EC 固件参考，**遵循固件红线严禁自动刷写**）。
 3. **`dumike/yoga-83ed-macos-handoff`（及 `dumike/Snapdragon-Hackintosh` PR #31/#32/#33 分支）**：同款 Yoga Slim 7x 83ED（32 GiB）双机实测与补丁集合。完整逐项源码级审阅、diff 拆解与取舍矩阵详见独立专题文档 [../research/dumike-yoga-83ed-handoff-audit.md](../research/dumike-yoga-83ed-handoff-audit.md)。
 
 ---
@@ -38,12 +38,13 @@ updated: 2026-12-21
   - 已编译并自签实机探针 `out/x1e_audio_probe`（`34 KB`）及本机一键部署/回滚脚本 `install-local.sh`（因本机 `sudo` 需交互输密，待用户终端执行一键安装并自动跑探针）。
 - **部署与回滚**：仅替换 `/Library/Audio/Plug-Ins/HAL/X1EAudio.driver` 并重启 `coreaudiod`（部署前备份至 `/Library/Audio/Plug-Ins/HAL_Backup/X1EAudio.driver.orig`），零内核改动、5 秒可回滚（`bash install-local.sh --rollback`）。
 
-### 2.2 `iicto/X1EControlBar` v1.5.0（已完成 `gov=4` + CLT 原生适配编译并安装运行，`实测`）
+### 2.2 `iicto/X1EControlBar` v1.7.0（已升级至 `1ab749d` 并完成 `gov=4` + CLT 原生适配编译安装运行，`实测`）
 - **本机实测与已完成适配**（`实测`）：
-  1. **CLT 原生编译修复**：修复 `build.sh` 在 macOS bash 3.2 `set -u` 下对空数组 `EXTRA_SWIFTC_ARGS` 报错；将全项目 4 处 `@State`（`DashboardView.swift` 3 处、`PowerCurveView.swift` 1 处）迁至 `TelemetryStore`（`@Published`），绕过 macOS 27.3 CommandLineTools（Swift 6.4.2）缺失 `SwiftUIMacros` 的限制，实现本机零 Xcode 零告警原生编译。
-  2. **`gov=4 (schedutil)` 适配**：在 `YogaPower.swift`、`DashboardView.swift`、`Models.swift`、`AutoGovernor.swift`、`AppController.swift` 中将 `gov=4` 纳入原生动态调频（恢复动态调频优先 `gov=4`、回退 `gov=3`，不再将本机 `schedutil` 降级回 `gov=3`）。
-  3. **单测与实机启动验收**：`bash Tests/check.sh` 12/12 全过；`bash build.sh` 原生编译签名通过；已安装至 `/Applications/X1EControlBar.app` 并启动常驻（零崩溃报告）；实测 `debug.x1e_cpufreq_gov=4` 保持不变，且离电自动 GPU 节能（`BatteryGPU`：`anim_opp=0 / dcvs_target=75`）在 `gov=4` 下正常生效。
-  4. **电池限充工具**：已从 `tools/macos/x1e-battery-set.c` 原生编译并自签 `x1e-battery-set`（`34 KB`），待用户随 `sudo` 一并装入 `/usr/local/bin/x1e-battery-set` 后即可在控制栏内切换 65%/85%/95% 硬件限充。
+  1. **上游升级（2026-12-21 `11f6acc` → `1ab749d`）**：同步合入 `v1.6.0`（`226dd54`，仿 SoundSource 四扬声器音效工坊）与 `v1.7.0`（`2b69ead`，AI 降噪麦控制台、CoreAudio 一键切麦与全局闭麦）。
+  2. **CLT 原生编译修复**：保留 `build.sh` 在 macOS bash 3.2 `set -u` 下对空数组 `EXTRA_SWIFTC_ARGS` 的防报错写法；将全项目 8 处 `@State`（原 `DashboardView.swift` 3 处、`PowerCurveView.swift` 1 处 + v1.6/v1.7 新增 `AudioStudioView.swift` 4 处：`audioSelectedCategory` / `audioShowGeq` / `audioShowSavePrompt` / `audioNewPresetName`）统一迁至 `TelemetryStore`（`@Published`），绕过 macOS 27.3 CommandLineTools（Swift 6.4.2）缺失 `SwiftUIMacros` 的限制，实现本机零 Xcode 零告警原生编译。
+  3. **`gov=4 (schedutil)` 适配**：在 `YogaPower.swift`、`DashboardView.swift`、`Models.swift`、`AutoGovernor.swift`、`AppController.swift` 中将 `gov=4` 纳入原生动态调频（恢复动态调频优先 `gov=4`、回退 `gov=3`，不再将本机 `schedutil` 降级回 `gov=3`）。
+  4. **单测与实机启动验收**：`bash Tests/check.sh` 13/13 全过（`verify_estimator` 5/5、`verify_yoga` 7/7、`verify_audio` 1/1）；`bash build.sh` 原生编译并自签通过；已覆盖安装至 `/Applications/X1EControlBar.app`（`CFBundleShortVersionString = 1.7.0`）并重启常驻（`0.1% CPU / ~30 MB RSS`，零崩溃报告）；实测 `debug.x1e_cpufreq_gov=4` 保持不变。
+  5. **配套组件备忘**：`/usr/local/bin/x1e-battery-set` 已就位；当前本机 `X1EAudio.driver` 仍为 `X1EAudio-MicNS v1.0.0`（`1555b24`），而 `v1.7.0` 音效工坊四扬声器 DSP 与 AI 降噪麦热调（`/Users/Shared/X1EAudio/dsp.json` & `mic_status.json`）依赖 `X1EAudio-MicNS v2.2.0`（`上游文档` + `实测` 上游已发布 `v2.2.0` tag `d00c1d1`，后续如需开启音效工坊可同步升级驱动）。
 
 ---
 
