@@ -1,7 +1,7 @@
 ---
 id: B02
 title: USB-C 扩展坞 HDMI 输出（2-lane DP + USB 3.0 Combo + 通用 1080p 扩展桌面）
-status: built_pending_verify
+status: in_progress_link_train_fix
 priority: P2
 env: macos -> linux -> macos
 needs_kc_rebuild: true
@@ -17,7 +17,7 @@ updated: 2026-12-21
 
 # B02：USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用扩展桌面）
 
-> **当前状态（2026-12-21）**：**已在 Omarchy Linux 补齐加固修复、通过 ASan+UBSan 全套单测，并重编校验 `26C60` KC（`587c0e363ef7a21f...`）**；待确认部署 `/boot` ESP 后切回 macOS 实机验收 `1920×1080@60`（实机 `DELL E2417H`）扩展桌面与同口 USB 3.0 并存。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
+> **当前状态（2026-12-21）**：**`587c0e36` KC 已在 macOS 实机验证**：PS8830 无损切换、USB 3.0 同口不掉线（`VIA Labs USB3.0 Hub` + `RTL8153` 全程 Speed 3）、QMP Combo AUX/DPCD/256 B EDID（`DELL E2417H 1920×1080@60 pclk=148500kHz`）、QMP DP PHY 锁相与 `DISP_CC` 链路/像素时钟均**全部实测 PASS**；但在 2-lane Link Training 第 1 轮时钟恢复（`stage=1 cr=1`）报 AUX 错 `rc=-5`。已在 macOS 侧对照 Linux 主线 `drm/msm/dp/dp_ctrl.c` 与 `dp_aux.c` 补齐 **2-lane DPCD 拆分写（`0x102` 1 B + `0x103` 仅写 `lanes` B，避免越界写 `0x105/0x106`）**、native AUX 忽略 I2C 错误位及 `aux(op/rc/intr)` 逐项诊断输出（UBSan 全绿），待切回 Linux 重编 KC 并复测。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
 
 ---
 
@@ -75,13 +75,34 @@ updated: 2026-12-21
   - `python3 tools/stage1-kernel/verify_stage1.py --adt build/efi/kc-x1e.macho.adt` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；
   - `python3 tools/check-bootargs-len.py config/unixnu.toml` -> `OK: unixnu.toml: 1 entries checked, max 370/1023 bytes`。
 
-### 4.2 待执行：确认部署 `/boot` ESP + macOS 实机验收
-1. **确认后在 Omarchy Linux 部署 ESP**：
+### 4.2 macOS 实机首次验证结果（`587c0e36` KC，2026-12-21 实测）
+- **已验证通过项（`实测`）**：
+  - `debug.x1e_dp_combo = 1`、`debug.x1e_dp0_port = 3`、`debug.x1e_dp0_changes = 3`、`debug.x1e_typec_status` 识别 `p1(v=1,o=0,m=3,pin=4,hpd=1,svid=0xff01,ext=0x44)`；
+  - `ctrl=2` PS8830 无扰切换 PASS：`before=21.85.00 target=21.87.00 after=21.87.00`；同口 `VIA Labs USB3.0 Hub (2109:0817)` 与 `Realtek RTL8153 (0bda:8153)` 历经 3 轮重试与 `ctrl=19` 释放全程保持 `Device Speed = 3` **零掉线**；
+  - `ctrl=3` QMP Combo COM + DP AUX + DPCD + 256 B EDID 读取全通：`dpcdRc=0(intr=0x8) dpcd=12.14.c2.01 edidRc=0(intr=0x8,pos=0,phyAux=0x0) ext=1/0 ok=1 mfg=DEL prod=0xa0e1 name='DELL E2417H' 1920x1080@60.000Hz pclk=148500kHz`；
+  - `ctrl=4` (`5.4x2`) / `ctrl=5` (`2.7x2`) 前半程全通：Sink D0 唤醒 `pwr=0`、DPCD caps `12.14.c2.01.04`、QMP DP PHY 锁相就绪 `phy(cr=0x1010101 cmn=0xa3a3a3a3 st=0x7070707)`、`DISP_CC` 链路/像素时钟锁定 `rcg(l=1 p=1 m=11 n=100 div=0x3) cbcr(l=0x1 i=0x1 p=0x1)`、主链路与 TPS1 就绪（`ml=0x2000001 cfg=0x4057 rdy=0x0`）。
+- **卡点实测现象（`实测`）**：
+  - `/var/log/x1e-dp0.log` 全部 18 次尝试（`5.4x2` 与 `2.7x2`）均稳定卡在 CR 第 1 轮：
+    `lt 5.4x2 rc=-5 stage=1 cr=1 eq=0 tps0 v=0 p=0 st=00.00.00.00.00.00 rdy=0x0`；
+  - 3 轮失败后 `x1e-dp0d` 自动 `ctrl=14` + `ctrl=19` 安全释放端口，`system_profiler SPDisplaysDataType` 仅见内屏 `Color LCD`。
+- **根因定位与修复（`实测` + `上游文档` Linux `drivers/gpu/drm/msm/dp/dp_ctrl.c` / `dp_aux.c`）**：
+  1. `dpApplyVxPx()` 在 `lanes == 2` 时仍把 `DP_TRAINING_PATTERN_SET (0x102)` 与 4 条通道 `0x103..0x106` 打包为 5 B 单次写入，后续调整又写 4 B `0x103..0x106`，越界写入 2-lane Sink（`caps[2]=0xc2`）不存在的 `LANE2/LANE3 (0x105/0x106)`；Linux `msm_dp_ctrl_train_pattern_set()` + `msm_dp_ctrl_update_phy_vx_px()` 始终分两次写：`0x102`（1 B）与 `0x103`（仅 `lanes` B，2-lane 仅写 2 B）；
+  2. `dpAuxTransfer()` 对 native DPCD 传输误将 `kDpIntrI2cNack | kDpIntrI2cDefer` 计入错误掩码（Linux `msm_dp_aux_isr()` 仅在 `!aux->native` 时检查 I2C 位）；
+  3. 原 `LinkTrainResult` 将所有 AUX 失败统一折叠为 `rc=-5`，缺失具体失败步骤、错误码与硬件中断位；本轮新增 `aux(op=%u rc=%d intr=0x%x)` 输出（`op`: `1=bw 2=enc 3=cr_pat 4=cr_vx0 5=cr_rd 6=cr_vx 7=eq_pat 8=eq_vx0 9=eq_rd 10=eq_vx 11=clr`）。
+- **macOS 宿主单测验证（2026-12-21 实测 PASS）**：
+  - `test_typec_dp`（新增严格 2-lane Sink 拒绝合并写/越界写 `0x105/0x106` 用例 + `0x202` AUX 诊断字段用例）与 `test_dp0d` 在 `-O2 -Wall -Wextra -Werror -fsanitize=undefined` 下全部 `ALL_PASSED`。
+
+### 4.3 待执行：Linux 重编 KC + 确认部署 `/boot` ESP + macOS 复测
+1. **在 Omarchy Linux 拉取 `dev`、跑 ASan+UBSan 单测并重编 KC（确认后写 `/boot`）**：
    ```bash
-   sudo bash ~/Snapdragon-Hackintosh/tools/deploy-esp.sh --esp /boot
+   git pull --ff-only origin dev
+   KC_ONLY=1 bash tools/stage1-kc/build-kc-x1e.sh
+   python3 tools/stage1-kernel/verify_stage1.py
+   sudo bash tools/deploy-esp.sh --esp /boot
    ```
 2. **切回 macOS 实机核对**：
    ```bash
+   tail -n 30 /var/log/x1e-dp0.log
    sysctl debug.x1e_typec_status debug.x1e_dp0_port debug.x1e_dp0_changes debug.x1e_dp0_status
    system_profiler SPDisplaysDataType
    ifconfig en1   # 确认同口扩展坞 RTL8153 有线网/USB3 鼠标全程不断连
@@ -89,4 +110,5 @@ updated: 2026-12-21
    - 验收标准：
      1. 扩展坞 HDMI 自动点亮为 `1920×1080@60` 独立扩展桌面（鼠标可跨屏平滑移动、无花屏/掉帧）；
      2. 同口 USB 3.0 扩展坞下游设备（鼠标、`RTL8153` 有线网卡等）在亮屏及热插拔 HDMI 全程不掉线；
-     3. 热拔出 HDMI 线后 `debug.x1e_dp0_port` 归 `0`、扩展屏安全卸载且 USB 3.0 保持在线，重插 HDMI 可再次自动点亮。
+     3. 热拔出 HDMI 线后 `debug.x1e_dp0_port` 归 `0`、扩展屏安全卸载且 USB 3.0 保持在线，重插 HDMI 可再次自动点亮；
+     4. 若 Link Training 仍有次级 AUX 异常，从 `/var/log/x1e-dp0.log` 的 `aux(op=.. rc=.. intr=0x..)` 字段直接锁定寄存器与硬件中断位。

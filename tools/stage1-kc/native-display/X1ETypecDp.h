@@ -645,8 +645,10 @@ static inline int dpAuxTransfer(const MmioOps &io, uint8_t cmd, uint32_t addr,
             io.wr32(io.ctx, kDpAuxTransCtrl, 0u);
         }
 
-        const uint32_t errBits = got & (kDpIntrWrongAddr | kDpIntrTimeout | kDpIntrNackDefer |
-                                        kDpIntrWrongCnt | kDpIntrI2cNack | kDpIntrI2cDefer | kDpIntrAuxErr);
+        const uint32_t errMask = kDpIntrWrongAddr | kDpIntrTimeout | kDpIntrNackDefer |
+                                 kDpIntrWrongCnt | kDpIntrAuxErr |
+                                 (isI2c ? (kDpIntrI2cNack | kDpIntrI2cDefer) : 0u);
+        const uint32_t errBits = got & errMask;
         if ((got & kDpIntrAuxDone) && errBits == 0u) {
             if (isRead) {
                 io.wr32(io.ctx, kDpAuxData, kDpAuxDataIdxWr | kDpAuxDataRead);
@@ -657,14 +659,14 @@ static inline int dpAuxTransfer(const MmioOps &io, uint8_t cmd, uint32_t addr,
             return 0;
         }
 
-        if (got & (kDpIntrNackDefer | kDpIntrI2cDefer)) {
+        if ((got & kDpIntrNackDefer) || (isI2c && (got & kDpIntrI2cDefer))) {
             /* DP-to-HDMI bridges forward DDC at 100 kHz; allow up to 32ms of I2C_DEFER retries. */
-            io.delayUs(io.ctx, (got & kDpIntrI2cDefer) ? 1000u : 500u);
+            io.delayUs(io.ctx, (isI2c && (got & kDpIntrI2cDefer)) ? 1000u : 500u);
             rc = -11;
             ++defer;
             continue;
         }
-        if (got & kDpIntrI2cNack) {
+        if (isI2c && (got & kDpIntrI2cNack)) {
             rc = -6; /* I2C NACK: no device at that address; retrying won't help */
             dpAuxClearPhyIntr(io);
             break;
@@ -945,16 +947,29 @@ struct LinkTrainResult {
     uint8_t  status[6] = {};   /* DPCD 0x202..0x207 at the end */
     uint32_t readyFail = 0;    /* MAINLINK_READY value when a pattern never became ready */
     uint8_t  tps = 0;
+    uint8_t  auxOp = 0;        /* 1=bw 2=enc 3=cr_pat 4=cr_vx0 5=cr_rd 6=cr_vx 7=eq_pat 8=eq_vx0 9=eq_rd 10=eq_vx 11=clr */
+    int      auxRc = 0;
+    uint32_t auxIntr = 0;
 };
+
+static inline int dpcdWEx(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len, uint32_t *outIntr = nullptr)
+{
+    return dpAuxTransfer(dp, kAuxNativeWr, addr, b, len, false, outIntr);
+}
+
+static inline int dpcdREx(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len, uint32_t *outIntr = nullptr)
+{
+    return dpAuxTransfer(dp, kAuxNativeRd, addr, b, len, false, outIntr);
+}
 
 static inline bool dpcdW(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
 {
-    return dpAuxTransfer(dp, kAuxNativeWr, addr, b, len, false) == 0;
+    return dpcdWEx(dp, addr, b, len) == 0;
 }
 
 static inline bool dpcdR(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
 {
-    return dpAuxTransfer(dp, kAuxNativeRd, addr, b, len, false) == 0;
+    return dpcdREx(dp, addr, b, len) == 0;
 }
 
 static inline bool validSinkCaps(const uint8_t caps[16])
@@ -990,20 +1005,30 @@ static inline void dpMaxAdjust(const uint8_t st[6], uint8_t lanes, uint8_t &v, u
     if (v + p > 3u) p = static_cast<uint8_t>(3u - v);
 }
 
-static inline bool dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t mbps, uint8_t lanes,
-                               uint8_t pattern, uint8_t v, uint8_t p, bool withPattern, uint8_t txMask = 0x3u)
+/* Match Linux msm/dp dp_ctrl.c: write DP_TRAINING_PATTERN_SET (0x102, 1 B)
+ * separately from DP_TRAINING_LANE0_SET (0x103, lanes B) so 2-lane DP-to-HDMI
+ * bridges never receive out-of-range writes to LANE2/LANE3 (0x105/0x106). */
+static inline int dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t mbps, uint8_t lanes,
+                              uint8_t pattern, uint8_t v, uint8_t p, bool withPattern,
+                              uint8_t txMask = 0x3u, uint32_t *outIntr = nullptr, uint8_t *outStep = nullptr)
 {
     (void)qmpDpSetSwing(phy, mbps, v, p, txMask);
-    uint8_t b[5] = {};
-    uint32_t off = 0;
-    if (withPattern) b[off++] = pattern;
-    for (uint8_t l = 0; l < 4u; ++l) {
+    if (withPattern) {
+        uint8_t pat = pattern;
+        if (outStep) *outStep = 1u;
+        const int rc = dpcdWEx(dp, 0x102u, &pat, 1u, outIntr);
+        if (rc != 0) return rc;
+    }
+    uint8_t b[4] = {};
+    const uint8_t count = (lanes >= 1u && lanes <= 4u) ? lanes : 1u;
+    for (uint8_t l = 0; l < count; ++l) {
         uint8_t lv = static_cast<uint8_t>(v | (p << 3));
         if (v == 3u) lv |= 0x04u;        /* MAX_SWING_REACHED */
         if (v + p >= 3u) lv |= 0x20u;    /* MAX_PRE_EMPHASIS_REACHED */
-        b[off++] = (l < lanes) ? lv : 0u;
+        b[l] = lv;
     }
-    return dpcdW(dp, withPattern ? 0x102u : 0x103u, b, off);
+    if (outStep) *outStep = 2u;
+    return dpcdWEx(dp, 0x103u, b, count, outIntr);
 }
 
 static inline bool dpSetPatternState(const MmioOps &dp, uint32_t stateBit, uint32_t *readyOut)
@@ -1047,17 +1072,29 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
     /* Sink: rate, lane count, downspread + 8b/10b */
     uint8_t bw[2] = { r.bwCode, static_cast<uint8_t>(lanes | (enh ? 0x80u : 0u)) };
     uint8_t enc[2] = { static_cast<uint8_t>(ssc ? 0x10u : 0u), 0x01u };
-    if (!dpcdW(dp, 0x100u, bw, 2u) || !dpcdW(dp, 0x107u, enc, 2u)) { res.rc = -5; return res; }
+    auto failAux = [&](uint8_t op, int auxRc, uint32_t intr) {
+        res.auxOp = op;
+        res.auxRc = auxRc;
+        res.auxIntr = intr;
+        res.rc = -5;
+    };
+    uint32_t auxIntr = 0u;
+    int auxRc = dpcdWEx(dp, 0x100u, bw, 2u, &auxIntr);
+    if (auxRc != 0) { failAux(1u, auxRc, auxIntr); return res; }
+    auxRc = dpcdWEx(dp, 0x107u, enc, 2u, &auxIntr);
+    if (auxRc != 0) { failAux(2u, auxRc, auxIntr); return res; }
 
     /* ---- Clock recovery (TPS1, scrambling disabled) ---- */
     res.stage = 1;
     if (!dpSetPatternState(dp, 0x1u, &res.readyFail)) { res.rc = -110; return res; }
-    uint8_t v = 0, p = 0, sameV = 0, lastV = 0xFF;
-    if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, true, txMask)) { res.rc = -5; return res; }
+    uint8_t v = 0, p = 0, sameV = 0, lastV = 0xFF, step = 0;
+    auxRc = dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, true, txMask, &auxIntr, &step);
+    if (auxRc != 0) { failAux(step == 1u ? 3u : 4u, auxRc, auxIntr); return res; }
     bool crOk = false;
     for (res.crLoops = 1; res.crLoops <= 10u; ++res.crLoops) {
         dp.delayUs(dp.ctx, crDelay);
-        if (!dpcdR(dp, 0x202u, res.status, 6u)) { res.rc = -5; break; }
+        auxRc = dpcdREx(dp, 0x202u, res.status, 6u, &auxIntr);
+        if (auxRc != 0) { failAux(5u, auxRc, auxIntr); break; }
         if (dpLaneCrOk(res.status, lanes)) { crOk = true; break; }
         uint8_t nv, np;
         dpMaxAdjust(res.status, lanes, nv, np);
@@ -1066,7 +1103,8 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
         lastV = nv;
         if (sameV >= 5u) break;
         v = nv; p = np;
-        if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, false, txMask)) { res.rc = -5; break; }
+        auxRc = dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, false, txMask, &auxIntr, &step);
+        if (auxRc != 0) { failAux(6u, auxRc, auxIntr); break; }
     }
     res.v = v; res.p = p;
     if (!crOk) { if (res.rc == -1) res.rc = -71; return res; }
@@ -1077,15 +1115,18 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
     const uint32_t stBit = tps3 ? 0x4u : 0x2u;
     const uint8_t pat = static_cast<uint8_t>((tps3 ? 0x03u : 0x02u) | 0x20u);
     if (!dpSetPatternState(dp, stBit, &res.readyFail)) { res.rc = -110; return res; }
-    if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, true, txMask)) { res.rc = -5; return res; }
+    auxRc = dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, true, txMask, &auxIntr, &step);
+    if (auxRc != 0) { failAux(step == 1u ? 7u : 8u, auxRc, auxIntr); return res; }
     bool eqOk = false;
     for (res.eqLoops = 1; res.eqLoops <= 6u; ++res.eqLoops) {
         dp.delayUs(dp.ctx, eqDelay);
-        if (!dpcdR(dp, 0x202u, res.status, 6u)) { res.rc = -5; break; }
+        auxRc = dpcdREx(dp, 0x202u, res.status, 6u, &auxIntr);
+        if (auxRc != 0) { failAux(9u, auxRc, auxIntr); break; }
         if (!dpLaneCrOk(res.status, lanes)) { res.rc = -72; break; }
         if (dpLaneEqOk(res.status, lanes)) { eqOk = true; break; }
         dpMaxAdjust(res.status, lanes, v, p);
-        if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, false, txMask)) { res.rc = -5; break; }
+        auxRc = dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, false, txMask, &auxIntr, &step);
+        if (auxRc != 0) { failAux(10u, auxRc, auxIntr); break; }
     }
     res.v = v; res.p = p;
     if (!eqOk) { if (res.rc == -1) res.rc = -73; return res; }
@@ -1106,7 +1147,14 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
     }
     LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps, txMask);
     uint8_t disable = 0u;
-    if (!dpcdW(dp, 0x102u, &disable, 1u) && !result.rc) result.rc = -5;
+    uint32_t clrIntr = 0u;
+    const int clrRc = dpcdWEx(dp, 0x102u, &disable, 1u, &clrIntr);
+    if (clrRc != 0 && !result.rc) {
+        result.auxOp = 11u;
+        result.auxRc = clrRc;
+        result.auxIntr = clrIntr;
+        result.rc = -5;
+    }
     dp.wr32(dp.ctx, kDpStateCtrl, 0u);
     return result;
 }
@@ -2986,10 +3034,11 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
 
     snprintf(st->status, sizeof(st->status),
              "lt %u.%ux%u%s rc=%d stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x "
-             "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x",
+             "aux(op=%u rc=%d intr=0x%x) phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x",
              r.mbps / 1000u, (r.mbps % 1000u) / 100u, lanes, flipped ? "F" : "", lt.rc, lt.stage, lt.crLoops, lt.eqLoops,
              lt.tps, lt.v, lt.p, lt.status[0], lt.status[1], lt.status[2], lt.status[3], lt.status[4], lt.status[5],
-             lt.readyFail, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv,
+             lt.readyFail, lt.auxOp, lt.auxRc, lt.auxIntr, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0,
+             pixRcgOk ? 1 : 0, m, n, linkDiv,
              cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14]);
     return st->linkTrained ? 0 : EIO;
 }

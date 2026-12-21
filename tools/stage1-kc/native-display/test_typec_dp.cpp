@@ -292,6 +292,8 @@ struct MockSink {
     uint32_t intr = 0u;
     int      eqAdjustsNeeded = 1;
     bool     neverReady = false;
+    bool     strict2Lane = false;
+    bool     nack202 = false;
 };
 void sinkEval(MockSink &m)
 {
@@ -337,10 +339,19 @@ void sinkWr(void *c, uint32_t off, uint32_t v)
         const uint32_t len = uint32_t(m->fifo[3]) + 1u;
         assert(addr + len <= sizeof(m->dpcd));
         if (m->fifo[0] & 0x10u) {
+            if (m->nack202 && addr == 0x202u) {
+                m->intr |= kDpIntrNackDefer;
+                return;
+            }
             m->reply[0] = 0u;
             for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = m->dpcd[addr + i];
         } else {
             assert(m->fifoLen == 4u + len);
+            if (m->strict2Lane && ((addr == 0x102u && len != 1u) ||
+                                   (addr >= 0x103u && addr <= 0x106u && addr + len > 0x105u))) {
+                m->intr |= kDpIntrNackDefer;
+                return;
+            }
             for (uint32_t i = 0; i < len; ++i) m->dpcd[addr + i] = m->fifo[4u + i];
             if (addr <= 0x103u && addr + len > 0x103u && (m->dpcd[0x102] & 0xFu) >= 2u && m->eqAdjustsNeeded > 0 &&
                 (m->dpcd[0x103] & 0x18u))
@@ -1291,6 +1302,28 @@ int main()
         VideoMode dellMode{};
         assert(selectEdidVideoMode(kDell1080p, sizeof(kDell1080p), 2u, 2700u, 5400u, dellMode));
         assert(dellMode.hdisplay == 1920u && dellMode.vdisplay == 1080u && dellMode.pclkKhz == 148500u);
+
+        /* Strict 2-lane DP-to-HDMI bridge: reject bundled 0x102+0x103 or writes to 0x105/0x106 */
+        const uint8_t caps2[16] = {0x12u, 0x14u, 0xC2u, 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04u, 0};
+        DpRate r2{};
+        assert(dpRateFor(5400u, r2));
+        MockSink sk2{};
+        sk2.strict2Lane = true;
+        MmioOps dio2{&sk2, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(dio2);
+        LinkTrainResult lt2 = dpLinkTrain(dio2, pio, r2, 2u, caps2, 0x2u);
+        assert(lt2.rc == 0 && lt2.stage == 3 && lt2.auxOp == 0 && lt2.crLoops == 2u && lt2.eqLoops == 2u);
+        assert(sk2.dpcd[0x105] == 0u && sk2.dpcd[0x106] == 0u);
+
+        /* AUX diagnostic telemetry captures exact failing DPCD op/rc/intr on 0x202 NACK/DEFER */
+        MockSink skFail{};
+        skFail.strict2Lane = true;
+        skFail.nack202 = true;
+        MmioOps dioFail{&skFail, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(dioFail);
+        LinkTrainResult ltFail = dpLinkTrain(dioFail, pio, r2, 2u, caps2, 0x2u);
+        assert(ltFail.rc == -5 && ltFail.stage == 1 && ltFail.crLoops == 1u);
+        assert(ltFail.auxOp == 5u && ltFail.auxRc == -11 && (ltFail.auxIntr & kDpIntrNackDefer) != 0u);
     }
     printf("test_typec_dp: ALL_PASSED\n");
     return 0;
