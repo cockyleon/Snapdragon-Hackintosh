@@ -35,12 +35,18 @@ sysctl() {
             esac ;;
         '-n debug.x1e_vpu_status')
             [ "$clock" -ge "$ready" ] && [ "$clock" -lt "$stop" ] || return 1
+            st="${vpu_st:-20}"
+            if [ -n "${vpu_mid_st:-}" ] && [ "$clock" -ge "${vpu_mid_from:-9999}" ] && [ "$clock" -lt "${vpu_mid_until:-0}" ]; then
+                st="$vpu_mid_st"
+            elif [ -n "${vpu_final_st:-}" ] && [ "$clock" -ge "${vpu_mid_until:-9999}" ]; then
+                st="$vpu_final_st"
+            fi
             if [ "$clock" -lt "$busy_until" ]; then
                 enc=$clock
             else
                 enc=$busy_until
             fi
-            echo "st=20 err=0 cb=72 sysErr=$err rst=0 enc=$enc dec=0" ;;
+            echo "st=$st err=${vpu_err:-0} cb=72 sysErr=$err rst=0 enc=$enc dec=0 ${vpu_tail:-[READY]}" ;;
         '-n debug.x1e_cdsp_fw') echo 1 ;;
         '-n debug.x1e_cdsp_pas')
             if [ "$clock" -ge "$change" ]; then echo 7; else echo "$pas"; fi ;;
@@ -102,7 +108,23 @@ class BootTest(unittest.TestCase):
         self.assertFalse(self.invoke(ready=350))
         self.assertFalse(self.invoke(busy_until=400))
         self.assertFalse(self.invoke(err=1))
+        self.assertFalse(self.invoke(vpu_err=-5))
+        self.assertFalse(self.invoke(vpu_st=9))
+        self.assertFalse(self.invoke(vpu_st=-5))
         self.assertFalse(self.invoke(stop=56))
+
+    def test_vpu_never_started_or_idle_off(self):
+        # Dynamic wallpaper bypassed -> VPU stays cleanly idle at st=0 err=0 sysErr=0
+        self.assertEqual(self.invoke(vpu_st=0, vpu_tail='[idle]', success=True)[1],
+                         'write debug.x1e_cdsp_pas=2 at 57')
+        # VPU idle auto power-off (st=20 ... [IDLE_OFF ...]) is also quiet and allowed
+        self.assertEqual(self.invoke(vpu_st=20, vpu_tail='idleOff=1 [IDLE_OFF (MVS0/MVS0C collapsed, n=1)]',
+                                     success=True)[1],
+                         'write debug.x1e_cdsp_pas=2 at 57')
+        # If VPU wakes mid-quiet window (st=0 -> st=9 -> st=20), stability counter resets until st=20 is quiet 10s
+        self.assertEqual(self.invoke(vpu_st=0, vpu_mid_st=9, vpu_mid_from=52, vpu_mid_until=60,
+                                     vpu_final_st=20, success=True)[1],
+                         'write debug.x1e_cdsp_pas=2 at 70')
 
     def test_transport_and_npud(self):
         for key in ('root', 'link'):

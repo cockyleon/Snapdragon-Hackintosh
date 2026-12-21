@@ -524,6 +524,11 @@ static void initHfiQueues()
     auto *tbl = reinterpret_cast<volatile HfiQtblHdr *>(base);
     auto *hdrs = reinterpret_cast<volatile HfiQHdr *>(base + sizeof(HfiQtblHdr));
 
+    // Zero-clear CMD/RSP/DBG ring pages (3 x 4 KiB) so no stale payload words survive across GMU resets.
+    volatile uint32_t *rings = reinterpret_cast<volatile uint32_t *>(base + 4096u);
+    for (uint32_t i = 0; i < (3u * 1024u); ++i)
+        rings[i] = 0u;
+
     tbl->version       = 0;
     tbl->size          = sizeof(HfiQtblHdr) + 3u * sizeof(HfiQHdr);
     tbl->qhdr0_offset  = sizeof(HfiQtblHdr) >> 2;
@@ -622,42 +627,35 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
             return false;
         }
         for (unsigned msgs = 0u; ridx != rwidx && msgs < rsz; ++msgs) {
-            const uint32_t avail = (rwidx >= ridx) ? (rwidx - ridx) : (rsz - ridx + rwidx);
-            uint32_t rh = rspRing[ridx];
-            if (rh == 0u) {
-                // GMU pads 3-dword F2H ACKs with a trailing 0x0 dword (e.g. r=3 w=4, 7/8);
-                // advance 1 dword without discarding any following ACK already in the ring.
-                ridx = (ridx + 1u) % rsz;
-                qRsp->read_index = ridx;
-                __asm__ volatile("dsb sy" ::: "memory");
-                continue;
-            }
-            uint32_t rId = rh & 0xFFu;
-            uint32_t rDwords = (rh >> 8) & 0xFFu;
-            if (rDwords == 0u || rDwords > avail) {
-                IOLog("[x1e-gpu] HFI[%s] corrupt rsp hdr=%#x (r=%u w=%u rDwords=%u avail=%u) -> resync\n",
-                      label, rh, ridx, rwidx, rDwords, avail);
-                qRsp->read_index = rwidx;
-                __asm__ volatile("dsb sy" ::: "memory");
+            const uint32_t prevRidx = ridx;
+            const x1e_slumber::HfiRspStep step = x1e_slumber::consumeHfiRspStep(rspRing, rsz, prevRidx, rwidx);
+            if (step.kind == x1e_slumber::HfiRspStepKind::kEmpty)
                 break;
-            }
-            uint32_t retHdr = (rDwords >= 2u) ? rspRing[(ridx + 1u) % rsz] : 0u;
-            uint32_t errCode = (rDwords >= 3u) ? rspRing[(ridx + 2u) % rsz] : 0u;
-            ridx = (ridx + rDwords) % rsz;
+            ridx = step.nextRidx;
             qRsp->read_index = ridx;
             __asm__ volatile("dsb sy" ::: "memory");
 
-            if (rId != 100u /* HFI_F2H_MSG_ERROR */ && retHdr == hdrWord) {
+            if (step.kind == x1e_slumber::HfiRspStepKind::kPadZero ||
+                step.kind == x1e_slumber::HfiRspStepKind::kPadStale) {
+                continue;
+            }
+            if (step.kind == x1e_slumber::HfiRspStepKind::kCorruptResync) {
+                IOLog("[x1e-gpu] HFI[%s] corrupt rsp hdr=%#x (r=%u w=%u rDwords=%u avail=%u) -> resync\n",
+                      label, step.hdr, prevRidx, rwidx, step.dwords, step.avail);
+                break;
+            }
+
+            if (step.msgId != 100u /* HFI_F2H_MSG_ERROR */ && step.retHdr == hdrWord) {
                 gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 1u);
-                if (verbose || errCode != 0) {
+                if (verbose || step.errCode != 0) {
                     IOLog("[x1e-gpu] HFI[%s] ACK ok (id=%u seq=%u err=%#x time=%uus)\n",
-                          label, rId, seq, errCode, pollUs);
+                          label, step.msgId, seq, step.errCode, pollUs);
                 }
                 if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
-                return errCode == 0;
+                return step.errCode == 0;
             }
-            if (rId == 100u) {
-                IOLog("[x1e-gpu] HFI[%s] ERROR msg code=%#x\n", label, retHdr);
+            if (step.msgId == 100u) {
+                IOLog("[x1e-gpu] HFI[%s] ERROR msg code=%#x\n", label, step.retHdr);
             }
         }
         const uint32_t stepUs = (t < 20u) ? 10u : 100u;

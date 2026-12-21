@@ -23,7 +23,8 @@ video_status() {
     pgrep -x WindowServer >/dev/null || return 1
     status=$(read_knob vpu_status) || return 1
     case "$status " in
-        'st=20 err=0 '*' sysErr=0 '*) printf '%s\n' "$status"; return 0 ;;
+        'st=0 err=0 '*' sysErr=0 '*|'st=1 err=0 '*' sysErr=0 '*|'st=20 err=0 '*' sysErr=0 '*)
+            printf '%s\n' "$status"; return 0 ;;
         *) return 1 ;;
     esac
 }

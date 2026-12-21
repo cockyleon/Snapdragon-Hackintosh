@@ -15,6 +15,12 @@
   - 接入 PR #29 DPU `INTF@0x39000` 暂停/恢复与 `X1EEdpLink.h` eDP DPCD D3/D0 链路重训（`5400M x4`）；
   - 吸收上游 Issue #15：`TimeoutDead` 复位 Ring 0，仅在 `SMMU CB0_FSR != 0` 或恢复失败时递增 `gCp.faults`，根治 `NativeMetal` `StaleGeneration` 锁死 `WindowServer`；
   - 日常默认固化零闪烁静音档：`preempt=1`、`slumber=1`、`target=35%`、`anim_opp=7`、`swap_opp=5`（按需可通过菜单栏 `X1EHud.app` 免密切换 5 档）。
+- **2026-12-21 `16:54` `fast-smmu-fault` 后硬复位排查与两项加固（已单测+重编 KC 待部署复测）**：
+  - **现场复盘（`实测`，iSC 日志环 `seq=445`）**：`4f0061c4` KC 运行 22 分钟后，在 `16:53:50` 因 `Dia` + `Antigravity` 并发触发 `CB0_FSR=0x80000402`（`FAR=0x36400944c0`, `FSYNR0=0xf0003`），3 条 `x1eGpuWaitFence` 线程并发无锁进入 `FAST HANG` 路径并直接无锁读取 `gpuRd(kRegRbbmStatus / kRegCpHwFault)`，同期 `recoverHungGpuLocked` 正在脉冲 `RBBM_SW_RESET_CMD`；`16:53:52` Antigravity GPU 进程异常退出，`16:54:35.4` 后无软件 `panic()` 硬冻结/硬复位。日志环另见 60+ 次 `HFI[DCVS_VOTE] corrupt rsp hdr=0x8 (r=723 w=724 rDwords=0 avail=1) -> resync`。
+  - **已落地修复**：
+    1. [X1EAdrenoCp.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp)：新增 `gCp.resetting` 原子标志阻断 `RBBM_SW_RESET_CMD` 期间 `gpuIrqHandler` 硬中断访问 GX MMIO；将 `x1eGpuWaitFence`（IRQ `FAST HANG` / IRQ `TIMEOUT` / poll `TIMEOUT`）所有 `gpuRd` 全部收口至 `cpLockAcquire(5u)` 锁内并校验 `!slumbering && x1eGmuIsGxPowered()`；`recoverHungGpuLocked()` 入口校验 GX 上电、在 GBIF halt 前先终止并清除已挂起 SMMU CB0 故障（`CB0_RESUME=1` + W1C `CB0_FSR`），并在 `wakeFromSlumberLocked()` 原地复位同步加 `gCp.resetting` 护栏；
+    2. [X1EGpuSlumberPolicy.h](../../tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h) + [X1EAdrenoGmu.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp)：`initHfiQueues()` 启动清零 CMD/RSP/DBG 三环，抽出 `consumeHfiRspStep()` 对每条已消费/重同步的 F2H 响应槽清零，并对 16 B 对齐尾槽（`ridx % 4 == 3` 且 `rDwords == 0`）按 1 dword 跳过清零而不丢弃后续有效 ACK；
+  - **验证（`实测` PASS）**：Linux ASan+UBSan `test_gpu_slumber`（含新增 HFI 响应环残留 `0x8` + 后继 ACK 不丢 + 绕环单测）、`test_gpu_dcvs`、`test_gpu_route2` 全绿；`KC_ONLY=1` 编出 `kc-x1e.macho`（`688c159f...`），`verify_stage1.py` 与 `check-bootargs-len.py` 全绿（待确认部署 `/boot` ESP 后实机复测）。
 - **实测结论**：`3fd40792` 冷启直达桌面零卡 `X1EBacklight`、Slumber 热唤醒 `4.19–4.61 ms`（`fail=0`），连续 5 轮 `pmset displaysleepnow` 与 13 轮强制 Slumber 压测及多轮 `pd_mode=4` 整簇断电深睡中 DPU/eDP D3 100% 零错（`ls=77.77.01`）、`WindowServer` 稳定零卡死；Geekbench 7 Metal ~19k–21k 零 GPU reset。
 
 ---

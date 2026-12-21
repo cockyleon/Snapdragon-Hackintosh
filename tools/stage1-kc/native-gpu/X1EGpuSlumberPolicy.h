@@ -133,6 +133,80 @@ static inline uint64_t interpolateAlwaysOnCounter(uint64_t savedGpuTicks,
     return savedGpuTicks + delta;
 }
 
+enum class HfiRspStepKind : uint32_t {
+    kEmpty          = 0u,
+    kPadZero        = 1u, // Trailing 0x0 alignment dword after 3-dword F2H ACK
+    kPadStale       = 2u, // Non-zero stale word at 16-byte pad slot (ridx%4==3, rDwords==0)
+    kMessage        = 3u, // Valid HFI F2H message consumed and zero-cleared
+    kCorruptResync  = 4u, // Genuine malformed header: zero-cleared [ridx..rwidx) and resynced
+};
+
+struct HfiRspStep {
+    HfiRspStepKind kind;
+    uint32_t       nextRidx;
+    uint32_t       hdr;
+    uint32_t       msgId;
+    uint32_t       dwords;
+    uint32_t       avail;
+    uint32_t       retHdr;
+    uint32_t       errCode;
+};
+
+// Consume one entry from the GMU F2H response ring and zero-clear consumed dwords
+// so stale payload words from previous ring laps never masquerade as headers in
+// GMU's 16-byte alignment padding slot (e.g. r=723, w=724 with stale 0x8).
+static inline HfiRspStep consumeHfiRspStep(volatile uint32_t *rspRing,
+                                           uint32_t rsz,
+                                           uint32_t ridx,
+                                           uint32_t rwidx)
+{
+    HfiRspStep step{};
+    step.nextRidx = ridx;
+    if (!rspRing || rsz == 0u || ridx >= rsz || rwidx >= rsz || ridx == rwidx) {
+        step.kind = HfiRspStepKind::kEmpty;
+        return step;
+    }
+
+    const uint32_t avail = (rwidx >= ridx) ? (rwidx - ridx) : (rsz - ridx + rwidx);
+    const uint32_t rh = rspRing[ridx];
+    step.hdr = rh;
+    step.avail = avail;
+
+    if (rh == 0u) {
+        step.kind = HfiRspStepKind::kPadZero;
+        step.nextRidx = (ridx + 1u) % rsz;
+        return step;
+    }
+
+    const uint32_t rId = rh & 0xFFu;
+    const uint32_t rDwords = (rh >> 8) & 0xFFu;
+    step.msgId = rId;
+    step.dwords = rDwords;
+
+    if (rDwords == 0u && (ridx & 3u) == 3u) {
+        rspRing[ridx] = 0u;
+        step.kind = HfiRspStepKind::kPadStale;
+        step.nextRidx = (ridx + 1u) % rsz;
+        return step;
+    }
+
+    if (rDwords == 0u || rDwords > avail) {
+        for (uint32_t k = 0u; k < avail; ++k)
+            rspRing[(ridx + k) % rsz] = 0u;
+        step.kind = HfiRspStepKind::kCorruptResync;
+        step.nextRidx = rwidx;
+        return step;
+    }
+
+    step.retHdr = (rDwords >= 2u) ? rspRing[(ridx + 1u) % rsz] : 0u;
+    step.errCode = (rDwords >= 3u) ? rspRing[(ridx + 2u) % rsz] : 0u;
+    for (uint32_t k = 0u; k < rDwords; ++k)
+        rspRing[(ridx + k) % rsz] = 0u;
+    step.kind = HfiRspStepKind::kMessage;
+    step.nextRidx = (ridx + rDwords) % rsz;
+    return step;
+}
+
 } // namespace x1e_slumber
 
 #endif // X1E_GPU_SLUMBER_POLICY_H

@@ -470,6 +470,7 @@ struct CpState {
 
     // G-2a / G-2b: GMU Slumber runtime power collapse state & telemetry
     volatile bool     slumbering = false;
+    volatile bool     resetting = false;
     volatile bool     systemSleepBlocked = false;
     uint64_t          savedAlwaysOnTicks = 0ULL;
     uint64_t          slumberEnterUs = 0ULL;
@@ -624,7 +625,8 @@ static bool initSharedStatusPage()
 static void gpuIrqHandler(void *)
 {
     volatile uint32_t *gpu = gCp.gpu;
-    if (!gpu || __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
+    if (!gpu || __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.resetting, __ATOMIC_ACQUIRE))
         return;
 
     uint32_t status = gpuRd(gpu, kRegRbbmInt0Status);
@@ -1309,6 +1311,12 @@ static bool recoverHungGpuLocked(const char *reason)
     volatile uint32_t *smmu = gCp.smmu;
     volatile uint32_t *gmuCore = gCp.gmuCore;
     if (!gpu || !smmu || !gmuCore) return false;
+    if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) || !x1eGmuIsGxPowered()) {
+        IOLog("[x1e-gpu] HANG RECOVERY skipped (reason=%s): GX powered off (slumber=%d)\n",
+              reason ? reason : "unknown",
+              __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ? 1 : 0);
+        return false;
+    }
 
     uint32_t fsr = rd32(smmu, gCp.cb0Off + 0x58u);
     uint64_t far = static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x60u)) |
@@ -1324,6 +1332,10 @@ static bool recoverHungGpuLocked(const char *reason)
           gpuRd(gpu, kRegRbbmInt0Status), gpuRd(gpu, kRegCpHwFault),
           fsr, static_cast<unsigned long long>(far), fsynr0);
 
+    // Block hard-IRQ GX MMIO reads while we mask interrupts, halt GBIF, and pulse RBBM_SW_RESET_CMD.
+    __atomic_store_n(&gCp.resetting, true, __ATOMIC_RELEASE);
+    __asm__ volatile("dsb sy" ::: "memory");
+
     // 0. Release preemption keepalive before reset
     if (gCp.preemptAllocated) {
         gmuWr(gmuCore, kRegGmuPreemptKeepalive, 0u);
@@ -1333,6 +1345,19 @@ static bool recoverHungGpuLocked(const char *reason)
     // 1. Mask RBBM interrupts during reset and halt SQE
     gpuWr(gpu, kRegRbbmInt0Mask, 0u);
     gpuWr(gpu, kRegCpSqeCntl, 0u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    // 1b. Terminate any stalled GPU SMMU CB0 fault BEFORE halting GBIF so GBIF_HALT_ACK
+    // cannot stall 150ms against a pending SMMU fault transaction.
+    if (fsr != 0u) {
+        if (gCp.ptLock)
+            IOLockLock(gCp.ptLock);
+        wr32(smmu, gCp.cb0Off + 0x08u, 1u); // CB0_RESUME: TNR=1 (terminate stalled tx)
+        wr32(smmu, gCp.cb0Off + 0x58u, fsr);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (gCp.ptLock)
+            IOLockUnlock(gCp.ptLock);
+    }
 
     // 2. Halt GBIF pending transactions (GX side + client + arbiter; cf. MIT UniXNU_Adreno740 busHalt)
     gpuWr(gpu, kRegRbbmGbifHalt, 1u);
@@ -1344,8 +1369,14 @@ static bool recoverHungGpuLocked(const char *reason)
     gpuWr(gpu, kRegGbifHalt, 3u);
     for (unsigned i = 0; i < 5000u && ((gpuRd(gpu, kRegGbifHaltAck) & 3u) != 3u); i++)
         IODelay(10);
+    const uint32_t rbbmHaltAck = gpuRd(gpu, kRegRbbmGbifHaltAck);
+    const uint32_t gbifHaltAck = gpuRd(gpu, kRegGbifHaltAck);
+    if ((rbbmHaltAck & 1u) == 0u || (gbifHaltAck & 3u) != 3u) {
+        IOLog("[x1e-gpu] HANG RECOVERY GBIF halt incomplete (rbbmAck=%#x gbifAck=%#x)\n",
+              rbbmHaltAck, gbifHaltAck);
+    }
 
-    // 3. Clear any stalled / pending GPU SMMU CB0 fault and flush TLB (lock order: gCp.lock -> gCp.ptLock)
+    // 3. Re-clear any late GPU SMMU CB0 fault raised during halt and flush TLB (lock order: gCp.lock -> gCp.ptLock)
     if (gCp.ptLock)
         IOLockLock(gCp.ptLock);
     uint32_t curFsr = rd32(smmu, gCp.cb0Off + 0x58u);
@@ -1374,9 +1405,11 @@ static bool recoverHungGpuLocked(const char *reason)
         ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "REC_SET_SECURE_MODE_0");
     }
 
-    // 7. Clear stale RBBM interrupts and restore mask
+    // 7. Clear stale RBBM interrupts and restore mask before re-enabling IRQ handler GX access
     uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
     if (stale) gpuWr(gpu, kRegRbbmIntClearCmd, stale);
+    __atomic_store_n(&gCp.resetting, false, __ATOMIC_RELEASE);
+    __asm__ volatile("dsb sy" ::: "memory");
     gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
 
     if (ok) {
@@ -1503,6 +1536,8 @@ static bool wakeFromSlumberLocked(bool countAsWake = true)
                 gxResponding = (probe == kScratchProbePattern);
             }
             if (gxResponding) {
+                __atomic_store_n(&gCp.resetting, true, __ATOMIC_RELEASE);
+                __asm__ volatile("dsb sy" ::: "memory");
                 gpuWr(gpu, kRegRbbmInt0Mask, 0u);
                 gpuWr(gpu, kRegCpSqeCntl, 0u);
                 gpuWr(gpu, kRegRbbmSwResetCmd, 1u);
@@ -1516,6 +1551,8 @@ static bool wakeFromSlumberLocked(bool countAsWake = true)
                     uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
                     ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0", true);
                 }
+                __atomic_store_n(&gCp.resetting, false, __ATOMIC_RELEASE);
+                __asm__ volatile("dsb sy" ::: "memory");
                 if (ok) {
                     IOLog("[x1e-gpu] Slumber wake CP/Ring recovered via in-place RBBM_SW_RESET (attempt=%u)\n", attempt);
                     wokeOk = true;
@@ -2709,33 +2746,34 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
             if (nowAbs >= deadline) {
                 if (timeoutNs >= 100000000ULL) {
                     __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);
+                    cpLockAcquire(5u);
+                    const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+                    const bool gxOn = !asleep && x1eGmuIsGxPowered();
                     uint32_t fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
                     uint64_t far = static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x60u)) |
                                    (static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x64u)) << 32);
                     uint32_t fsynr0 = rd32(gCp.smmu, gCp.cb0Off + 0x68u);
-                    const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
                     IOLog("[x1e-gpu] WaitFence(IRQ) TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x irq=%llu/%llu slow=%llu (slumber=%d)\n",
                           ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
-                          asleep ? 0u : gpuRd(gCp.gpu, kRegRbbmStatus),
-                          asleep ? 0u : gpuRd(gCp.gpu, kRegCpHwFault),
+                          gxOn ? gpuRd(gCp.gpu, kRegRbbmStatus) : 0u,
+                          gxOn ? gpuRd(gCp.gpu, kRegCpHwFault) : 0u,
                           fsr, static_cast<unsigned long long>(far), fsynr0,
                           static_cast<unsigned long long>(gCp.irqTotal),
                           static_cast<unsigned long long>(gCp.irqFence),
                           static_cast<unsigned long long>(gCp.slowWaits),
                           asleep ? 1 : 0);
-                    if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
-                        cpLockAcquire(5u);
-                        if (__atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) == startEpoch &&
-                            static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                            const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
-                            const bool recOk = recoverHungGpuLocked("fence-timeout-irq");
-                            if (curFsr != 0u || !recOk) {
-                                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                                updateSharedStatus();
-                            }
+                    if (timeoutNs >= 500000000ULL && gCp.recoverEnabled && gxOn &&
+                        !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) == startEpoch &&
+                        static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
+                        const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                        const bool recOk = recoverHungGpuLocked("fence-timeout-irq");
+                        if (curFsr != 0u || !recOk) {
+                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                            updateSharedStatus();
                         }
-                        cpLockRelease();
                     }
+                    cpLockRelease();
                 }
                 return kIOReturnTimeout;
             }
@@ -2773,18 +2811,21 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                     fastReason = "fast-fence-stall";
                 }
                 if (fastReason) {
-                    const uint32_t faultSt = __atomic_load_n(&gCp.lastFaultIrqStatus, __ATOMIC_RELAXED);
-                    IOLog("[x1e-gpu] WaitFence(IRQ) FAST HANG (%s) stall=%llums r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x hangIrq=%llu faultIrq=%#x irq=%llu/%llu\n",
-                          fastReason, static_cast<unsigned long long>(stallNs / 1000000ULL),
-                          ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
-                          gpuRd(gCp.gpu, kRegRbbmStatus), gpuRd(gCp.gpu, kRegCpHwFault),
-                          curFsr, static_cast<unsigned long long>(hangIrqNow), faultSt,
-                          static_cast<unsigned long long>(gCp.irqTotal),
-                          static_cast<unsigned long long>(gCp.irqFence));
                     cpLockAcquire(5u);
+                    const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+                    const bool sleepBlocked = __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE);
                     if (__atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) == startEpoch &&
-                        static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
+                        static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 &&
+                        !asleep && !sleepBlocked && x1eGmuIsGxPowered()) {
+                        const uint32_t faultSt = __atomic_load_n(&gCp.lastFaultIrqStatus, __ATOMIC_RELAXED);
                         const uint32_t lockedFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                        IOLog("[x1e-gpu] WaitFence(IRQ) FAST HANG (%s) stall=%llums r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x hangIrq=%llu faultIrq=%#x irq=%llu/%llu\n",
+                              fastReason, static_cast<unsigned long long>(stallNs / 1000000ULL),
+                              ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
+                              gpuRd(gCp.gpu, kRegRbbmStatus), gpuRd(gCp.gpu, kRegCpHwFault),
+                              lockedFsr, static_cast<unsigned long long>(hangIrqNow), faultSt,
+                              static_cast<unsigned long long>(gCp.irqTotal),
+                              static_cast<unsigned long long>(gCp.irqFence));
                         const bool recOk = recoverHungGpuLocked(fastReason);
                         if (lockedFsr != 0u || !recOk) {
                             __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
@@ -2846,25 +2887,26 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
         if (mach_absolute_time() >= deadline) {
             if (timeoutNs >= 100000000ULL) {
                 __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);   // not a fault, see the IRQ path
+                cpLockAcquire(5u);
                 const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+                const bool gxOn = !asleep && x1eGmuIsGxPowered();
                 IOLog("[x1e-gpu] WaitFence TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x (slumber=%d)\n",
                       ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
-                      asleep ? 0u : gpuRd(gCp.gpu, kRegRbbmStatus),
-                      asleep ? 0u : gpuRd(gCp.gpu, kRegCpHwFault),
+                      gxOn ? gpuRd(gCp.gpu, kRegRbbmStatus) : 0u,
+                      gxOn ? gpuRd(gCp.gpu, kRegCpHwFault) : 0u,
                       rd32(gCp.smmu, gCp.cb0Off + 0x58u),
                       asleep ? 1 : 0);
-                if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
-                    cpLockAcquire(5u);
-                    if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                        const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
-                        const bool recOk = recoverHungGpuLocked("fence-timeout-poll");
-                        if (curFsr != 0u || !recOk) {
-                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                            updateSharedStatus();
-                        }
+                if (timeoutNs >= 500000000ULL && gCp.recoverEnabled && gxOn &&
+                    !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) &&
+                    static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
+                    const uint32_t curFsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                    const bool recOk = recoverHungGpuLocked("fence-timeout-poll");
+                    if (curFsr != 0u || !recOk) {
+                        __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                        updateSharedStatus();
                     }
-                    cpLockRelease();
                 }
+                cpLockRelease();
             }
             return kIOReturnTimeout;
         }
