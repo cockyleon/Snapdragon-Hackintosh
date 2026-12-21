@@ -134,8 +134,11 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
 ### 待推进项（P1 优先队列）
 
 #### 第一批：免改内核、可在 macOS 直接 A/B 实测量化收益（单次 10–15 分钟纯电池对照）
-- [ ] **L1-1 排查 `debug.x1e_input_boost=0`、`debug.x1e_ddr_bw_floor=0` 与 `debug.x1e_gpu_slumber_ms` 缩短（如 `300–500 ms`）的实际省电收益与流畅度**：
-  - 核查代码确认各 sysctl 的真实生效路径与安全范围，实机做 15 分钟 A/B 电池功率测量（先测空桌面静止基线，再测轻载办公）。
+- [ ] **L1-1 排查 `debug.x1e_input_boost=0`、`debug.x1e_ddr_bw_floor=0`、`debug.x1e_gpu_slumber_ms=300`、`debug.x1e_dpu_90hz=60` 在线 A/B 实测（进行中，`11:30:48` 起跑）**：
+  - `2026-12-21 11:30:48` 已免重启应用上述 4 项安全参数（均免 `sudo`、`debug.x1e_dpu_90hz` 写 `60` 已切回 `0=60Hz`，`ec_temp` 由 `43 -> 39 °C`），基线起点：`t1=1797823848`，`64%`，`5405 mAh @ 7661 mV` = **`41,408 mWh`**（对比调优前 `11:23:05 -> 11:29:51` `12.24 W`）；
+  - **两项关键新发现（`实测` + `源码核实`）**：
+    1. **`gov=4` 的 `6 ms` 短采样窗口 + `lowFreqSatUtil=70%` 存在“低频瞬爆误跳 `3.42 GHz`”根因**：[X1ECpuFreqPolicy.h:135-138](../../tools/stage1-kc/native-display/X1ECpuFreqPolicy.h#L135-L138) 中，在 `<= 1.44 GHz` 时单核在单个 `6 ms` 切片内只要忙 `>= 4.2 ms`（`70%`）即直接跳满 **`3,417.6 MHz`**（即便 `input_boost=0` 且 1 秒平均负载仅 `3%–18%`，三簇仍频繁冲顶 `3.42 GHz` 并连带拉高 `DDR 4224 MHz / LLCC 1066 MHz`）；
+    2. **`X1EControlBar`（v1.5.0）高频重绘菜单栏阻断 GPU Slumber**：`sample 2350` 实证主线程 `CFRunLoopDoTimer` 高频触发 `-[NSStatusItem _updateReplicants] -> _redrawReplicantSnapshot`，既产生 **`~116 次/秒`** 空闲唤醒（53 分钟 `37.1 万` 次、`POWER=7.0`），又与 Electron 动画一起使 `gpu_slumber_ms=300` 仍难以获得连续 `300 ms` 零提交窗口。
 - [ ] **L1-2 停/启 `x1e-npud`（CDSP）A/B 功耗对照**：
   - 测量停用 `x1e-npud` 并确认 CDSP 退投票（或空闲降频）前后亮屏功耗差，量化 CDSP 常驻实际吃掉多少瓦（同结果亦直接指导深睡 `S1-2`）。
 - [ ] **L1-3 显示 `60 Hz` vs `90 Hz`（`debug.x1e_dpu_90hz`）离电功耗 A/B 对照**：
