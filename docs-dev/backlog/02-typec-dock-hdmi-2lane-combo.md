@@ -1,7 +1,7 @@
 ---
 id: B02
 title: USB-C 扩展坞 HDMI 输出（2-lane DP + USB 3.0 Combo + 通用 1080p 扩展桌面）
-status: built_pending_verify
+status: live_verified_pending_sleep_replug_check
 priority: P2
 env: macos -> linux -> macos
 needs_kc_rebuild: true
@@ -17,7 +17,7 @@ updated: 2026-12-21
 
 # B02：USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用扩展桌面）
 
-> **当前状态（2026-12-21）**：**外接扩展屏 `DELL E2417H (1920×1080@60)` 已在 macOS 实机首次点亮（`实测`），且真 `26C60` KC `0511cc3b`（`Darwin 27.3.0` + `pd_mode=4` 深睡）已成功启动上线**：① `ba0fb866` 上 `ctrl=3` 读出 `lttpr(0)=20.1e.80.55`，`ctrl=4/5`（`5.4x2`/`2.7x2`）经 LTTPR 复位（`0x55->0xAA` 试训 `nt=-73/1/0` 后自动回退透明 `0x55`）第 1 轮即锁链（`st=77.00.81`），`ctrl=13` 拉起 `1920×1080@60` 扩展桌面（`frames/s=59 und0=0 ls=77.00.01`），`system_profiler` 确认 `DELL E2417H Online: Yes`，热拔出后 `ctrl=14+19` 干净释放；② `ba0fb866` 合盖硬重启系误链旧 `legacy` 内核所致，已修复门禁并重编部署真 `26C60` KC **`0511cc3b`**，当前实测已运行 `Darwin 27.3.0` / `debug.x1e_sleep_pd_mode=4` / `psci=1/0x10001` / `debug.x1e_dp_combo=1`，待接入扩展坞完成同口 USB3/RTL8153 + 跨屏画面 + 合盖深睡终验。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
+> **当前状态（2026-12-21）**：**真 `26C60` KC `1e81b49c`（`Darwin 27.3.0` + `pd_mode=4` 深睡 + GPU SMMU 缺页不碰全局 `gCp.faults` + 借用外部 GWDT/`PreSleep` 主动卸载 DP0 + `3440×1440` 原生/HiDPI 解锁）已成功部署上线并完成 macOS 首轮实机验收（`实测` PASS）**：① AOC **`CU34G2XP` 已原生点亮 `3440×1440@60.00Hz (UWQHD)`**（`pclk=319750 kHz`, `mvid=38370 nvid=64800`, `frames/s=59`, `und0=0`, `ls(0)=77.00.81`, `wide=1`, `X1EDpuFlips` 持续递增、`X1EExternalLatchTimeouts=0`），CoreGraphics/WindowServer 同步暴露 `1720×720@2x (3440×1440 px) HiDPI` 等缩放档；② 同口扩展坞 `VIA Labs USB3.0 Hub (2109:0817)` + `Realtek RTL8153 (0bda:8153)` 全程 `Device Speed = 3` 零掉线；③ `NativeAdrenoGpuPublished` 实时导出 `X1EGpuSmmuFaults = 0`（`Resets=0 / RecoveryFailures=0 / Poisoned=No / Submits=22936 / IrqTimeouts=0`），内核与 `WindowServer` 全程零 `HFI corrupt rsp`/`CB0_FSR`/`StaleGeneration`；④ 全部 6 组 macOS UBSan 单测全绿。**仅余最后一项实机闭环**：保持扩展坞插入状态下做 1 次合盖深睡 → 开盖唤醒，验证 `PreSleep` 主动卸载与醒后 180 s 窗口内借用外部 GWDT 自动恢复外屏（免拔插）。内置一键回滚开关：`x1e-dp-combo=0` / `debug.x1e_dp_combo=0`（默认 `1`）。
 
 ---
 
@@ -129,6 +129,31 @@ updated: 2026-12-21
     - 保留合并版 4-module `build/efi/kc-x1e.macho.trustcache`（`d752344c...`）；
     - `verify_stage1.py` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；`check-bootargs-len.py` -> `370/1023 bytes`。
 
+### 4.8 `1e81b49c` 真 `26C60` KC macOS 实机上线验收（2026-12-21 `20:40–20:43` `实测` PASS，待补 1 次带坞合盖深睡复测）
+- **内核与基础稳态核验（`实测` PASS）**：
+  - `boottime`: `2026-12-21 20:40:16`，`Darwin Kernel Version 27.3.0 ... 26C60`（`kern.uuid=E8697A6E-F0DB-3B5B-8404-59E58BFA82B4`）；
+  - `debug.x1e_sleep_pd_mode: 4`、`machdep.x1e_sleep: enable=1 psci=1/0x10001 feat=0x3 rpmh=0x42/flushed pdc=3/0x30000`、`debug.x1e_dpu_sleep_stats: mode=1 edp_d3=1`、`debug.x1e_dp_combo: 1`、`debug.x1e_vpu_status: st=0 mvs0=0MHz [idle]`；
+  - `en0` Wi-Fi 正常在线（`ping 223.5.5.5` 3/3 零丢包 `11.5–12.8 ms`），`x1e-npud`（`pid=275`, `READY mhz=1402`）与 `x1e-aned`（`pid=278`, `ANEDriver IOKit tunnel connected`）正常拉起。
+- **AOC `CU34G2XP` 原生 `3440×1440@60` + HiDPI + 同口 USB3 共存实测（`实测` PASS）**：
+  - `/var/log/x1e-dp0.log` 与 `debug.x1e_dp0_status`（Port 0 反插 `o=1, m=3, pin=4, hpd=1`）：
+    - `dp0 ctrl=2 ps8830 port=0 ... before=23.85.00 target=23.87.00 after=23.87.00`；
+    - `dp0 ctrl=3 ... dpcd=12.14.c2.01 lttpr(0)=20.1e.80.55 ... mfg=AOC prod=0xb206 name='CU34G2XP' 3440x1440@59.973Hz pclk=319750kHz`；
+    - `dp0 ctrl=4 lt 5.4x2F rc=0 stage=3 cr=1 eq=1 tps3 st=77.00.81 ... lttpr(c=1 m=55->55 s=0 nt=-73/1/0)`；
+    - `dp0 ctrl=16 desktop prepared 3440x1440 pclk=319750 mvid=38370 nvid=64800`；
+    - `dp0 ctrl=13 extend on port=0 intf=0 opt=0x6fd300 te=1 frames/s=59 line=76->1408 und0=0 intr=0x2000500 flush=0x40004 fsr=0x400 undInt=0 ... dp(rdy=0x8001 st=0x80 p0te=0 ls(0)=77.00.81) pix(m=1279 n=10800 ok=1 wide=1)`；
+  - `system_profiler SPDisplaysDataType` 与 CoreGraphics/WindowServer 实证：
+    - `CU34G2XP: Resolution: 3440 x 1440 (UWQHD - Ultra-Wide Quad HD), UI Looks like: 3440 x 1440 @ 60.00Hz, Mirror: Off, Online: Yes`；
+    - CoreGraphics 枚举含原生 `3440×1440 1x @ 60Hz (default)` 及 `1720×720 (3440×1440 px) 2x HiDPI @ 60Hz` 等缩放模式；
+    - IORegistry `AppleParavirtDisplay (X1EExternalDisplay)`：`X1EExternalOnline=Yes`、`X1EExternalFetch=Yes`、`X1EExternalHz=60`、`X1EExternalLatchTimeouts=0`、`X1EDpuFlips` 持续递增（`1840 -> 1920`）、`X1EExternalSwaps`（`1841 -> 1921`）、`X1EExternalCursor=263`；
+  - 同口 USB 3.0 共存：`VIA Labs USB3.0 Hub (2109:0817, Speed=3)`、`USB2.0 Hub (2109:2817, Speed=2)`、`Realtek RTL8153 (0bda:8153, en1, Speed=3)` 全程在线零掉线。
+- **GPU SMMU 缺页修复与稳定态核验（`实测` PASS）**：
+  - `NativeAdrenoGpuPublished` 实时导出新属性 **`X1EGpuSmmuFaults = 0`**（证实已运行 `1e81b49c` KC），`X1EGpuResets=0`、`X1EGpuRecoveryFailures=0`、`X1EGpuRecoveryEpoch=0`、`X1EGpuPoisoned=No`、`X1EGpuManifestFlexSubmits=22936`、`X1EGpuIrqFence=22402`、`X1EGpuIrqTimeouts=0`、`X1EGpuDcvsFailedVotes=0`、`X1EGpuPreempt: mode=1 active=1 dead=0 trig=2 comp=2 tmo=0`；
+  - `WindowServer` `NativeAdrenoUserClient` 正常映射运行（`mappedMiB=460, mapFails=0, mappedBos=305`），开机以来内核与 `WindowServer` 日志零 `HFI corrupt rsp` / `FAST HANG` / `CB0_FSR` / `StaleGeneration`。
+- **macOS 宿主 UBSan 全套单测复核（`实测` PASS）**：
+  - `test_typec_dp`、`test_dp0d`、`test_gpu_slumber`、`test_gpu_dcvs`、`test_gpu_route2`、`test_gpu_pt_2m` 全部 `ALL PASSED`（`-O2 -Wall -Wextra -Werror -fsanitize=undefined`），`check-bootargs-len.py` `370/1023 bytes`。
+- **仅余待现场执行验证项（1 项）**：
+  - 当前 `machdep.x1e_sleep` `count=0`（尚未在 `1e81b49c` 上做合盖深睡），且 `/usr/local/libexec/x1e-dp0d` 仍为 `Dec 15` 旧版二进制（正好可直测内核 `X1EGopDisplay.cpp` `gX1EHwWdogBorrowed` 借用外部 GWDT 兜底是否生效）：待保持扩展坞插着执行 1 次**合盖深睡 → 开盖唤醒**，核对内核日志出现 `PreSleep detached external DP0` / `borrowed active external GWDT` 且外屏 `CU34G2XP` 在醒后 180 s 内**无需拔插自动重亮 `3440×1440@60`**。
+
 ### 4.5 `ba0fb866` 合盖硬重启复盘与真 `26C60` KC（`0511cc3b`）重编部署（2026-12-21 实测定位 + 已部署待复测）
 - **实测现象（`实测`）**：`17:59` 部署 `ba0fb866` 后进 macOS（`~18:00–18:07`），合盖睡眠等风扇停转后不久风扇重新起转，开盖已进入跑码重启画面（`18:07:53` 自动经 UniXNU 默认项重进 macOS，APFS 日志显示 `disk0s4 reloading after unclean unmount, checkpoint xid 185740, superblock xid 184331`）。
 - **根因实锤（`实测`）**：
@@ -159,8 +184,20 @@ updated: 2026-12-21
   - **合盖深睡实测回归全绿（`2026-12-21 20:14`，`实测` PASS）**：合盖深睡 **`116.7 s`**（`count=1 aborts=0 last_reason=lid(3) last_ms=116693 ok=4 pd=4/4/0/0/0(0) err=0`），开盖秒醒零重启（`boottime` 保持 `20:02:43`），`x1e_sleep_quiesce` `mask=0x00` 8 路全恢复，`x1e_dpu_sleep_stats` `pause_ok=1 resume_ok=1 edp_d3=1`，`en0` Wi-Fi 自动重连（`ping 223.5.5.5` 3/3 零丢包 `11.7–23.4 ms`），CDSP/NPU/ANE 跨深睡存活（`cdsp_pas=11 glinkUp=1`、`x1e-npud` `calls=50 err=0`、`x1e-aned` `eval_ok=10 eval_err=0`），GPU Slumber `entries=3 wakes=3 warm=1 (4.29 ms) cold=2 (151 ms 自动兜底，fail=2 pu=2 err=5)` 零卡死；
   - `debug.x1e_dp_combo: 1`，当前无外接屏 `hpd=0`；
   - **macOS 宿主单测与门禁复核（`实测` PASS）**：`bash -n tools/deploy-esp.sh` 与 `check-bootargs-len.py`（`370/1023 bytes`）全绿；macOS `-fsanitize=undefined` 下 `test_typec_dp: ALL_PASSED`、`test_dp0d: ALL_PASSED`。
-- **待插扩展坞完成终验**：
-  1. 在 `0511cc3b` 下重新插入扩展坞接 HDMI，复核外屏实际画面输出、鼠标/窗口跨屏、同口 `USB3.0 Hub` + `RTL8153` 有线网不断连、热插拔二次点亮以及 `X1EExternalDisplay` 的 `X1EDpuFlips` 计数。
+- **实测接入 AOC `CU34G2XP`（`3440×1440` 带鱼屏）+ 深睡后 180 s GWDT 护航冲突根治（`2026-12-21 20:15–20:19`，`0511cc3b` 真 `26C60` KC，`实测`）**：
+  1. **首次插入未触发探测根因（`实测`）**：合盖深睡醒后 180 s 内，`0038` `x1e_gwdt_start_wake_escort()` 保持硬件 SBSA GWDT 武装；`X1EGopDisplay.cpp` 对 `debug.x1e_hw_wdog=1` 返回 `EBUSY (Resource busy)`，导致 `x1e-dp0d` 40 s 内连败 3 次达到 `failures == 3` 放弃探测。
+  2. **180 s 窗口过后重新拔插，Port 0 反插（`o=1`, `5.4x2F` TXA 隔离）首次即点亮（`实测` PASS）**：
+     - `ctrl=2`：`ps8830 port=0 ... before=21.85.00 target=23.87.00 after=23.87.00 pan=(o=1,m=3,pin=4)`；
+     - `ctrl=3`：`dp0 ... dpcd=12.14.c2.01 lttpr(0)=20.1e.80.55 ... mfg=AOC prod=0xb206 name='CU34G2XP' 3440x1440@59.973Hz pclk=319750kHz`；
+     - `ctrl=4 (5.4x2F)`：LTTPR 自动回退 Transparent (`m=55->55`) 并第 1 轮锁链（`rc=0 stage=3 cr=1 eq=1 tps3 st=77.00.81`）；
+     - `selectEdidVideoMode()` 因 `modeFitsDpuLimits()` 当前单 LM 宽度上限 `<= 2560`，自动从 CTA DTD 回退至 `1720×1440@59.94Hz (pclk=209750kHz)`，`ctrl=16` → **`ctrl=13 extend on port=0 intf=0 frames/s=59 und0=0 dp(rdy=0x8001 st=0x80 ls(0)=77.00.01) pix(m=839 n=10800 ok=1 wide=1)`**；`system_profiler SPDisplaysDataType` 确认 `CU34G2XP: 1720 x 1440 @ 60.00Hz, Mirror: Off, Online: Yes`（注：EDID CTA VIC 含 `VIC 90=2560×1080@60` 与 `VIC 16=1920×1080@60`，且 `3440×1440@60` `pclk=319.75 MHz` 实际在 2-lane HBR2 带宽内；后续若需宽屏正常比例可补 CTA VIC 选模或研究双 LM 宽度上限）。
+  3. **已修 `x1e-dp0d` 深睡后 `EBUSY` 阻塞（`tools/stage1-kc/native-display/x1e-dp0d.c` + `test_dp0d.c`）**：
+     - `guardedChange()` 在 `debug.x1e_hw_wdog=1` 返回 `EBUSY`（表明内核外部已有 GWDT 护航）时，保留 `debug.x1e_hb_wdog=20` 保护并直接放行探测，退出时不误关外部 GWDT；
+     - 新增 `postWakeGwdtBusy` 单测，macOS `-std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined` 下 `test_dp0d: ALL_PASSED` 且 `x1e-dp0d` 编译通过（待 `sudo` 替换 `/usr/local/libexec/x1e-dp0d` 并重载 `org.x1e.dp0` 后实机生效）。
+- **待继续核验 / 后续增强**：
+  1. 确认 `CU34G2XP` 当前 `1720×1440@60` 目视显示情况（是否因半宽 PBP 模式被拉宽/黑边），若需正常 `2560×1080@60`（21:9）或 `1920×1080@60`（16:9）需在 `selectEdidVideoMode()` 补齐 CTA VIC 选模（以及 `4K` 屏若只有 VIC 无 1080p DTD 时同样需要）；
+  2. 替换 `/usr/local/libexec/x1e-dp0d` 后验证深睡唤醒 180 s 内直插即亮；
+  3. 复核同口扩展坞 `USB3.0 Hub` + `RTL8153` 有线网不断连与热插拔二次点亮。
 
 ### 4.7 深睡醒后需插拔扩展坞 + AOC `CU34G2XP` `3440×1440` 带鱼屏误落 `1720×1440` 模糊根因与修复（2026-12-21 已单测+重编真 `26C60` KC `1e81b49c` 待确认部署）
 - **实测现象与根因（`实测`，`/var/log/x1e-dp0.log` + iSC `seq=299` + 本机 Linux 7.3.6 `card1-DP-1` 实采 EDID/DPU 寄存器）**：
@@ -185,3 +222,28 @@ updated: 2026-12-21
     - `build/xnu-x1e/26C60/efi/kc-x1e.macho.gpuaddon` SHA-256：`b058bdf614b033748aa5bf62cac13b530fe42c8c80bfc34c3924db57bf86a873`；
     - `build/xnu-x1e/26C60/efi/kc-x1e.macho.trustcache` SHA-256：`d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
     - `verify_stage1.py` -> `ALL STAGE 1 OFFLINE CHECKS PASSED.`；`check-bootargs-len.py` -> `370/1023 bytes`。
+
+### 4.8 `1e81b49c` 真 `26C60` KC macOS 实机上线验收（2026-12-21 `20:40–20:43` `实测` PASS，待补 1 次带坞合盖深睡复测）
+- **内核与基础稳态核验（`实测` PASS）**：
+  - `boottime`: `2026-12-21 20:40:16`，`Darwin Kernel Version 27.3.0 ... 26C60`（`kern.uuid=E8697A6E-F0DB-3B5B-8404-59E58BFA82B4`）；
+  - `debug.x1e_sleep_pd_mode: 4`、`machdep.x1e_sleep: enable=1 psci=1/0x10001 feat=0x3 rpmh=0x42/flushed pdc=3/0x30000`、`debug.x1e_dpu_sleep_stats: mode=1 edp_d3=1`、`debug.x1e_dp_combo: 1`、`debug.x1e_vpu_status: st=0 mvs0=0MHz [idle]`；
+  - `en0` Wi-Fi 正常在线（`ping 223.5.5.5` 3/3 零丢包 `11.5–12.8 ms`），`x1e-npud`（`pid=275`, `READY mhz=1402`）与 `x1e-aned`（`pid=278`, `ANEDriver IOKit tunnel connected`）正常拉起。
+- **AOC `CU34G2XP` 原生 `3440×1440@60` + HiDPI + 同口 USB3 共存实测（`实测` PASS）**：
+  - `/var/log/x1e-dp0.log` 与 `debug.x1e_dp0_status`（Port 0 反插 `o=1, m=3, pin=4, hpd=1`）：
+    - `dp0 ctrl=2 ps8830 port=0 ... before=23.85.00 target=23.87.00 after=23.87.00`；
+    - `dp0 ctrl=3 ... dpcd=12.14.c2.01 lttpr(0)=20.1e.80.55 ... mfg=AOC prod=0xb206 name='CU34G2XP' 3440x1440@59.973Hz pclk=319750kHz`；
+    - `dp0 ctrl=4 lt 5.4x2F rc=0 stage=3 cr=1 eq=1 tps3 st=77.00.81 ... lttpr(c=1 m=55->55 s=0 nt=-73/1/0)`；
+    - `dp0 ctrl=16 desktop prepared 3440x1440 pclk=319750 mvid=38370 nvid=64800`；
+    - `dp0 ctrl=13 extend on port=0 intf=0 opt=0x6fd300 te=1 frames/s=59 line=76->1408 und0=0 intr=0x2000500 flush=0x40004 fsr=0x400 undInt=0 ... dp(rdy=0x8001 st=0x80 p0te=0 ls(0)=77.00.81) pix(m=1279 n=10800 ok=1 wide=1)`；
+  - `system_profiler SPDisplaysDataType` 与 CoreGraphics/WindowServer 实证：
+    - `CU34G2XP: Resolution: 3440 x 1440 (UWQHD - Ultra-Wide Quad HD), UI Looks like: 3440 x 1440 @ 60.00Hz, Mirror: Off, Online: Yes`；
+    - CoreGraphics 枚举含原生 `3440×1440 1x @ 60Hz (default)` 及 `1720×720 (3440×1440 px) 2x HiDPI @ 60Hz` 等缩放模式；
+    - IORegistry `AppleParavirtDisplay (X1EExternalDisplay)`：`X1EExternalOnline=Yes`、`X1EExternalFetch=Yes`、`X1EExternalHz=60`、`X1EExternalLatchTimeouts=0`、`X1EDpuFlips` 持续递增（`1840 -> 1920`）、`X1EExternalSwaps`（`1841 -> 1921`）、`X1EExternalCursor=263`；
+  - 同口 USB 3.0 共存：`VIA Labs USB3.0 Hub (2109:0817, Speed=3)`、`USB2.0 Hub (2109:2817, Speed=2)`、`Realtek RTL8153 (0bda:8153, en1, Speed=3)` 全程在线零掉线。
+- **GPU SMMU 缺页修复与稳定态核验（`实测` PASS）**：
+  - `NativeAdrenoGpuPublished` 实时导出新属性 **`X1EGpuSmmuFaults = 0`**（证实已运行 `1e81b49c` KC），`X1EGpuResets=0`、`X1EGpuRecoveryFailures=0`、`X1EGpuRecoveryEpoch=0`、`X1EGpuPoisoned=No`、`X1EGpuManifestFlexSubmits=22936`、`X1EGpuIrqFence=22402`、`X1EGpuIrqTimeouts=0`、`X1EGpuDcvsFailedVotes=0`、`X1EGpuPreempt: mode=1 active=1 dead=0 trig=2 comp=2 tmo=0`；
+  - `WindowServer` `NativeAdrenoUserClient` 正常映射运行（`mappedMiB=460, mapFails=0, mappedBos=305`），开机以来内核与 `WindowServer` 日志零 `HFI corrupt rsp` / `FAST HANG` / `CB0_FSR` / `StaleGeneration`。
+- **macOS 宿主 UBSan 全套单测复核（`实测` PASS）**：
+  - `test_typec_dp`、`test_dp0d`、`test_gpu_slumber`、`test_gpu_dcvs`、`test_gpu_route2`、`test_gpu_pt_2m` 全部 `ALL PASSED`（`-O2 -Wall -Wextra -Werror -fsanitize=undefined`），`check-bootargs-len.py` `370/1023 bytes`。
+- **仅余待现场执行验证项（1 项）**：
+  - 当前 `machdep.x1e_sleep` `count=0`（尚未在 `1e81b49c` 上做合盖深睡），且 `/usr/local/libexec/x1e-dp0d` 仍为 `Dec 15` 旧版二进制（正好可直测内核 `X1EGopDisplay.cpp` `gX1EHwWdogBorrowed` 借用外部 GWDT 兜底是否生效）：待保持扩展坞插着执行 1 次**合盖深睡 → 开盖唤醒**，核对内核日志出现 `PreSleep detached external DP0` / `borrowed active external GWDT` 且外屏 `CU34G2XP` 在醒后 180 s 内**无需拔插自动重亮 `3440×1440@60`**。

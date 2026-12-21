@@ -1,6 +1,6 @@
 # Snapdragon-Hackintosh (`dev`) 任务看板与多 Agent 协作入口
 
-> **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `27.3.0` / KC `0511cc3b`）  
+> **机型 / 系统**：Lenovo Yoga Slim 7x 83ED（X1E-78-100 / 32 GB）· macOS 27.3（`26C60` / Darwin `27.3.0` / KC `1e81b49c`）  
 > **当前分支**：`cockyleon/Snapdragon-Hackintosh` `dev`（已固化 `x1e-sleep=1 x1e-gpu-slumber=1`、恢复 CPUIdle/OSI 与均衡 GPU DCVS，`unixnu.toml` `370/1023 B`）  
 > **上游参考**：`sqlsec/Snapdragon-Hackintosh` `main`（已合入至 `f3b09b6` 精选 + 社区 PR #26 / #29 / #30 全量闭环；最新 `c0d3d98` 三口 USB4/TB4 已完成源码级风险审计，见 `B04`）  
 > **最后更新**：2026-12-21
@@ -41,7 +41,7 @@
 | 优先级 | 任务 ID | 任务名称 | 暂缓原因 | 任务文档 |
 | :---: | :--- | :--- | :--- | :--- |
 | **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游已于 `c0d3d98` 开源（默认 `X1E_USB4=0`），但仅含 Host Router/XDomain/雷电网桥（缺 PCIe/USB3/DP 隧道）；运行期启用与 DP/USB3 端口独占、PR #29 深睡（无同步休眠钩子/RPMh 不撤票/SMMU 未重建）及 `T03` 续航存在中高风险，暂缓合入日用 KC | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
-| **P2** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用/带鱼屏扩展桌面） | 🔧 **已定位并修复三大问题，重编真 `26C60` KC `1e81b49c` 待确认部署 `/boot` ESP**：① 根治可恢复 GPU SMMU 缺页递增全局 `gCp.faults` 致 `WindowServer` `StaleGeneration` 永久冻结（`submits=0`）；② 根治深睡醒后 180 s GWDT 护航返 `EBUSY` 致 `x1e-dp0d` 3 次失败放弃（借用外部 GWDT + `PreSleep` 主动卸载 DP0 + 合入 `x1e-dp0d` 容错）；③ 解锁 `3440×1440@60` 原生与最高 `5120×2144` HiDPI 硬件缩放（修复 AOC `CU34G2XP` 被拒后回落 `1720×1440` 拉伸模糊）。ASan+UBSan 全绿 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
+| **P2** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo + 通用/带鱼屏扩展桌面） | ✅ **`1e81b49c` 真 `26C60` KC 已上线首轮实机验收全绿（待补 1 次带坞合盖深睡复测）**：① AOC **`CU34G2XP` 原生 `3440×1440@60`（UWQHD）+ `1720×720@2x` HiDPI** 实机点亮（`frames/s=59 und0=0 ls(0)=77.00.81 wide=1`，同口 `USB3.0 Hub` + `RTL8153` 零掉线）；② GPU 可恢复 SMMU 缺页分离 `X1EGpuSmmuFaults=0` 已实时生效（`Resets=0 / Poisoned=No / Submits=22936 / IrqTimeouts=0`，零 `StaleGeneration`）；③ macOS UBSan 6/6 全绿。待带坞做 1 次合盖深睡→开盖直验 `PreSleep` 卸载与 180 s GWDT 借用免拔插自动恢复 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |
 
 ---
