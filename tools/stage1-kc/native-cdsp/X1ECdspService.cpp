@@ -422,11 +422,17 @@ static void glinkPollerThread(void *, wait_result_t)
         }
 
         activeLoops = 0u;
+        const bool irqActive = (__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0 &&
+                                __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE) &&
+                                !__atomic_load_n(&gCdspIrqTripped, __ATOMIC_ACQUIRE));
+        const uint32_t idleWaitMs = irqActive ? 200u : 25u;
+        const uint32_t seenIdle = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
         uint64_t dl = 0;
-        clock_interval_to_deadline(5u, NSEC_PER_MSEC, &dl);
+        clock_interval_to_deadline(idleWaitMs, NSEC_PER_MSEC, &dl);
         assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)),
                              THREAD_UNINT, dl);
-        if (__atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u ||
+        if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seenIdle ||
+            __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u ||
             __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE)) {
             clear_wait(current_thread(), THREAD_AWAKENED);
         } else {

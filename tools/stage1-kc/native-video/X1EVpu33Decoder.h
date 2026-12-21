@@ -901,22 +901,26 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     }
     int rc = ensureReadyLocked();
     if (rc != 0) return rc;
+    auto failEarly = [&](int err) -> int {
+        scheduleIdlePowerOffLocked();
+        return err;
+    };
     if (gVpu.sysErrCode != 0u) {
         if (gVpu.consecResetFail >= 3u || resetVpuHardwareLocked(false) != 0)
-            return -5;
+            return failEarly(-5);
     }
-    if (!gVpu.msgScratch) return -12;
+    if (!gVpu.msgScratch) return failEarly(-12);
 
     uint32_t slot = kMaxDecSessions;
     for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
         if (!gDecSess[i]) {
             gDecSess[i] = static_cast<DecSession *>(IOMalloc(sizeof(DecSession)));
-            if (!gDecSess[i]) return -12;
+            if (!gDecSess[i]) return failEarly(-12);
             new (gDecSess[i]) DecSession();
         }
         if (!gDecSess[i]->active && !gDecSess[i]->quarantined) { slot = i; break; }
     }
-    if (slot >= kMaxDecSessions) return -28;
+    if (slot >= kMaxDecSessions) return failEarly(-28);
 
     DecSession &s = *gDecSess[slot];
     s.~DecSession();
@@ -934,7 +938,7 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     const uint32_t initN = (cfg.codec == X1E_HFI_CODEC_DEC_AV1) ? 11u
                          : (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? 9u : 4u;
     if (!x1e_hfi_calc_dec_buf_sizes(cfg.codec, cfg.codedW, cfg.codedH, cfg.bitDepth, initN, &s.sz0))
-        return -22;
+        return failEarly(-22);
     s.inputSlotBytes = (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? s.sz0.bitstream_bytes
                      : (cfg.codedW <= 1920u && cfg.codedH <= 1088u) ? kDecAuMaxBytes
                      : s.sz0.bitstream_bytes;
@@ -942,19 +946,19 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     for (uint32_t i = 0; i < kDecNumBs; ++i) {
         if (!decMapSlot(s, s.bs[i], X1E_HFI_BUF_BITSTREAM, i, X1E_HFI_PORT_BITSTREAM, s.inputSlotBytes)) {
             s.freeBuffers();
-            return -12;
+            return failEarly(-12);
         }
     }
     if (!decMapSlot(s, s.persist, X1E_HFI_BUF_PERSIST, 0u, X1E_HFI_PORT_NONE, s.sz0.persist_bytes)) {
         s.freeBuffers();
-        return -12;
+        return failEarly(-12);
     }
     const uint32_t scCnt = decScratchCount(cfg.codec);
     for (uint32_t i = 0; i < scCnt; ++i) {
         if (!decMapSlot(s, s.scr0[i], decScratchType(cfg.codec, i), 0u, X1E_HFI_PORT_BITSTREAM,
                         decScratchBytes(cfg.codec, s.sz0, i))) {
             s.freeBuffers();
-            return -12;
+            return failEarly(-12);
         }
     }
 

@@ -230,9 +230,9 @@ static inline void calibrateAlsColor(uint32_t luxCentis,
 }
 
 // Throttle steady-state 10 Hz TCS3408 indications before HID delivery to cut corebrightnessd wakeups:
-//   - Large lux jump (>= 20% and >= 5.00 lux): deliver immediately (>= 100 ms spacing).
-//   - Moderate change (>= 5% / >= 1.00 lux or |dx|>=15 or |dy|>=15): deliver at >= 500 ms.
-//   - Steady state: heartbeat at >= 2000 ms (cuts steady wakeups by 95%).
+//   - Large lux jump (>= 20% and >= 5.00 lux): deliver at >= 250 ms spacing.
+//   - Moderate change (>= 5% / >= 1.00 lux or |dx|>=45 or |dy|>=35): deliver at >= 1000 ms.
+//   - Steady state: heartbeat at >= 3000 ms (cuts steady wakeups by 96.7%).
 static inline bool shouldDeliverAlsSample(uint64_t nowMs, uint64_t lastSentMs, bool hasSent,
                                           uint32_t luxC, uint32_t prevLuxC,
                                           uint16_t cx, uint16_t prevCx,
@@ -247,14 +247,141 @@ static inline bool shouldDeliverAlsSample(uint64_t nowMs, uint64_t lastSentMs, b
 
     const bool bigLux = (dLux >= 500u) && (prevLuxC == 0u || dLux * 5u >= prevLuxC);
     if (bigLux)
-        return dt >= 100u;
+        return dt >= 250u;
 
     const bool modChange = (dLux >= 100u && (prevLuxC == 0u || dLux * 20u >= prevLuxC)) ||
-                           (dx >= 15u) || (dy >= 15u);
+                           (dx >= 45u) || (dy >= 35u);
     if (modChange)
-        return dt >= 500u;
+        return dt >= 1000u;
 
-    return dt >= 2000u;
+    return dt >= 3000u;
+}
+
+// Pure-integer temporal stabilizer for True Tone + Auto-Brightness:
+//   - Smooths lux (tau=600 ms) so short shadows/flicker don't jerk brightness or low-lux D65 blend.
+//   - Smooths calibrated CIE (x, y) slowly (tau=6000 ms, Q8 fixed-point, dt capped <=2000 ms) to
+//     absorb async als/color arrival skew, screen reflection off user, and sensor jitter.
+//   - Holds committed (sentChromX, sentChromY, sentCctK) locked inside a deadband
+//     (|dx|<45, |dy|<35, ~100-130 K) so CoreBrightness never hunts back and forth on small noise
+//     or brightness-only updates, while smoothly tracking genuine lighting transitions.
+struct AlsStabilizer {
+    bool     initialized;
+    uint64_t lastUpdateMs;
+    uint64_t lastSentMs;
+    uint64_t emaLuxQ8;
+    uint64_t emaX10kQ8;
+    uint64_t emaY10kQ8;
+    uint32_t sentLuxCentis;
+    uint16_t sentChromX;
+    uint16_t sentChromY;
+    uint16_t sentCctK;
+};
+
+static inline void resetAlsStabilizer(AlsStabilizer &st)
+{
+    memset(&st, 0, sizeof(st));
+}
+
+static inline bool stabilizeAlsSample(AlsStabilizer &st, uint64_t nowMs,
+                                      uint32_t rawLuxC, uint16_t rawCctK,
+                                      uint16_t rawX10k, uint16_t rawY10k,
+                                      uint32_t &outLuxC, uint16_t &outCctK,
+                                      uint16_t &outX10k, uint16_t &outY10k)
+{
+    static constexpr uint64_t kTauLuxMs       = 600ULL;
+    static constexpr uint64_t kMaxDtLuxMs     = 1000ULL;
+    static constexpr uint64_t kTauChromMs     = 6000ULL;
+    static constexpr uint64_t kMaxDtChromMs   = 2000ULL;
+    static constexpr uint32_t kChromDeadbandX = 45u; // 0.0045 CIE x (~100-130 K)
+    static constexpr uint32_t kChromDeadbandY = 35u; // 0.0035 CIE y
+
+    if (rawLuxC > 10000000u) rawLuxC = 10000000u;
+
+    if (!st.initialized || nowMs < st.lastUpdateMs) {
+        uint16_t tCct = 6500u, tX = 3127u, tY = 3290u;
+        calibrateAlsColor(rawLuxC, rawCctK, rawX10k, rawY10k, tCct, tX, tY);
+        st.initialized   = true;
+        st.lastUpdateMs  = nowMs;
+        st.lastSentMs    = nowMs;
+        st.emaLuxQ8      = static_cast<uint64_t>(rawLuxC) << 8;
+        st.emaX10kQ8     = static_cast<uint64_t>(tX) << 8;
+        st.emaY10kQ8     = static_cast<uint64_t>(tY) << 8;
+        st.sentLuxCentis = rawLuxC;
+        st.sentChromX    = tX;
+        st.sentChromY    = tY;
+        st.sentCctK      = tCct;
+        outLuxC = rawLuxC;
+        outCctK = tCct;
+        outX10k = tX;
+        outY10k = tY;
+        return true;
+    }
+
+    const uint64_t rawDt = nowMs - st.lastUpdateMs;
+    st.lastUpdateMs = nowMs;
+
+    // 1. Light lux EMA first so low-lux D65 blend uses stable lux rather than 1-sample flicker.
+    const uint64_t dtLux = (rawDt < kMaxDtLuxMs) ? rawDt : kMaxDtLuxMs;
+    if (dtLux > 0ULL) {
+        const int64_t targetLuxQ8 = static_cast<int64_t>(static_cast<uint64_t>(rawLuxC) << 8);
+        const int64_t curLuxQ8    = static_cast<int64_t>(st.emaLuxQ8);
+        const int64_t nextLuxQ8   = curLuxQ8 + ((targetLuxQ8 - curLuxQ8) * static_cast<int64_t>(dtLux)) /
+                                               static_cast<int64_t>(kTauLuxMs + dtLux);
+        st.emaLuxQ8 = (nextLuxQ8 > 0LL) ? static_cast<uint64_t>(nextLuxQ8) : 0ULL;
+    }
+    const uint32_t filtLux = static_cast<uint32_t>((st.emaLuxQ8 + 128ULL) >> 8);
+
+    // 2. Project onto CIE Daylight locus + smooth low-lux D65 blend, then slow chromaticity EMA.
+    uint16_t tCct = 6500u, tX = 3127u, tY = 3290u;
+    calibrateAlsColor(filtLux, rawCctK, rawX10k, rawY10k, tCct, tX, tY);
+
+    const uint64_t dtChrom = (rawDt < kMaxDtChromMs) ? rawDt : kMaxDtChromMs;
+    if (dtChrom > 0ULL) {
+        const int64_t targetXQ8 = static_cast<int64_t>(static_cast<uint64_t>(tX) << 8);
+        const int64_t targetYQ8 = static_cast<int64_t>(static_cast<uint64_t>(tY) << 8);
+        const int64_t curXQ8    = static_cast<int64_t>(st.emaX10kQ8);
+        const int64_t curYQ8    = static_cast<int64_t>(st.emaY10kQ8);
+        const int64_t denom     = static_cast<int64_t>(kTauChromMs + dtChrom);
+        const int64_t nextXQ8   = curXQ8 + ((targetXQ8 - curXQ8) * static_cast<int64_t>(dtChrom)) / denom;
+        const int64_t nextYQ8   = curYQ8 + ((targetYQ8 - curYQ8) * static_cast<int64_t>(dtChrom)) / denom;
+        st.emaX10kQ8 = (nextXQ8 > 0LL) ? static_cast<uint64_t>(nextXQ8) : 0ULL;
+        st.emaY10kQ8 = (nextYQ8 > 0LL) ? static_cast<uint64_t>(nextYQ8) : 0ULL;
+    }
+    const uint16_t filtX = static_cast<uint16_t>((st.emaX10kQ8 + 128ULL) >> 8);
+    const uint16_t filtY = static_cast<uint16_t>((st.emaY10kQ8 + 128ULL) >> 8);
+
+    // 3. Deadband gate on chromaticity: only commit a new white point when EMA moves outside hysteresis.
+    const uint32_t dx = (filtX >= st.sentChromX) ? (filtX - st.sentChromX) : (st.sentChromX - filtX);
+    const uint32_t dy = (filtY >= st.sentChromY) ? (filtY - st.sentChromY) : (st.sentChromY - filtY);
+    const bool chromBeyondDeadband = (dx >= kChromDeadbandX) || (dy >= kChromDeadbandY);
+
+    const uint64_t dtSent = (nowMs >= st.lastSentMs) ? (nowMs - st.lastSentMs) : 0ULL;
+    const bool chromCommit = chromBeyondDeadband && (dtSent >= 1000ULL);
+    const uint16_t nextX   = chromCommit ? filtX : st.sentChromX;
+    const uint16_t nextY   = chromCommit ? filtY : st.sentChromY;
+    const uint16_t nextCct = chromCommit ? chromXyToCctKelvin(nextX, nextY) : st.sentCctK;
+
+    const bool deliver = chromCommit || shouldDeliverAlsSample(
+        nowMs, st.lastSentMs, true,
+        filtLux, st.sentLuxCentis,
+        nextX, st.sentChromX,
+        nextY, st.sentChromY);
+
+    outLuxC = filtLux;
+    outX10k = nextX;
+    outY10k = nextY;
+    outCctK = nextCct;
+
+    if (deliver) {
+        st.lastSentMs    = nowMs;
+        st.sentLuxCentis = filtLux;
+        if (chromCommit) {
+            st.sentChromX = nextX;
+            st.sentChromY = nextY;
+            st.sentCctK   = nextCct;
+        }
+    }
+    return deliver;
 }
 
 static inline uint32_t pbPutVarint(uint8_t *out, uint32_t pos, uint32_t cap, uint64_t v)

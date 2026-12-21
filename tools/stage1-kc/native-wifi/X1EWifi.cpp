@@ -1582,6 +1582,8 @@ void bsdServicesStart()
     sysctl_register_oid(&sysctl__debug_x1e_wifi_sleep_mode);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_sleep_stats);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_sleep);
+    if (!gWifiAspmLock)
+        gWifiAspmLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_runtime);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_stats);
     {

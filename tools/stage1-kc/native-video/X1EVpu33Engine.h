@@ -1995,16 +1995,20 @@ static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
         ((width | height) & 1u)) return -22;
     int rc = ensureReadyLocked();
     if (rc != 0) return rc;
+    auto failEarly = [&](int err) -> int {
+        scheduleIdlePowerOffLocked();
+        return err;
+    };
     if (gVpu.sysErrCode != 0u) {
         if (gVpu.consecResetFail >= 3u || resetVpuHardwareLocked(false) != 0)
-            return -5;
+            return failEarly(-5);
     }
 
     uint32_t slot = kMaxSessions;
     for (uint32_t i = 0; i < kMaxSessions; ++i) {
         if (!gVpu.sess[i].active && !gVpu.sess[i].quarantined) { slot = i; break; }
     }
-    if (slot >= kMaxSessions) return -28;
+    if (slot >= kMaxSessions) return failEarly(-28);
 
     EncSession &s = gVpu.sess[slot];
     s.freeBuffers();
@@ -2025,7 +2029,7 @@ static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
     if (static_cast<uint64_t>(s.sz.arp_bytes) + s.sz.vpss_bytes + s.sz.bin_bytes + s.sz.comv_bytes +
         s.sz.non_comv_bytes + s.sz.line_bytes +
         static_cast<uint64_t>(EncSession::kNumBitstreams) * s.sz.bitstream_bytes > kNonPixSlotSpan ||
-        static_cast<uint64_t>(s.sz.dpb_bytes) + s.sz.raw_bytes > kPixSlotSpan) return -28;
+        static_cast<uint64_t>(s.sz.dpb_bytes) + s.sz.raw_bytes > kPixSlotSpan) return failEarly(-28);
 
     /* Allocate & map Non-Pixel buffers within this slot's 112 MiB Non-Pixel window */
     uint32_t npCur = kNonPixSlotBase + slot * kNonPixSlotSpan;
@@ -2041,12 +2045,12 @@ static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
         !mapNp(s.nonComv,   s.sz.non_comv_bytes) ||
         !mapNp(s.line,      s.sz.line_bytes)) {
         s.freeBuffers();
-        return -12;
+        return failEarly(-12);
     }
     for (uint32_t i = 0; i < EncSession::kNumBitstreams; ++i) {
         if (!mapNp(s.bitstream[i], s.sz.bitstream_bytes)) {
             s.freeBuffers();
-            return -12;
+            return failEarly(-12);
         }
     }
 
@@ -2059,7 +2063,7 @@ static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
     if (!mapPx(s.dpb[0], s.sz.dpb_bytes) ||
         !mapPx(s.raw,    s.sz.raw_bytes)) {
         s.freeBuffers();
-        return -12;
+        return failEarly(-12);
     }
 
     /* 1. HFI_CMD_OPEN */

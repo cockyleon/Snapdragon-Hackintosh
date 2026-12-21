@@ -22,6 +22,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <stdint.h>
 #include <string.h>
@@ -1031,6 +1032,10 @@ static void opsLogCall(void *, uint32_t handle, uint32_t method, uint32_t sc, co
 static void glinkStateCb(void *, QcomGlinkChannel *, int up)
 {
     gFrpc.chOpen = (up != 0);
+    if (!up) {
+        for (uint32_t s = 0; s < 2u; ++s)
+            thread_wakeup(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.slots[s].rspReady)));
+    }
     IOLog("[x1e-fastrpc] GLINK fastrpcglink-apps-dsp %s\n", up ? "UP" : "DOWN");
 }
 
@@ -1044,6 +1049,7 @@ static void glinkRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint32_
                 gFrpc.slots[s].expectedCtx == rsp.ctx) {
                 gFrpc.slots[s].lastRsp = rsp;
                 __atomic_store_n(&gFrpc.slots[s].rspReady, true, __ATOMIC_RELEASE);
+                thread_wakeup(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.slots[s].rspReady)));
                 return;
             }
         }
@@ -1091,6 +1097,7 @@ static int invokeSyncSlot(uint32_t slotIdx, int32_t clientId, int32_t tid,
 
     const uint32_t t0 = nowMs();
     uint32_t fastSpins = 0u;
+    uint32_t idleSleepMs = 0u;
     while ((gFrpc.running || allowWhileStopping) && gFrpc.chOpen) {
         if (__atomic_load_n(&slot.rspReady, __ATOMIC_ACQUIRE)) {
             cleanCache(slotVa, layout.aligned_size);
@@ -1108,11 +1115,36 @@ static int invokeSyncSlot(uint32_t slotIdx, int32_t clientId, int32_t tid,
             if (gFrpc.pumpGlinkLocked) gFrpc.pumpGlinkLocked(gFrpc.pumpCtx);
             IOLockUnlock(gFrpc.glinkLock);
         }
+        if (__atomic_load_n(&slot.rspReady, __ATOMIC_ACQUIRE))
+            continue;
         if (fastSpins < 20u) {
             fastSpins++;
             IODelay(100);
-        } else {
+        } else if (timeoutMs > 0u) {
             IOSleep(1);
+        } else {
+            // Long-lived idle listener wait (X1E_FRPC_LISTENER_NEXT2):
+            // Keep sub-ms/1ms turnaround during sensor_pd boot bursts, then back off to 500 ms
+            // (cuts idle wakeups from 1,000 Hz -> 2 Hz while x1eBattTimerCb pumps GLINK every
+            // 200 ms and glinkRecvCb() wakes &slot.rspReady immediately on arrival).
+            uint32_t waitMs = 1u;
+            if (idleSleepMs < 16u)       waitMs = 1u;
+            else if (idleSleepMs < 80u)  waitMs = 4u;
+            else if (idleSleepMs < 250u) waitMs = 20u;
+            else                         waitMs = 500u;
+            if (idleSleepMs < 1000u)
+                idleSleepMs += waitMs;
+
+            uint64_t dl = 0;
+            clock_interval_to_deadline(waitMs, kMillisecondScale, &dl);
+            assert_wait_deadline(reinterpret_cast<event_t>(const_cast<bool *>(&slot.rspReady)),
+                                 THREAD_UNINT, dl);
+            if (__atomic_load_n(&slot.rspReady, __ATOMIC_ACQUIRE) ||
+                (!gFrpc.running && !allowWhileStopping) || !gFrpc.chOpen) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+            }
         }
     }
     __atomic_store_n(&slot.pending, false, __ATOMIC_RELEASE);
@@ -1456,6 +1488,8 @@ static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
 static inline void stopListener()
 {
     gFrpc.running = false;
+    for (uint32_t s = 0; s < 2u; ++s)
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.slots[s].rspReady)));
 }
 
 static inline size_t formatStatus(char *buf, size_t cap)

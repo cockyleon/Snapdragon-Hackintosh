@@ -1360,6 +1360,8 @@ X1ENVMeBlock::start(IOService *provider)
     if (PE_parse_boot_argn("x1e-nvme-aspm-sleep", &nvmeAspm, sizeof(nvmeAspm)) && nvmeAspm <= 2u) {
         __atomic_store_n(&gNvmeAspmSleep, nvmeAspm, __ATOMIC_RELEASE);
     }
+    if (!gNvmeAspmLock)
+        gNvmeAspmLock = IOLockAlloc();
     uint32_t nvmeAspmRt = 0u;
     if (PE_parse_boot_argn("x1e-nvme-aspm-runtime", &nvmeAspmRt, sizeof(nvmeAspmRt)) && nvmeAspmRt <= 2u) {
         __atomic_store_n(&gNvmeAspmRuntime, nvmeAspmRt, __ATOMIC_RELEASE);

@@ -574,14 +574,57 @@ static void testSensorsTcs3701EndToEnd()
         assert(mX > 3127u && mX < 3420u);
         assert(mY > 3290u && mY < cY);
 
-        // Throttle: first sample always delivers; steady-state suppresses <2000ms; big lux jump delivers at 100ms
+        // Throttle: first sample always delivers; steady-state suppresses <3000ms; big lux jump delivers at >=250ms
         assert(x1e_sns::shouldDeliverAlsSample(1000u, 0u, false, 1300u, 0u, 3127u, 0u, 3290u, 0u));
         assert(!x1e_sns::shouldDeliverAlsSample(1100u, 1000u, true, 1320u, 1300u, 3127u, 3127u, 3290u, 3290u));
-        assert(!x1e_sns::shouldDeliverAlsSample(2900u, 1000u, true, 1320u, 1300u, 3127u, 3127u, 3290u, 3290u));
-        assert(x1e_sns::shouldDeliverAlsSample(3000u, 1000u, true, 1320u, 1300u, 3127u, 3127u, 3290u, 3290u));
-        assert(x1e_sns::shouldDeliverAlsSample(1100u, 1000u, true, 30000u, 1300u, 3420u, 3127u, 3531u, 3290u));
-        assert(!x1e_sns::shouldDeliverAlsSample(1400u, 1000u, true, 1500u, 1300u, 3127u, 3127u, 3290u, 3290u));
-        assert(x1e_sns::shouldDeliverAlsSample(1500u, 1000u, true, 1500u, 1300u, 3127u, 3127u, 3290u, 3290u));
+        assert(!x1e_sns::shouldDeliverAlsSample(3900u, 1000u, true, 1320u, 1300u, 3127u, 3127u, 3290u, 3290u));
+        assert(x1e_sns::shouldDeliverAlsSample(4000u, 1000u, true, 1320u, 1300u, 3127u, 3127u, 3290u, 3290u));
+        assert(!x1e_sns::shouldDeliverAlsSample(1200u, 1000u, true, 30000u, 1300u, 3420u, 3127u, 3531u, 3290u));
+        assert(x1e_sns::shouldDeliverAlsSample(1250u, 1000u, true, 30000u, 1300u, 3420u, 3127u, 3531u, 3290u));
+        assert(!x1e_sns::shouldDeliverAlsSample(1900u, 1000u, true, 1500u, 1300u, 3127u, 3127u, 3290u, 3290u));
+        assert(x1e_sns::shouldDeliverAlsSample(2000u, 1000u, true, 1500u, 1300u, 3127u, 3127u, 3290u, 3290u));
+
+        // 9. Temporal stabilizer: eliminates True Tone back-and-forth jumping on lux/shadow oscillation
+        x1e_sns::AlsStabilizer stab{};
+        uint32_t sLux = 0;
+        uint16_t sK = 0, sX = 0, sY = 0;
+        // Initial dim sample (13 lux -> neutral D65)
+        assert(x1e_sns::stabilizeAlsSample(stab, 1000u, 1300u, 6668u, 3092u, 3198u, sLux, sK, sX, sY));
+        assert(sX == 3127u && sY == 3290u && sK == 6500u);
+
+        // Rapid 1s alternating screen reflection / hand shadow (13 lux <-> 55 lux warm) for 10s:
+        // chromaticity must stay locked inside deadband (ZERO back-and-forth white point jumps!)
+        uint64_t t = 1000u;
+        for (int cyc = 0; cyc < 5; ++cyc) {
+            for (int step = 0; step < 10; ++step) {
+                t += 100u;
+                (void)x1e_sns::stabilizeAlsSample(stab, t, 5500u, 5100u, 3420u, 3497u, sLux, sK, sX, sY);
+                assert(sX == 3127u && sY == 3290u);
+            }
+            for (int step = 0; step < 10; ++step) {
+                t += 100u;
+                (void)x1e_sns::stabilizeAlsSample(stab, t, 1300u, 6668u, 3092u, 3198u, sLux, sK, sX, sY);
+                assert(sX == 3127u && sY == 3290u);
+            }
+        }
+
+        // Sustained transition to genuine bright warm office (300 lux, xy=0.3550,0.3600) over 18s:
+        // must converge smoothly & monotonically toward warm target with zero overshoot.
+        uint16_t prevX = sX;
+        uint32_t chromUpdates = 0u;
+        for (int step = 0; step < 180; ++step) {
+            t += 100u;
+            if (x1e_sns::stabilizeAlsSample(stab, t, 30000u, 4600u, 3550u, 3600u, sLux, sK, sX, sY)) {
+                assert(sX >= prevX); // monotonic, never bounces backward
+                if (sX != prevX) {
+                    chromUpdates++;
+                    prevX = sX;
+                }
+            }
+        }
+        assert(chromUpdates >= 2u && chromUpdates <= 12u);
+        assert(sX >= 3480u && sX <= 3550u);
+        assert(sK >= 4500u && sK <= 5000u);
     }
 }
 

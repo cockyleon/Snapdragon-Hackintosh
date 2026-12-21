@@ -12,10 +12,13 @@ files_touched:
   - tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm
   - tools/stage1-kc/native-video/X1EVpu33Engine.h
   - tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+  - tools/stage1-kc/native-display/X1EFastRpcStd.h
+  - tools/stage1-kc/native-display/X1ESensors.h
+  - tools/stage1-kc/native-display/X1EGopDisplay.cpp
   - tools/stage1-kc/native-cdsp/X1ECdspService.cpp
   - tools/stage1-kc/native-usb/X1EUsbXhci.cpp
   - tools/stage1-kc/native-wifi/X1EWifi.cpp
-  - tools/stage1-kc/native-nvme/X1ENvme.cpp
+  - tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
   - patches/xnu-x1e/0046-x1e-deep-sleep-psci-rpmh-pdc.patch
   - config/unixnu.toml
 updated: 2026-12-21
@@ -182,9 +185,21 @@ ps -Ao pid,%cpu,time,comm -r | head -n 12
   - **宿主单测（`实测` PASS）**：`test_vpu33_hfi_host.c`（`-Wall -Wextra -Werror -fsanitize=undefined`）全绿。
 - [ ] **L2-4 `CDSP / NPU` 空闲降频/自动挂起与睡眠门控**：
   - 依赖 `L1-2` 的实测瓦数决定优先级；若实测贡献 `>= 0.3 W`，在 `X1ECdspService` / `x1e-npud` 实现空闲撤销 `hmx` / 高频投票或按需拉起。
-- [ ] **L2-5 空闲 USB 控制器动态降轮询 / GDSC 门控 & ALS 10 Hz 上报节流**：
-  - **ALS 上报节流（已随原彩校准一并合入 `dev`，待 Linux `KC_ONLY=1` 编入）**：[X1ESensors.h](../../tools/stage1-kc/native-display/X1ESensors.h) `shouldDeliverAlsSample()` 将 `tcs3408` 稳态 `10 Hz` HID 投递压降至 `0.5 Hz`（突变仍 `100 ms` 即时响应，削减 `95%` `corebrightnessd` 唤醒，详见 [cpu-thermal-ec-power.md](../done/cpu-thermal-ec-power.md) §3）；
-  - **USB 待推进**：现状 3 个空载 xHCI 控制器每 `50 ms` 唤醒一次且 10 路 USB GDSC 亮屏常电；后续评估放大 `debug.x1e_usb_idle_backoff` 至 `200–500 ms` 与空口 PHY/GDSC 省电（确保 Type-C 热插拔/PD/DP Alt-Mode 零回归）。
+- [ ] **L2-5 空闲 USB 控制器动态降轮询 / GDSC 门控 & ALS 抗抖节流**：
+  - **ALS 抗抖稳定器 + 节流（已编入 `428d4f5a` KC，ASan+UBSan PASS，待实机复测）**：[X1ESensors.h](../../tools/stage1-kc/native-display/X1ESensors.h) 新增 `AlsStabilizer`（`600 ms` 照度 EMA + CIE 日光轨迹投影 + `6 s` 色度 Q8 EMA + `±45/±35` 死区滞回 + `3000 ms` 稳态心跳，削减 `96.7%` `corebrightnessd` 唤醒并根治 15–60 lux / 阴影反射触发的原彩色温来回跳，详见 [cpu-thermal-ec-power.md](../done/cpu-thermal-ec-power.md) §3）；
+  - **USB 空口总线降轮询（已编入 `428d4f5a` KC，待实机复测）**：[X1EUsbXhci.cpp](../../tools/stage1-kc/native-usb/X1EUsbXhci.cpp) `gUsbIdleBackoff=1` 新增空口深退避档位（无连接端口且连续空闲 `>= 10 s` 时由 `50 ms` 放宽至 **`200 ms`**，3 条空口总线总唤醒由 `60 Hz -> 15 Hz`；接入设备仍 `<= 0.2 s` 感知并立即切回 `1 ms`；有设备连接的总线保持 `50 ms`）；后续再评估空口 PHY/GDSC 门控。
+- [ ] **L2-6 根治 `kernel_task` 1,175 次/秒空闲唤醒源（已编入 `428d4f5a` KC，ASan+UBSan + `verify_stage1.py` 全绿，待部署实机复测）**：
+  - **根因定位（`源码核实`，直接解释 §3.8 `kernel_task` 53 分钟 `373.8 万` 唤醒 / `11.7%` CPU）**：
+    1. **[X1EFastRpcStd.h](../../tools/stage1-kc/native-display/X1EFastRpcStd.h) ADSP `sensor_pd` `reverseLoopThreadEntry` 空闲死循环 `1,000 Hz`（绝对头号元凶，占 `~998 次/秒`）**：`X1E_FRPC_LISTENER_NEXT2` 以 `timeoutMs=0` 无限等待时，原 `invokeSyncSlot()` 每 **`1 ms`** 唤醒一次、抢 `gX1EBattLock` 并轮询非缓存 SMEM GLINK，持续阻止 CPUIdle `level=2` 簇留存与 DDR 降频；
+    2. **[X1ECdspService.cpp](../../tools/stage1-kc/native-cdsp/X1ECdspService.cpp) `glinkPollerThread` 空闲唤醒 `200 Hz`**：`activeForeground==0` 时即使硬件 CDSP IRQ（`irq=1`）已正常挂接并会调用 `kickPoller()`，仍每 **`5 ms`** 固定唤醒一次；
+    3. **叠加 `L2-1`（`gov=4` `167 -> 31/62.5 Hz`）与 `L2-5`（USB 空口 `60 -> 15 Hz`）**：开机稳态内核主动唤醒预计由 **`~1,400 次/秒` 断崖压降至 `< 80 次/秒`（`-94%`）**（`推断`，待实机 `top` 复测确认）。
+  - **已实现改动**：
+    1. `X1EFastRpcStd.h`：`glinkRecvCb()` / `glinkStateCb()` / `stopListener()` 收到响应或断开时立即 `thread_wakeup(&slot.rspReady)`；`invokeSyncSlot()` 对 `timeoutMs==0` 长驻监听采用 `1 -> 4 -> 20 -> 500 ms` 渐进 `assert_wait_deadline` 退避（开机文件突发期保持 `<1 ms` 零延迟，`x1eBattTimerCb` 仍每 `200 ms` 泵 GLINK 并零延迟唤醒，空闲唤醒 `1000 Hz -> 2 Hz`）；
+    2. `X1ECdspService.cpp`：`activeForeground==0` 且 CDSP IRQ 在线时将空闲等待由 `5 ms` 放宽至 **`200 ms`**（无 IRQ 回退 `25 ms`），并增加 `seenIdle` 序列核对防丢唤醒；
+    3. 顺手加固：`X1EVpu33Engine.h` / `X1EVpu33Decoder.h` 在 `ensureReadyLocked()` 唤醒后早退路径补挂 `scheduleIdlePowerOffLocked()`；`X1ENVMeBlock.cpp` / `X1EWifi.cpp` 提前预分配 `gNvmeAspmLock` / `gWifiAspmLock`。
+  - **Linux 构建与离线校验（`实测` PASS）**：
+    - 4 套宿主单测（`test_cpufreq_policy` 15/15、`test_sleep_board_power`、`test_fastrpc_sensors` 含抗抖稳定器、`test_vpu33_hfi_host`）Linux **ASan + UBSan** 全绿；
+    - `26C60` KC 已编译装配完成：`kc-x1e.macho` SHA-256 **`428d4f5aa91998b185f0d323975ddcfe6dc97badc01761153f004c5b1104a883`**、`kc-x1e.macho.adt` **`51cc3d5a346448e726c9bed4e01bc5ee1930a805e48f86339713def4a50f4d15`**；`verify_stage1.py` 与 `check-bootargs-len.py`（`370/1023 B`）全绿，待确认写入 `/boot` 实机验收。
 
 ---
 

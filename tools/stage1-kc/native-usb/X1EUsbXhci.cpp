@@ -807,7 +807,7 @@ static int x1eUsbIdleBackoffSysctl(struct sysctl_oid *oidp, void *, int, struct 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_idle_backoff,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1eUsbIdleBackoffSysctl, "I",
-                  "X1E M2: USB xHCI adaptive poll backoff (0=1ms fixed, 1=1/4/16/50ms)");
+                  "X1E M2/T03: USB xHCI adaptive poll backoff (0=1ms fixed, 1=1/4/16/50ms + 200ms empty-bus)");
 
 static int x1eUsbIdleStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -992,6 +992,8 @@ void X1EUsbXhciNub::pollLoop()
     IOMemoryMap *map = nullptr;
     volatile uint32_t *base = nullptr;
     uint32_t rtsOff = 0;
+    uint32_t capLen = 0;
+    uint32_t maxPorts = 0;
     if (fPhys) {
         if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(fPhys, kXhciWindowBytes, kIODirectionInOut)) {
             map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
@@ -999,6 +1001,12 @@ void X1EUsbXhciNub::pollLoop()
             if (map) {
                 base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
                 rtsOff = mmioRead32(base, 0x18u) & ~0x1fu;
+                capLen = mmioRead32(base, 0x00u) & 0xffu;
+                maxPorts = (mmioRead32(base, 0x04u) >> 24) & 0xffu;
+                if (capLen < 0x20u || capLen > 0x100u || maxPorts > 16u) {
+                    capLen = 0u;
+                    maxPorts = 0u;
+                }
             }
         }
     }
@@ -1055,15 +1063,28 @@ void X1EUsbXhciNub::pollLoop()
             idleMs = 0u;
             sleepMs = 1u;
         } else if (__atomic_load_n(&gUsbIdleBackoff, __ATOMIC_ACQUIRE) != 0u) {
-            if (idleMs < 200u)
+            if (idleMs < 200u) {
                 sleepMs = 1u;
-            else if (idleMs < 1000u)
+            } else if (idleMs < 1000u) {
                 sleepMs = 4u;
-            else if (idleMs < 3000u)
+            } else if (idleMs < 3000u) {
                 sleepMs = 16u;
-            else
+            } else if (idleMs < 10000u) {
                 sleepMs = 50u;
-            if (idleMs < 10000u)
+            } else {
+                bool anyConn = true;
+                if (base && capLen >= 0x20u && maxPorts > 0u) {
+                    anyConn = false;
+                    for (uint32_t p = 0u; p < maxPorts; ++p) {
+                        if (mmioRead32(base, capLen + 0x400u + p * 0x10u) & 1u) {
+                            anyConn = true;
+                            break;
+                        }
+                    }
+                }
+                sleepMs = anyConn ? 50u : 200u;
+            }
+            if (idleMs < 20000u)
                 idleMs += sleepMs;
         } else {
             idleMs = 0u;

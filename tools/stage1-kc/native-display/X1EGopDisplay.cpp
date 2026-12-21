@@ -4355,14 +4355,10 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sns_status, CTLTYPE_STRING | CTLFLAG_RD 
 static X1EAmbientLightDevice *gX1EAlsDev = nullptr;
 static IOLock *gX1EAlsPendLock = nullptr;
 static thread_call_t gX1EAlsDeliverCall = nullptr;
-static volatile int gX1EAlsCalEnable = 1; // 1=CIE Daylight locus + low-lux D65 calibration + throttle (0=raw)
+static volatile int gX1EAlsCalEnable = 1; // 1=CIE Daylight locus + EMA/deadband stabilizer + throttle (0=raw)
 static struct {
     bool pending;
-    bool hasSent;
-    uint64_t lastSentMs;
-    uint32_t lastSentLuxCentis;
-    uint16_t lastSentChromX;
-    uint16_t lastSentChromY;
+    x1e_sns::AlsStabilizer stab;
     uint32_t luxCentis;
     uint16_t cctKelvin;
     uint16_t chromX10k;
@@ -4401,13 +4397,11 @@ static void x1eSnsAlsSampleCb(void *ctx, uint32_t luxCentis, uint16_t cctKelvin,
     if (!gX1EAlsDev || !gX1EAlsPendLock || !gX1EAlsDeliverCall)
         return;
 
+    uint32_t outLux = luxCentis;
     uint16_t outCct = cctKelvin;
     uint16_t outX = chromX10k;
     uint16_t outY = chromY10k;
     const bool calOn = (__atomic_load_n(&gX1EAlsCalEnable, __ATOMIC_ACQUIRE) != 0);
-    if (calOn) {
-        x1e_sns::calibrateAlsColor(luxCentis, cctKelvin, chromX10k, chromY10k, outCct, outX, outY);
-    }
 
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
@@ -4416,22 +4410,16 @@ static void x1eSnsAlsSampleCb(void *ctx, uint32_t luxCentis, uint16_t cctKelvin,
     bool shouldSend = true;
     IOLockLock(gX1EAlsPendLock);
     if (calOn) {
-        shouldSend = x1e_sns::shouldDeliverAlsSample(
-            nowMs, gX1EAlsPending.lastSentMs, gX1EAlsPending.hasSent,
-            luxCentis, gX1EAlsPending.lastSentLuxCentis,
-            outX, gX1EAlsPending.lastSentChromX,
-            outY, gX1EAlsPending.lastSentChromY);
+        shouldSend = x1e_sns::stabilizeAlsSample(
+            gX1EAlsPending.stab, nowMs,
+            luxCentis, cctKelvin, chromX10k, chromY10k,
+            outLux, outCct, outX, outY);
     }
     if (shouldSend) {
-        gX1EAlsPending.luxCentis = luxCentis;
+        gX1EAlsPending.luxCentis = outLux;
         gX1EAlsPending.cctKelvin = outCct;
         gX1EAlsPending.chromX10k = outX;
         gX1EAlsPending.chromY10k = outY;
-        gX1EAlsPending.lastSentMs = nowMs;
-        gX1EAlsPending.lastSentLuxCentis = luxCentis;
-        gX1EAlsPending.lastSentChromX = outX;
-        gX1EAlsPending.lastSentChromY = outY;
-        gX1EAlsPending.hasSent = true;
         gX1EAlsPending.pending = true;
     }
     IOLockUnlock(gX1EAlsPendLock);
@@ -4492,7 +4480,7 @@ static int x1eAlsCalSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     __atomic_store_n(&gX1EAlsCalEnable, val, __ATOMIC_RELEASE);
     if (gX1EAlsPendLock) {
         IOLockLock(gX1EAlsPendLock);
-        gX1EAlsPending.hasSent = false; // force immediate re-delivery on mode toggle
+        x1e_sns::resetAlsStabilizer(gX1EAlsPending.stab); // force immediate re-delivery on mode toggle
         IOLockUnlock(gX1EAlsPendLock);
     }
     return 0;
