@@ -84,11 +84,11 @@ updated: 2026-12-21
          3. **10 秒空闲自动释放 `VPU33` 并按需无感重连**：常规异步硬解会话静止超 `10 s` 自动 `decClose()` 释放 `vpuActiveCount` 与 DDR 带宽锁，来新帧自动重开；
          4. **2.5 秒 VPU 卡死看门狗 + `faulted` 返 `-12911`**：彻底消灭无限挂死与 `-12903` 拒帧风暴。
        - **已编译并实机安装验收通过（2026-12-21 01:45，`实测` PASS）**：通用二进制 `build/stage5-video/x1e-vt-encoderd`（`arm64 + arm64e` 零告警，SHA-256 `4f97ad9bcd7c5e889f0d434b147a6d120b97418333409c52f04da44269dda894`）已部署至 `/usr/local/libexec/x1e-vt-encoderd`（原版备份 `.bak`）；重启 `WallpaperAgent` 后日志精准命中两条 `dsta cid=25 pid=2800 bypass VPU33 (.../WallpaperAerialsExtension) -> Apple SW decoder`，**`0` 条 `dfrm reject`、`WallpaperAerialsExtension` 过渡后稳态回落 `0.0%` CPU（原 `60.2%`）、`x1e-vt-encoderd` 稳态 `0.0%` CPU（原 `18.0%`），叠加 `cpuidle=1` 与 GPU 降档整机温度由 `73.5 °C` 骤降至 `53.0 °C`（`-20.5 °C`）、`ec_temp 65 -> 46 °C`**。
-  2. **`config/unixnu.toml` 残留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`（已修复待 macOS 复测）**：
+  2. **`config/unixnu.toml` 残留 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`（✅ 2026-12-21 `d9822857` 实机复测 PASS）**：
      - 此前 §3.6 排查 `WindowServer` 卡死时临时加入（§3.7 已 100% 排除 CPUIdle 嫌疑），导致 12 核亮屏态零核心断电（`level=0, core_ok=0`）；
      - 00:35 免 `sudo` 在线执行 `sysctl -w machdep.x1e_cpuidle_level=1`，2 分钟内平稳执行 **`851,267` 次核心级 `PSCI_CPU_SUSPEND` 断电（`err=0`）**；
-     - **已落盘修复（2026-12-21）**：已从 `config/unixnu.toml` 移除 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`（`args` 缩至 `370/1023 B`），开机默认安全启用 `osi=1 + level=1`（核心级 Retention），进 macOS 后可直接免重启执行 `sudo sysctl -w machdep.x1e_cpuidle_level=2` 热测集群级 Retention。
-  3. **GPU 默认 `compute_boost=11`（`1250 MHz`）+ `dcvs_target=35%` 过于激进（已修复编入 `d9822857` KC 待 macOS 复测）**：
+     - **已固化实机验收（2026-12-21 `f4fb74f` / `d9822857`）**：`unixnu.toml` 缩至 `370/1023 B`，冷启默认 `level=1 psci=1 osi=1`（`core_ok=2,746,390 err=0`），叠加 `pd_mode=4` 整簇断电（`apss=19998/20023 ms`）零冲突全通，整机冷却至 `tsens max=47.4 °C / ec_temp=43 °C`。
+  3. **GPU 默认 `compute_boost=11`（`1250 MHz`）+ `dcvs_target=35%` 过于激进（✅ 2026-12-21 `d9822857` 实机复测 PASS）**：
      - 15–16% 轻载下 GPU 长期锁在 `OPP 11 (1250 MHz) / BW 8`；
      - 在线调整 `debug.x1e_gpu_compute_boost=0 debug.x1e_gpu_anim_opp=3 debug.x1e_gpu_dcvs_swap_opp=2 debug.x1e_gpu_dcvs_target=65` 后，GPU 降至 `OPP 6 (800 MHz)`、GPU 温度降 `-2.7 °C`（`46.7 -> 44.0 °C`）、EC 温度 `44 -> 42 °C`（进一步压低 `BW 7` 需先清除上面卡死的 `VPU33` 会话）；
-     - **已落盘修复（2026-12-21）**：在 [X1EAdrenoGmu.cpp](../../tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp) 将默认 DCVS 参数收口为 `compute_boost=0`、`dcvs_target=65`、`dcvs_swap_opp=3 (550 MHz)`、`anim_opp=3 (550 MHz, 4 档阶梯按负载自动升至 800/1000/1250 MHz)`、`wakeOpp=5 (744 MHz)`（轻载不锁 `BW 7/8`，全部保留 boot-arg 与 `sysctl`/`X1EControlBar` 覆盖），已编入 `26C60` KC（`d9822857`）且 `test_gpu_dcvs` / `test_gpu_slumber` ASan+UBSan 全绿。
+     - **已固化实机验收（2026-12-21 `f4fb74f` / `d9822857`）**：默认 `compute_boost=0 / dcvs_target=65 / dcvs_swap_opp=3 / anim_opp=3 / wakeOpp=5` 开机生效，17% 轻载稳在 `800 MHz (OPP 6 / BW 6)`，且跨 `pd_mode=4` 深睡实现 **`warm=2 cold=0 fail=0 (4.34 ms)`**。

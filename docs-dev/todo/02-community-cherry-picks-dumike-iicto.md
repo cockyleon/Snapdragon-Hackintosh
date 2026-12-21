@@ -160,3 +160,19 @@ updated: 2026-12-21
    - `kc-x1e.macho.trustcache`：SHA-256 `d752344c23b1633729075f81cee681f634d51891a2a47a067ddfbd4502a0ef0f`；
    - 二进制特征串全命中（含新增 `a80211: post_wake link_down + driver_available + power_changed posted` 及全部 A1–A4 / GPU 快速自愈特征串）；
    - 离线与宿主回归全绿：`verify_stage1.py`、`verify_26c60.py`、`check-bootargs-len.py`（`370/1023 B`）、`test_check_bootargs_len.py`、ASan+UBSan `test_gpu_dcvs` / `test_gpu_slumber` / `test_sleep_board_power`。
+
+### 5.5 `d9822857`（`f4fb74f`）macOS 实机复测验收（2026-12-21 10:28–10:33，`实测` 全部 PASS）
+1. **内核身份与省电默认值（✅ `实测` PASS）**：
+   - `kern.uuid=E8697A6E-F0DB-3B5B-8404-59E58BFA82B4`、`kern.boottime=2026-12-21 10:28:56`；`kern.bootargs` 已无 `x1e-cpuidle=0 x1e-sleep-psci-osi=0`（`370/1023 B`），保留 `x1e-sleep=1 x1e-gpu-slumber=1`；
+   - `machdep.x1e_cpuidle`：`level=1 psci=1 osi=1 core_ok=2,746,390 err=0(0)`（核心级断电与 PSCI OSI 开机默认生效零报错）；
+   - GPU 默认 DCVS 生效：`compute_boost=0 / anim_opp=3 / dcvs_swap_opp=3 / dcvs_target=65`，开机 17% 负载稳在 `800 MHz (OPP 6 / BW 6)`，不再锁死 `1250 MHz / BW 8`。
+2. **Wi-Fi `event 55` 修复（冷启 + 802.1X 企业网深睡醒后免手点自动重连，✅ `实测` PASS）**：
+   - 冷启 `debug.x1e_wifi_a80211_log`：`4.471 s` → **`28.193 s event 55 (248 B) -> 0`**（`kCardCaps` 精准补发）→ **`29.334 s power set 1 + event 55 -> 0`**，冷启自动连网；
+   - 免手点 `pd_mode=4` 深睡（`20.023 s`，`apss=19998 ms` = `99.88%`，首次叠加 `osi=1 + cpuidle=1` 全通）：
+     - `201.214 s` 精准打出 **`event 55 (248 B) -> 0`** 与 **`a80211: post_wake link_down + driver_available + power_changed posted`**；
+     - `209.623 s` `airportd` 全自动发起 802.1X 企业网（`5280 MHz, auth 0x1/0x4`）关联，**`154 ms`** 完成 802.11 关联并走完 EAP-PEAP/4-way 与 DHCP 获取 IPv4（`debug.x1e_wifi_sleep_stats` `33 ms, imsi_mask=0, m3_fail=0`），零手动点击。
+3. **跨深睡全子系统零回归（✅ `实测` PASS）**：
+   - GPU Slumber 跨 `pd_mode=4` 整簇断电实测 **`entries=2 wakes=2 warm=2 cold=0 fail=0 (last_wake_us=4339, max=4956)`**（零冷重载、零失败！）；
+   - DPU/eDP D3、Board GDSC（`to=0`）、NVMe、USB（`wake_ok=1`）、BT、Audio（4 功放 `5000000`）全部 `1/1`；
+   - CDSP NPU 存活：`HMX_GEMM_W8A8_VERIFY 64x32x32 rc=0 max_err=0.000756`；
+   - 动态壁纸与解码守护进程零空转：`x1e-vt-encoderd` `0.0%`、`WallpaperAerialsExtension` `0.0%`；机身冷却至 `tsens max=47.4 °C / ec_temp=43 °C / 3401 RPM`。

@@ -30,7 +30,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 运行环境 | 涉及重编 KC / ESP | 当前状态 | 任务文档 |
 | :---: | :--- | :--- | :---: | :---: | :--- | :--- |
-| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | 🔧 `d9822857` KC 已重编（合入 Wi-Fi `event 55` 与省电修复）待复测 | `168470ce` 实机验收：**A1(`platform-name`)/A2(`IORTC`)/A4(FastRPC)/AWDL/GPU 基线全绿**（零 Siri 崩溃）；已将 `f9de0ea` Wi-Fi `event 55` 修复（消除 `DriverUnavailable(37)`）与 `B06 §4` 省电修复（`unixnu.toml` 恢复 CPUIdle/OSI + GPU 默认均衡 DCVS）一并重编进 `26C60` KC (`d9822857`)，待进 macOS 复测冷启秒连与续航 | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
+| **P2** | `T02` | 社区精选借鉴（`dumike/yoga-83ed-macos-handoff` + `iicto` 音频降噪/控制栏） | macOS + Linux | ✅ `d9822857` KC 全绿验收通过 | **`d9822857` 实机复测全绿**：A1(`platform-name`)/A2(`IORTC`)/A3(Wi-Fi 角色 + `event 55` 修复)/A4(FastRPC)/AWDL/GPU 快速自愈与省电 DCVS 全通；冷启 `28.2 s` 补发 `event 55` 自动连网，**首次在 `osi=1 + cpuidle=1` 下完成 `pd_mode=4` 深睡（`apss 99.88%`），802.1X 企业网醒后零手点全自动重连、GPU Slumber `warm=2 fail=0 (4.34 ms)`、NPU 与动态壁纸均全绿** | [02-community-cherry-picks-dumike-iicto.md](todo/02-community-cherry-picks-dumike-iicto.md) |
 | **P2** | `T01` | NativeMetal `91d38c1` 可选迁移与 golden / 性能对照 | Linux → macOS | ❌ 仅 `bundle` + `vol=1` | 分层路由缺陷已修通（9/9 + 5/5）；当前日用已切至含 NPU 分流的 `v59` (`55652b94`)，后续若升 `91d38c1` 需先移植 `X1ENpuOffload` 再做 golden / 性能对比 | [01-native-metal-91d38c1-gmem-layers.md](todo/01-native-metal-91d38c1-gmem-layers.md) |
 
 ---
@@ -39,7 +39,7 @@
 
 | 优先级 | 任务 ID | 任务名称 | 暂缓原因 | 任务文档 |
 | :---: | :--- | :--- | :--- | :--- |
-| **P3** | `B06` | 深度睡眠功耗继续下探（`VPU33`/`CDSP`/`USB` 睡眠门控与 `CXSD`/`AOSD` 探索） | 亮屏耗电三大元凶已全部落盘修复（动态壁纸 VPU33 旁路已实机验收 `-20.5 °C`、`unixnu.toml` CPUIdle/OSI 与 GPU 默认均衡 DCVS 已编入 `d9822857` KC 待复测）；深睡待补测无虚电 1–2 h 稳态基线后依次推进 `VPU33`/`CDSP`/`USB` 门控与 `CXSD`/`AOSD` | [06-deep-sleep-subwatt-and-aosd.md](backlog/06-deep-sleep-subwatt-and-aosd.md) |
+| **P3** | `B06` | 深度睡眠功耗继续下探（`VPU33`/`CDSP`/`USB` 睡眠门控与 `CXSD`/`AOSD` 探索） | 亮屏耗电三大元凶已全部实机验收通过（动态壁纸 VPU33 旁路 `0.0%` CPU、`d9822857` 恢复 `osi=1+cpuidle=1` 与均衡 GPU DCVS 稳在 `47.4 °C / OPP 6`）；深睡待补测无虚电 1–2 h 稳态基线后按需推进 `VPU33`/`CDSP`/`USB` 门控与 `CXSD`/`AOSD` | [06-deep-sleep-subwatt-and-aosd.md](backlog/06-deep-sleep-subwatt-and-aosd.md) |
 | **P3** | `B04` | USB4 / 雷电 4（Thunderbolt 隧道） | 上游处于实验性独立构建（已通三口冷启/CL0/XDomain/雷电网桥 3.189 Gbps），代码尚未合入公开仓库或日用 KC，待开源后第一时间评估 | [04-thunderbolt4-usb4-upstream-watch.md](backlog/04-thunderbolt4-usb4-upstream-watch.md) |
 | **P3** | `B02` | USB-C 扩展坞 HDMI（2-lane DP + USB 3.0 Combo） | 需防重置同口活动 USB 3.0；日常可用纯 C-to-HDMI/DP（`mux=2`）绕过 | [02-typec-dock-hdmi-2lane-combo.md](backlog/02-typec-dock-hdmi-2lane-combo.md) |
 | **P3** | `B03` | 同 Apple ID AirDrop「我的设备」 | 苹果服务端对无 SEP 机型返回 `FTErrorDomain 6001` 且 macOS 27.3 迁至 Swift `AirDropNW` | [03-airdrop-same-account-limit.md](backlog/03-airdrop-same-account-limit.md) |
