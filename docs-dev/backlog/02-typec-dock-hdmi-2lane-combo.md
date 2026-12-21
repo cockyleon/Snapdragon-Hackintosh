@@ -153,11 +153,11 @@ updated: 2026-12-21
   - `ctrl=13`：`extend on port=1 intf=4 opt=0x6fd300 te=1 frames/s=59 line=54->1055 und0=0 intr=0x200500 flush=0x40004 fsr=0x400 undInt=0 ... dp(rdy=0x8001 st=0x80 p0te=0 ls(0)=77.00.01) pix(m=11 n=200 ok=1 wide=1)`（**零 underrun、59/60 fps、视频流就绪且链路稳锁 `77.00.01`**）；
   - `system_profiler SPDisplaysDataType`：双屏在线，外屏 `DELL E2417H: 1920 x 1080 (1080p FHD), UI Looks like: 1920 x 1080 @ 60.00Hz, Mirror: Off, Online: Yes`；
   - 热拔出后自动执行 `ctrl=14 mirror off` + `ctrl=19 mirror off, port released port=1`，端口干净释放。
-- **当前真 `26C60` (`0511cc3b`) 内核上线核验（`实测`，当前未接入扩展坞）**：
+- **当前真 `26C60` (`0511cc3b`) 内核上线与合盖深睡回归核验（`实测` PASS）**：
   - `uname -a`：`Darwin Kernel Version 27.3.0: 2026年 12月 20日 ... xnu-12377.121.6-X1E-compat-26C60`（`kern.uuid=E8697A6E-F0DB-3B5B-8404-59E58BFA82B4`）；
-  - `sysctl debug.x1e_sleep_pd_mode machdep.x1e_sleep`：`debug.x1e_sleep_pd_mode: 4`，`enable=1 psci=1/0x10001 feat=0x3 rpmh=0x42/flushed(0/0) pdc=3/0x30000`；
-  - `debug.x1e_dp_combo: 1`，三口当前为空（`p0/p1/p2 v=0`）；
+  - `sysctl debug.x1e_sleep_pd_mode machdep.x1e_sleep`：`debug.x1e_sleep_pd_mode: 4`，`enable=1 psci=1/0x10001 feat=0x3 rpmh=0x42/flushed(11/11) pdc=3/0x30000(1:0)`；
+  - **合盖深睡实测回归全绿（`2026-12-21 20:14`，`实测` PASS）**：合盖深睡 **`116.7 s`**（`count=1 aborts=0 last_reason=lid(3) last_ms=116693 ok=4 pd=4/4/0/0/0(0) err=0`），开盖秒醒零重启（`boottime` 保持 `20:02:43`），`x1e_sleep_quiesce` `mask=0x00` 8 路全恢复，`x1e_dpu_sleep_stats` `pause_ok=1 resume_ok=1 edp_d3=1`，`en0` Wi-Fi 自动重连（`ping 223.5.5.5` 3/3 零丢包 `11.7–23.4 ms`），CDSP/NPU/ANE 跨深睡存活（`cdsp_pas=11 glinkUp=1`、`x1e-npud` `calls=50 err=0`、`x1e-aned` `eval_ok=10 eval_err=0`），GPU Slumber `entries=3 wakes=3 warm=1 (4.29 ms) cold=2 (151 ms 自动兜底，fail=2 pu=2 err=5)` 零卡死；
+  - `debug.x1e_dp_combo: 1`，当前无外接屏 `hpd=0`；
   - **macOS 宿主单测与门禁复核（`实测` PASS）**：`bash -n tools/deploy-esp.sh` 与 `check-bootargs-len.py`（`370/1023 bytes`）全绿；macOS `-fsanitize=undefined` 下 `test_typec_dp: ALL_PASSED`、`test_dp0d: ALL_PASSED`。
 - **待插扩展坞完成终验**：
-  1. 做 1 次合盖深睡与开盖秒醒验证，确认 `pd_mode=4` 深睡回归全绿；
-  2. 重新插入扩展坞，复核外屏实际画面输出、鼠标/窗口跨屏、同口 `USB3.0 Hub` + `RTL8153` 有线网不断连、热插拔二次点亮以及 `X1EExternalDisplay` 的 `X1EDpuFlips` 计数。
+  1. 在 `0511cc3b` 下重新插入扩展坞接 HDMI，复核外屏实际画面输出、鼠标/窗口跨屏、同口 `USB3.0 Hub` + `RTL8153` 有线网不断连、热插拔二次点亮以及 `X1EExternalDisplay` 的 `X1EDpuFlips` 计数。
